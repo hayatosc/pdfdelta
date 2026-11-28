@@ -107,57 +107,12 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
     }
 }
 
-/// Restarts the comparison with a single glibc malloc arena.
-///
-/// A multi-million-glyph flow comparison keeps both sides' reading-order
-/// candidates alive while the second side is extracted. glibc retains the
-/// first side's freed extraction buffers in per-thread arenas, so with several
-/// arenas the second extraction can exceed a bounded process memory budget
-/// even though the buffers are no longer in use. A single arena lets the
-/// allocator reuse those pages.
-///
-/// The restart happens after argument parsing but before any comparison work,
-/// keeps the same arguments and standard streams, and only sets an
-/// environment variable for this invocation. The default engine and an
-/// explicit `--engine flow` both qualify; a removed proof selection and other
-/// subcommands are never restarted. An explicit `MALLOC_ARENA_MAX` is never
-/// overridden, and platforms without the glibc arena setting run unchanged.
-#[cfg(unix)]
-fn restart_flow_with_bounded_allocator_arenas(cli: &Cli) {
-    use std::os::unix::process::CommandExt;
-
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
-        return;
-    }
-    let uses_flow = match &cli.command {
-        Some(Command::Flow { .. }) => true,
-        Some(_) => false,
-        None => cli.engine != Some(Engine::Proof),
-    };
-    if !uses_flow {
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let error = std::process::Command::new(executable)
-        .args(std::env::args_os().skip(1))
-        .env("MALLOC_ARENA_MAX", "1")
-        .exec();
-    eprintln!("pdfdelta: could not restart flow with bounded allocator arenas: {error}");
-}
-
-/// Leaves the allocator configuration unchanged on non-Unix platforms.
-#[cfg(not(unix))]
-fn restart_flow_with_bounded_allocator_arenas(_cli: &Cli) {}
-
 /// Explains that the proof engine was removed and names its replacements.
 const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
 
 fn main() -> ExitCode {
     let _total = profile::span("process_total");
     let cli = Cli::parse();
-    restart_flow_with_bounded_allocator_arenas(&cli);
     let stderr = io::stderr();
     let mut stderr = stderr.lock();
     if cli.engine == Some(Engine::Proof) {

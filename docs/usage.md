@@ -221,12 +221,11 @@ side's normalization buffers. The cache is a versioned binary format with
 token counts, lengths, and an FNV-1a checksum; the parent validates all of them
 before use. The directory is removed on success, on an error return, and when
 the child fails. A child that exits non-zero or is killed aborts the command
-with exit `2` and never publishes a partial report. On Unix/glibc, flow
-comparisons (both the main command and `pdfdelta flow`) restart themselves with
-one malloc arena so the second side's extraction can reuse the first side's
-freed buffers; this keeps a multi-million-glyph comparison inside a 6 GB budget
-and is a no-op when `MALLOC_ARENA_MAX` is already set. Text can still be reordered by
-reading-order reconstruction; layout issues are not propagated into the script.
+with exit `2` and never publishes a partial report. Flow comparisons reuse freed
+per-thread allocations through the bundled allocator (see the note below), so a
+multi-million-glyph comparison stays inside a bounded memory budget without a
+restart. Text can still be reordered by reading-order reconstruction; layout
+issues are not propagated into the script.
 Moves require a repeated run that is long enough to identify, and a table of
 contents whose page numbers shift can still produce move noise. Once the
 `predefined-cid-unicode` feature is enabled, common Adobe predefined CID
@@ -741,6 +740,11 @@ content, exit codes, or limits. Use it to find the slow stage of one comparison:
 ```bash
 PDFDELTA_TIMINGS=1 pdfdelta old.pdf new.pdf -j report.json -o report.txt
 ```
+
+Builds for Linux and non-macOS Unix targets use the bundled mimalloc allocator,
+which recycles short-lived per-glyph and per-token blocks across threads without
+per-arena contention. macOS keeps a counting allocator because that platform
+does not enforce the worker address-space ceiling.
 
 ## Encrypted PDFs and font identities
 
