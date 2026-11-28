@@ -935,23 +935,12 @@ pub fn candidates_partial(
     let conservation = crate::conservation_of(&visible);
     let lines = reconstruct_lines(&visible, LineOptions::default())?;
     let blocks = reconstruct_blocks(&visible, &lines, BlockOptions::default())?;
-    let layout = stream_from_layout(
+    let (layout, stream) = build_layout_and_stream(
         &visible,
         &glyphs,
         &conservation,
         &lines,
         &blocks,
-        false,
-        retain_sources,
-    )?;
-    let (stream_lines, stream_blocks) = stream_layout(&visible);
-    let stream = stream_from_layout(
-        &visible,
-        &glyphs,
-        &conservation,
-        &stream_lines,
-        &stream_blocks,
-        false,
         retain_sources,
     )?;
     let baseline = TokenStream {
@@ -971,6 +960,49 @@ pub fn candidates_partial(
         paint_inventory,
         built: BTreeSet::new(),
     })
+}
+
+/// Builds the layout-order and paint-order streams of one side concurrently.
+///
+/// Reconstruction and normalization stay deterministic per hypothesis; only
+/// independent token streams are built on two threads. The lower-index error
+/// still takes precedence because both results are consumed in order.
+fn build_layout_and_stream(
+    visible: &Document<Glyph>,
+    glyphs: &crate::GlyphLookup<'_>,
+    conservation: &Conservation,
+    lines: &[Line],
+    blocks: &[Block],
+    retain_sources: bool,
+) -> Result<(TokenStream, TokenStream)> {
+    let (stream_lines, stream_blocks) = stream_layout(visible);
+    let (layout, stream) = std::thread::scope(|scope| {
+        let layout = scope.spawn(|| {
+            stream_from_layout(
+                visible,
+                glyphs,
+                conservation,
+                lines,
+                blocks,
+                false,
+                retain_sources,
+            )
+        });
+        let stream = stream_from_layout(
+            visible,
+            glyphs,
+            conservation,
+            &stream_lines,
+            &stream_blocks,
+            false,
+            retain_sources,
+        );
+        let layout = layout
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (layout, stream)
+    });
+    Ok((layout?, stream?))
 }
 
 /// Selects page orders from two sides whose baseline-row hypotheses are deferred.
@@ -1254,23 +1286,12 @@ fn candidates_from_visible(visible: Document<Glyph>, retain_sources: bool) -> Re
     let conservation = crate::conservation_of(&visible);
     let lines = reconstruct_lines(&visible, LineOptions::default())?;
     let blocks = reconstruct_blocks(&visible, &lines, BlockOptions::default())?;
-    let layout = stream_from_layout(
+    let (layout, stream) = build_layout_and_stream(
         &visible,
         &glyphs,
         &conservation,
         &lines,
         &blocks,
-        false,
-        retain_sources,
-    )?;
-    let (stream_lines, stream_blocks) = stream_layout(&visible);
-    let stream = stream_from_layout(
-        &visible,
-        &glyphs,
-        &conservation,
-        &stream_lines,
-        &stream_blocks,
-        false,
         retain_sources,
     )?;
     let (baseline_lines, baseline_blocks) = baseline_layout(&visible);
