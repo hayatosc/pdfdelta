@@ -58,8 +58,9 @@ pub use assess::{
 pub use error::{Error, ErrorClass, Limit};
 pub use order::{
     ORDER_AGREEMENT_MIN, ORDER_COHERENCE_MIN, OrderCandidates, OrderKind, OrderPair,
-    PageOrderEvidence, PaintIdentity, candidates, candidates_owned, candidates_owned_with_sources,
-    candidates_with_sources, order_from_candidates, order_pair,
+    PageOrderEvidence, PaintIdentity, SideCandidates, candidates, candidates_owned,
+    candidates_owned_with_sources, candidates_partial, candidates_with_sources,
+    order_from_candidates, order_pair, order_pair_partial,
 };
 pub use script::{Change, build_script};
 pub use verify::{VerifyError, verify};

@@ -191,9 +191,9 @@ pub fn order_pair(
     old_document: &Document<Glyph>,
     new_document: &Document<Glyph>,
 ) -> Result<OrderPair> {
-    let old = candidates(old_document)?;
-    let new = candidates(new_document)?;
-    order_from_candidates(old, new)
+    let old = candidates_partial(visible_document(old_document), false)?;
+    let new = candidates_partial(visible_document(new_document), false)?;
+    order_pair_partial(old, new)
 }
 
 /// One non-text paint item retained for the text-completeness check.
@@ -879,6 +879,282 @@ pub fn candidates_owned_with_sources(
     })
 }
 
+/// One side after its layout and paint-order hypotheses, before the baseline-row
+/// hypothesis has been built.
+///
+/// The baseline-row hypothesis is only consulted for a few pages: pages whose
+/// layout and paint order disagree, the counterpart pages that supply their
+/// evidence, and the pages that later adopt or mix a baseline order. Building it
+/// for the whole document is the most expensive of the three hypotheses, so the
+/// visible document is kept until the caller knows which pages need it.
+pub struct SideCandidates {
+    candidates: Candidates,
+    visible: Document<Glyph>,
+    retain_sources: bool,
+    paint_inventory: Option<Vec<PaintIdentity>>,
+    /// Pages whose baseline-row tokens are already built.
+    built: BTreeSet<u32>,
+}
+
+impl SideCandidates {
+    /// Number of tokens in the layout-order hypothesis.
+    #[must_use]
+    pub fn token_count(&self) -> usize {
+        self.candidates.layout.tokens.len()
+    }
+
+    /// Whether every visible glyph is accounted for on this side.
+    #[must_use]
+    pub fn conservation_complete(&self) -> bool {
+        self.candidates.layout.conservation.is_complete()
+    }
+
+    /// Returns the extracted non-text paint inventory.
+    #[must_use]
+    pub fn paint_inventory(&self) -> Option<&[PaintIdentity]> {
+        self.paint_inventory.as_deref()
+    }
+}
+
+/// Builds the layout-order and paint-order hypotheses for one document side.
+///
+/// The baseline-row hypothesis is deferred to [`order_pair_partial`], which
+/// builds it only for the pages whose order selection reads it.
+///
+/// # Errors
+///
+/// Returns an error when line or block reconstruction fails or when resource
+/// limits are exceeded.
+pub fn candidates_partial(
+    document: Document<Glyph>,
+    retain_sources: bool,
+) -> Result<SideCandidates> {
+    let paint_inventory = paint_inventory(&document);
+    let visible = visible_document_owned(document);
+    let glyphs = crate::GlyphLookup::new(&visible);
+    let conservation = crate::conservation_of(&visible);
+    let lines = reconstruct_lines(&visible, LineOptions::default())?;
+    let blocks = reconstruct_blocks(&visible, &lines, BlockOptions::default())?;
+    let layout = stream_from_layout(
+        &visible,
+        &glyphs,
+        &conservation,
+        &lines,
+        &blocks,
+        false,
+        retain_sources,
+    )?;
+    let (stream_lines, stream_blocks) = stream_layout(&visible);
+    let stream = stream_from_layout(
+        &visible,
+        &glyphs,
+        &conservation,
+        &stream_lines,
+        &stream_blocks,
+        false,
+        retain_sources,
+    )?;
+    let baseline = TokenStream {
+        tokens: Vec::new(),
+        source_glyphs: Vec::new(),
+        furniture: Vec::new(),
+        conservation: conservation.clone(),
+    };
+    Ok(SideCandidates {
+        candidates: Candidates {
+            layout,
+            stream,
+            baseline,
+        },
+        visible,
+        retain_sources,
+        paint_inventory,
+        built: BTreeSet::new(),
+    })
+}
+
+/// Selects page orders from two sides whose baseline-row hypotheses are deferred.
+///
+/// The baseline-row hypothesis is built in two steps: first for pages whose own
+/// layout/paint disagreement or whose role as counterpart evidence reads it, then
+/// for pages that adopt a baseline order or mix baseline bands. Every other page
+/// keeps an empty baseline run, which no selection path reads.
+///
+/// # Errors
+///
+/// Returns an error when baseline reconstruction or normalization fails.
+pub fn order_pair_partial(mut old: SideCandidates, mut new: SideCandidates) -> Result<OrderPair> {
+    let (old_needed, new_needed) = needed_baseline_pages(&old, &new);
+    old.add_baseline(&old_needed)?;
+    new.add_baseline(&new_needed)?;
+
+    let (old_pages, new_pages) = {
+        let old_side = SidePages::of(&old.candidates);
+        let new_side = SidePages::of(&new.candidates);
+        let old_evidence = EvidenceView::of(&new.candidates, &new_side);
+        let new_evidence = EvidenceView::of(&old.candidates, &old_side);
+        let index = CounterpartIndex::of(&old.candidates, &new.candidates, &old_side, &new_side);
+        let old_initial = choose_pages(&old.candidates, &old_side, &old_evidence, index.for_old());
+        let new_initial = choose_pages(&new.candidates, &new_side, &new_evidence, index.for_new());
+        let old_stacked = stacked_pages(&old.candidates, &old_side);
+        let new_stacked = stacked_pages(&new.candidates, &new_side);
+        let mut old_pages = old_initial.clone();
+        let mut new_pages = new_initial.clone();
+        adopt_stacked_orders(
+            &old.candidates,
+            &old_side,
+            &old_stacked,
+            &RegionContext {
+                vocabulary: &index.vocabulary,
+                other_bags: &index.new_bags,
+                other_choices: &new_initial
+                    .iter()
+                    .map(|page| (page.page.0, page.order))
+                    .collect(),
+                other_stacked: &new_stacked,
+            },
+            &mut old_pages,
+        );
+        adopt_stacked_orders(
+            &new.candidates,
+            &new_side,
+            &new_stacked,
+            &RegionContext {
+                vocabulary: &index.vocabulary,
+                other_bags: &index.old_bags,
+                other_choices: &old_initial
+                    .iter()
+                    .map(|page| (page.page.0, page.order))
+                    .collect(),
+                other_stacked: &old_stacked,
+            },
+            &mut new_pages,
+        );
+        (old_pages, new_pages)
+    };
+
+    // Adoption and band mixing can require a baseline order the first step did
+    // not predict. Adding those runs now cannot change the choices, which are
+    // already final, so assembly sees every run it can select.
+    old.add_baseline(&selected_baseline_pages(&old_pages))?;
+    new.add_baseline(&selected_baseline_pages(&new_pages))?;
+
+    let (old_stream, old_pages) = assemble_stream(old.into_candidates().candidates, old_pages);
+    let (new_stream, new_pages) = assemble_stream(new.into_candidates().candidates, new_pages);
+    let old_bands = band_positions(&old_pages);
+    let new_bands = band_positions(&new_pages);
+    let (old_stream, new_stream) =
+        furniture::split_pair(old_stream, new_stream, &old_bands, &new_bands);
+    Ok(OrderPair {
+        old: old_stream,
+        new: new_stream,
+        old_pages,
+        new_pages,
+    })
+}
+
+/// Pages whose order selection reads this side's baseline-row hypothesis.
+fn needed_baseline_pages(
+    old: &SideCandidates,
+    new: &SideCandidates,
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let old_side = SidePages::of(&old.candidates);
+    let new_side = SidePages::of(&new.candidates);
+    let old_uncertain = uncertain_pages(&old.candidates, &old_side);
+    let new_uncertain = uncertain_pages(&new.candidates, &new_side);
+    let mut old_pages = old_uncertain.clone();
+    let mut new_pages = new_uncertain.clone();
+    let index = CounterpartIndex::of(&old.candidates, &new.candidates, &old_side, &new_side);
+    for page in &new_uncertain {
+        for &(counterpart, _) in index.for_new().get(page).map_or(&[][..], Vec::as_slice) {
+            old_pages.insert(counterpart);
+        }
+    }
+    for page in &old_uncertain {
+        for &(counterpart, _) in index.for_old().get(page).map_or(&[][..], Vec::as_slice) {
+            new_pages.insert(counterpart);
+        }
+    }
+    (old_pages, new_pages)
+}
+
+/// Pages whose page-level or band order can select baseline-row tokens.
+fn selected_baseline_pages(pages: &[PageOrderEvidence]) -> BTreeSet<u32> {
+    pages
+        .iter()
+        .filter(|page| page.order == OrderKind::Baseline || !page.bands.is_empty())
+        .map(|page| page.page.0)
+        .collect()
+}
+
+/// Pages whose layout and paint orders disagree, which is when page evidence is
+/// consulted at all.
+fn uncertain_pages(candidates: &Candidates, side: &SidePages) -> BTreeSet<u32> {
+    let mut uncertain = BTreeSet::new();
+    for &page in &side.pages {
+        let layout_range = side.layout.get(&page).unwrap_or(&EMPTY_RANGE);
+        let stream_range = side.stream.get(&page).unwrap_or(&EMPTY_RANGE);
+        let agreement = order_agreement(
+            &candidates.layout.tokens[layout_range.clone()],
+            &candidates.stream.tokens[stream_range.clone()],
+        );
+        if agreement < ORDER_AGREEMENT_MIN {
+            uncertain.insert(page);
+        }
+    }
+    uncertain
+}
+
+impl SideCandidates {
+    /// Builds baseline-row tokens for the requested pages that are not built yet.
+    fn add_baseline(&mut self, pages: &BTreeSet<u32>) -> Result<()> {
+        if pages.is_subset(&self.built) {
+            return Ok(());
+        }
+        let mut wanted = self.built.clone();
+        wanted.extend(pages.iter().copied());
+        let filtered = filter_visible_pages(&self.visible, &wanted);
+        let glyphs = crate::GlyphLookup::new(&filtered);
+        let conservation = self.candidates.layout.conservation.clone();
+        let (lines, blocks) = baseline_layout(&filtered);
+        self.candidates.baseline = stream_from_layout(
+            &filtered,
+            &glyphs,
+            &conservation,
+            &lines,
+            &blocks,
+            false,
+            self.retain_sources,
+        )?;
+        self.built = wanted;
+        Ok(())
+    }
+
+    fn into_candidates(self) -> OrderCandidates {
+        OrderCandidates {
+            candidates: self.candidates,
+            paint_inventory: self.paint_inventory,
+        }
+    }
+}
+
+/// Keeps only the visible glyphs and vector lines of the requested pages.
+fn filter_visible_pages(visible: &Document<Glyph>, pages: &BTreeSet<u32>) -> Document<Glyph> {
+    let items = visible
+        .items()
+        .iter()
+        .filter(|glyph| pages.contains(&glyph.page.0))
+        .cloned()
+        .collect();
+    let vector_lines = visible
+        .vector_lines()
+        .iter()
+        .filter(|line| pages.contains(&line.page.0))
+        .copied()
+        .collect();
+    Document::with_vector_lines(items, vector_lines)
+}
+
 /// Maps the extracted paint census into the compact paint inventory.
 fn paint_inventory(document: &Document<Glyph>) -> Option<Vec<PaintIdentity>> {
     document.non_text_paint_bounds().map(|paints| {
@@ -905,9 +1181,9 @@ pub fn order_from_candidates(old: OrderCandidates, new: OrderCandidates) -> Resu
     let new = new.candidates;
     let old_side = SidePages::of(&old);
     let new_side = SidePages::of(&new);
+    let index = CounterpartIndex::of(&old, &new, &old_side, &new_side);
     let old_evidence = EvidenceView::of(&new, &new_side);
     let new_evidence = EvidenceView::of(&old, &old_side);
-    let index = CounterpartIndex::of(&old, &new, &old_side, &new_side);
     let old_initial = choose_pages(&old, &old_side, &old_evidence, index.for_old());
     let new_initial = choose_pages(&new, &new_side, &new_evidence, index.for_new());
     // A page split into stacked bands has no single page-level reading order.

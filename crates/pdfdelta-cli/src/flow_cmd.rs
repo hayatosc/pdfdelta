@@ -281,6 +281,32 @@ struct SideRetention {
     input: bool,
 }
 
+/// One side's reading-order hypotheses, before order selection.
+enum PreparedCandidates {
+    /// Every hypothesis is built. Used by paths that need the source-glyph
+    /// lists of all three hypotheses up front.
+    Finished(OrderCandidates),
+    /// Layout and paint-order hypotheses are built; the baseline-row hypothesis
+    /// is deferred to pages that read it.
+    Partial(pdfdelta_diff::order::SideCandidates),
+}
+
+impl PreparedCandidates {
+    fn token_count(&self) -> usize {
+        match self {
+            Self::Finished(candidates) => candidates.token_count(),
+            Self::Partial(candidates) => candidates.token_count(),
+        }
+    }
+
+    fn paint_inventory(&self) -> Option<&[pdfdelta_diff::PaintIdentity]> {
+        match self {
+            Self::Finished(candidates) => candidates.paint_inventory(),
+            Self::Partial(candidates) => candidates.paint_inventory(),
+        }
+    }
+}
+
 /// Builds one side's reading-order hypotheses in this process.
 fn prepare_side(
     path: &Path,
@@ -291,7 +317,7 @@ fn prepare_side(
     side_name: TraceSide,
 ) -> Result<
     (
-        OrderCandidates,
+        PreparedCandidates,
         SideMeta,
         Option<crate::flow_sources::SourceCache>,
     ),
@@ -317,7 +343,7 @@ fn prepare_side(
         clip_uncertain_pages,
     } = extracted;
     let start = std::time::Instant::now();
-    let (candidates, source_cache) = if retention.source_glyphs {
+    let (state, source_cache) = if retention.source_glyphs {
         let directory = source_directory.ok_or_else(|| {
             DiffError::backend("a full report needs a source cache directory for this side")
         })?;
@@ -340,18 +366,17 @@ fn prepare_side(
         let (cache, _) =
             crate::flow_sources::SourceCache::open(&source_path, Arc::clone(directory))
                 .map_err(DiffError::backend)?;
-        (candidates, Some(cache))
+        (PreparedCandidates::Finished(candidates), Some(cache))
     } else if retention.sources {
-        let candidates =
-            pdfdelta_diff::candidates_owned_with_sources(document, true).map_err(|error| {
-                DiffError::from(error).with_context("failed to reconstruct reading order")
-            })?;
-        (candidates, None)
-    } else {
-        let candidates = candidates_owned(document).map_err(|error| {
+        let candidates = pdfdelta_diff::candidates_partial(document, true).map_err(|error| {
             DiffError::from(error).with_context("failed to reconstruct reading order")
         })?;
-        (candidates, None)
+        (PreparedCandidates::Partial(candidates), None)
+    } else {
+        let candidates = pdfdelta_diff::candidates_partial(document, false).map_err(|error| {
+            DiffError::from(error).with_context("failed to reconstruct reading order")
+        })?;
+        (PreparedCandidates::Partial(candidates), None)
     };
     drop(candidates_span);
     if let Some(trace) = trace.as_mut() {
@@ -359,18 +384,18 @@ fn prepare_side(
             "tokenization_normalization",
             Some(side_name),
             [
-                ("tokens", candidates.token_count()),
+                ("tokens", state.token_count()),
                 ("issues", issues.len()),
                 (
                     "conservation_incomplete",
-                    usize::from(!candidates.conservation_complete()),
+                    usize::from(!conservation_complete(&state)),
                 ),
             ],
             start.elapsed(),
         );
     }
     Ok((
-        candidates,
+        state,
         SideMeta {
             bytes,
             issues,
@@ -382,6 +407,14 @@ fn prepare_side(
         },
         source_cache,
     ))
+}
+
+/// Whether every visible glyph is accounted for in this side's layout hypothesis.
+fn conservation_complete(candidates: &PreparedCandidates) -> bool {
+    match candidates {
+        PreparedCandidates::Finished(candidates) => candidates.conservation_complete(),
+        PreparedCandidates::Partial(candidates) => candidates.conservation_complete(),
+    }
 }
 
 /// Builds one side in a child process and returns its cache file.
@@ -736,9 +769,9 @@ pub(crate) fn compare_flow(
     let (old_candidates, old_meta, new_candidates, new_meta, old_source_cache, new_source_cache) =
         if let Some((old, new, old_sources, new_sources)) = cached {
             (
-                old,
+                PreparedCandidates::Finished(old),
                 SideMeta::empty(),
-                new,
+                PreparedCandidates::Finished(new),
                 SideMeta::empty(),
                 old_sources,
                 new_sources,
@@ -755,7 +788,7 @@ pub(crate) fn compare_flow(
                 input: options.retain_input,
             };
             let old_span = crate::profile::span("flow_prepare_side_old");
-            let (old_candidates, old_meta, old_source_cache) = prepare_side(
+            let (old_prepared, old_meta, old_source_cache) = prepare_side(
                 old_path,
                 &old_options,
                 retention,
@@ -765,7 +798,7 @@ pub(crate) fn compare_flow(
             )?;
             drop(old_span);
             let new_span = crate::profile::span("flow_prepare_side_new");
-            let (new_candidates, new_meta, new_source_cache) = prepare_side(
+            let (new_prepared, new_meta, new_source_cache) = prepare_side(
                 new_path,
                 &new_options,
                 retention,
@@ -775,9 +808,9 @@ pub(crate) fn compare_flow(
             )?;
             drop(new_span);
             (
-                old_candidates,
+                old_prepared,
                 old_meta,
-                new_candidates,
+                new_prepared,
                 new_meta,
                 old_source_cache,
                 new_source_cache,
@@ -822,8 +855,18 @@ pub(crate) fn compare_flow(
     );
     let start = std::time::Instant::now();
     let order_span = crate::profile::span("flow_order");
-    let pair = order_from_candidates(old_candidates, new_candidates).map_err(|error| {
-        let error = DiffError::from(error).with_context("failed to choose reading order");
+    let ordered = match (old_candidates, new_candidates) {
+        (PreparedCandidates::Finished(old), PreparedCandidates::Finished(new)) => {
+            order_from_candidates(old, new).map_err(DiffError::from)
+        }
+        (PreparedCandidates::Partial(old), PreparedCandidates::Partial(new)) => {
+            pdfdelta_diff::order_pair_partial(old, new).map_err(DiffError::from)
+        }
+        // Both sides use one retention mode, so the states always agree.
+        _ => unreachable!("both sides keep the same candidate state"),
+    };
+    let pair = ordered.map_err(|error| {
+        let error = error.with_context("failed to choose reading order");
         if let Some(trace) = trace.as_mut() {
             trace.fail("furniture_order", None, &error);
         }
