@@ -1,0 +1,93 @@
+//! Opt-in stage timings for diagnosing slow comparisons.
+//!
+//! Set `PDFDELTA_TIMINGS=1` to trace how long each pipeline stage takes on
+//! stderr. Timings are diagnostic only: they never change report content,
+//! exit codes, or limits, and the cost when the variable is unset is one
+//! environment lookup per process plus the elapsed-time bookkeeping of the
+//! stages the caller records.
+
+use std::{
+    sync::OnceLock,
+    time::{Duration, Instant},
+};
+
+fn enabled() -> bool {
+    static ENABLED: OnceLock<bool> = OnceLock::new();
+    *ENABLED.get_or_init(|| std::env::var_os("PDFDELTA_TIMINGS").is_some_and(|value| value != "0"))
+}
+
+/// Records one stage's wall time and prints it when dropped.
+pub(crate) struct Span {
+    name: &'static str,
+    detail: Option<String>,
+    start: Instant,
+}
+
+impl Span {
+    /// Adds an already formatted suffix to this span's line.
+    pub(crate) fn with_detail(mut self, detail: impl FnOnce() -> String) -> Self {
+        if enabled() {
+            self.detail = Some(detail());
+        }
+        self
+    }
+}
+
+impl Drop for Span {
+    fn drop(&mut self) {
+        if !enabled() {
+            return;
+        }
+        let elapsed = self.start.elapsed();
+        record(self.name, elapsed, self.detail.as_deref());
+    }
+}
+
+fn record(name: &str, elapsed: Duration, detail: Option<&str>) {
+    let millis = elapsed.as_secs_f64() * 1000.0;
+    let memory = resident_kib().map_or_else(String::new, |(rss, peak)| {
+        format!(
+            " rss={:.0}MiB peak={:.0}MiB",
+            rss as f64 / 1024.0,
+            peak as f64 / 1024.0
+        )
+    });
+    match detail {
+        Some(detail) => eprintln!("[timings] {name:<32} {millis:>10.1} ms{memory}  {detail}"),
+        None => eprintln!("[timings] {name:<32} {millis:>10.1} ms{memory}"),
+    }
+}
+
+/// Returns `(resident, peak resident)` KiB of this process on Linux.
+#[cfg(target_os = "linux")]
+fn resident_kib() -> Option<(u64, u64)> {
+    let rss = std::fs::read_to_string("/proc/self/statm")
+        .ok()?
+        .split_whitespace()
+        .nth(1)?
+        .parse::<u64>()
+        .ok()?
+        .saturating_mul(4);
+    let peak = std::fs::read_to_string("/proc/self/status")
+        .ok()?
+        .lines()
+        .find_map(|line| line.strip_prefix("VmHWM:"))
+        .and_then(|value| value.split_whitespace().next())
+        .and_then(|value| value.parse::<u64>().ok())?;
+    Some((rss, peak))
+}
+
+/// Other platforms have no portable resident-set probe.
+#[cfg(not(target_os = "linux"))]
+fn resident_kib() -> Option<(u64, u64)> {
+    None
+}
+
+/// Starts a stage timer; the stage is printed when the returned span drops.
+pub(crate) fn span(name: &'static str) -> Span {
+    Span {
+        name,
+        detail: None,
+        start: Instant::now(),
+    }
+}

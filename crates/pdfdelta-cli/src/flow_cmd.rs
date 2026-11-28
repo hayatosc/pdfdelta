@@ -304,6 +304,8 @@ fn prepare_side(
         trace.as_deref_mut(),
         side_name,
     )?;
+    let candidates_span =
+        crate::profile::span("flow_candidates").with_detail(|| format!("side={side_name:?}"));
     let ExtractedSide {
         document,
         bytes,
@@ -351,6 +353,7 @@ fn prepare_side(
         })?;
         (candidates, None)
     };
+    drop(candidates_span);
     if let Some(trace) = trace.as_mut() {
         trace.complete(
             "tokenization_normalization",
@@ -666,6 +669,7 @@ pub(crate) fn compare_flow(
         cache,
     };
     let cached = if use_cache {
+        let _cached = crate::profile::span("flow_cached_sides");
         let directory = std::sync::Arc::new(CacheDirectory::create()?);
         let old_cache = directory.file("old");
         let new_cache = directory.file("new");
@@ -750,6 +754,7 @@ pub(crate) fn compare_flow(
                 source_glyphs: options.retain_source_glyphs,
                 input: options.retain_input,
             };
+            let old_span = crate::profile::span("flow_prepare_side_old");
             let (old_candidates, old_meta, old_source_cache) = prepare_side(
                 old_path,
                 &old_options,
@@ -758,6 +763,8 @@ pub(crate) fn compare_flow(
                 trace.as_deref_mut(),
                 TraceSide::Old,
             )?;
+            drop(old_span);
+            let new_span = crate::profile::span("flow_prepare_side_new");
             let (new_candidates, new_meta, new_source_cache) = prepare_side(
                 new_path,
                 &new_options,
@@ -766,6 +773,7 @@ pub(crate) fn compare_flow(
                 trace.as_deref_mut(),
                 TraceSide::New,
             )?;
+            drop(new_span);
             (
                 old_candidates,
                 old_meta,
@@ -813,6 +821,7 @@ pub(crate) fn compare_flow(
         trace.as_deref_mut(),
     );
     let start = std::time::Instant::now();
+    let order_span = crate::profile::span("flow_order");
     let pair = order_from_candidates(old_candidates, new_candidates).map_err(|error| {
         let error = DiffError::from(error).with_context("failed to choose reading order");
         if let Some(trace) = trace.as_mut() {
@@ -842,6 +851,7 @@ pub(crate) fn compare_flow(
             start.elapsed(),
         );
     }
+    drop(order_span);
 
     let mut old_stream = pair.old;
     let mut new_stream = pair.new;
@@ -885,6 +895,7 @@ pub(crate) fn compare_flow(
     };
 
     let start = std::time::Instant::now();
+    let diff_span = crate::profile::span("flow_diff");
     let diff = diff(&old_side.stream.tokens, &new_side.stream.tokens).map_err(|error| {
         let error = DiffError::backend(format!("flow diff failed verification: {error}"));
         if let Some(trace) = trace.as_mut() {
@@ -908,7 +919,9 @@ pub(crate) fn compare_flow(
             start.elapsed(),
         );
     }
+    drop(diff_span);
     let start = std::time::Instant::now();
+    let assess_span = crate::profile::span("flow_assess");
     let assessments = assess_changes(
         &old_side.stream.tokens,
         &new_side.stream.tokens,
@@ -939,6 +952,7 @@ pub(crate) fn compare_flow(
             start.elapsed(),
         );
     }
+    drop(assess_span);
 
     Ok(FlowComparison {
         diff,
@@ -999,29 +1013,35 @@ pub fn run(
         return build_candidate_cache(old_path, Path::new(&output), scale);
     }
 
-    let comparison = compare_flow(
-        old_path,
-        new_path,
-        &FlowComparisonOptions {
-            limit_scale,
-            retain_sources: false,
-            retain_source_glyphs: false,
-            retain_input: false,
-            old_password: None,
-            new_password: None,
-            old_font_identities: &ExternalFontIdentities::default(),
-            new_font_identities: &ExternalFontIdentities::default(),
-            cache: None,
-        },
-        None,
-    )?;
+    let comparison = {
+        let _flow = crate::profile::span("flow_compare_flow");
+        compare_flow(
+            old_path,
+            new_path,
+            &FlowComparisonOptions {
+                limit_scale,
+                retain_sources: false,
+                retain_source_glyphs: false,
+                retain_input: false,
+                old_password: None,
+                new_password: None,
+                old_font_identities: &ExternalFontIdentities::default(),
+                new_font_identities: &ExternalFontIdentities::default(),
+                cache: None,
+            },
+            None,
+        )?
+    };
     let detected = selects_difference(&comparison.stats);
     let exit = crate::flow_exit::select(
         detected,
         comparison.text_broken_evidence(),
         comparison.text_unexamined_evidence(),
     );
-    let mut text = render_text(&comparison);
+    let mut text = {
+        let _render = crate::profile::span("flow_render_text");
+        render_text(&comparison)
+    };
     if exit.basis == "detected_with_unexamined_evidence" {
         text.push('\n');
         text.push_str(DETECTED_WITH_UNEXAMINED_NOTE);
@@ -1033,6 +1053,7 @@ pub fn run(
         .map_err(|error| DiffError::backend(format!("failed to write flow report: {error}")))?;
 
     if let Some(path) = json_path {
+        let _json = crate::profile::span("flow_json_report");
         let report = json_report(&comparison, include_geometry, exit);
         write_output_atomically(path, "flow report", |output| {
             serde_json::to_writer(output, &report)
@@ -1159,6 +1180,7 @@ fn extract_side(
     side: TraceSide,
 ) -> Result<ExtractedSide, DiffError> {
     let start = std::time::Instant::now();
+    let read_span = crate::profile::span("extract_read").with_detail(|| format!("side={side:?}"));
     let bytes = match read_limited_typed(path, options.limits.max_input_bytes) {
         Ok(bytes) => bytes,
         Err(error) => {
@@ -1171,6 +1193,7 @@ fn extract_side(
         }
     };
     let input_bytes = bytes.len();
+    drop(read_span);
     if let Some(trace) = trace.as_mut() {
         trace.complete(
             "input_reading",
@@ -1181,6 +1204,7 @@ fn extract_side(
     }
     let image_bytes = bytes.clone();
     let start = std::time::Instant::now();
+    let parse_span = crate::profile::span("extract_parse").with_detail(|| format!("side={side:?}"));
     let pdf = match parse_lopdf(bytes.clone(), options.limits, options.password) {
         Ok(pdf) => pdf,
         Err(error) => {
@@ -1192,11 +1216,14 @@ fn extract_side(
             return Err(error);
         }
     };
+    drop(parse_span);
     if let Some(trace) = trace.as_mut() {
         let pages = pdf.pages().map_or(0, |pages| pages.len());
         trace.complete("parse", Some(side), [("pages", pages)], start.elapsed());
     }
     let start = std::time::Instant::now();
+    let glyph_span =
+        crate::profile::span("extract_glyphs").with_detail(|| format!("side={side:?}"));
     let extract = || {
         ContentStreamGlyphExtractor
             .extract_outcome_with_external_font_identities(
@@ -1248,6 +1275,7 @@ fn extract_side(
             trace.complete("glyph_extraction", Some(side), metrics, start.elapsed());
         }
     }
+    drop(glyph_span);
     let clip_uncertain_pages = outcome
         .issues()
         .iter()

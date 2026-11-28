@@ -178,6 +178,7 @@ pub fn compare(
 > {
     let started = std::time::Instant::now();
     let retain_inputs = output.review_dir.is_some() || output.agent_review_dir.is_some();
+    let old_collect = crate::profile::span("evidence_collect_old");
     let (old, old_bytes, old_images, old_image_cpu, old_render_cpu) = collect(
         old_input,
         cache_dir,
@@ -185,6 +186,8 @@ pub fn compare(
         retain_inputs,
         output.limit_scale,
     )?;
+    drop(old_collect);
+    let new_collect = crate::profile::span("evidence_collect_new");
     let (new, new_bytes, new_images, new_image_cpu, new_render_cpu) = collect(
         new_input,
         cache_dir,
@@ -192,6 +195,7 @@ pub fn compare(
         retain_inputs,
         output.limit_scale,
     )?;
+    drop(new_collect);
     let image_diff = match (old_images, new_images) {
         (Some(old), Some(new)) => {
             let comparison = compare_images(&old, &new).map_err(DiffError::from)?;
@@ -229,20 +233,26 @@ pub fn compare(
         },
         ..DocumentComparisonLimits::default()
     };
+    let graph_span = crate::profile::span("evidence_graphs");
     let mut old_graph = DocumentGraph::from_evidence(&old, pipeline, limits.evidence, limits.graph)
         .map_err(DiffError::from)?;
     let mut new_graph = DocumentGraph::from_evidence(&new, pipeline, limits.evidence, limits.graph)
         .map_err(DiffError::from)?;
-    let table_refinements = if limits.matching.channels.text {
-        refine_table_views(&mut old_graph, &mut new_graph, &old, &new, pipeline, limits)
-            .map_err(DiffError::from)?
-    } else {
-        TableRefinements {
-            old: Vec::new(),
-            new: Vec::new(),
-            exhaustive: true,
+    drop(graph_span);
+    let table_refinements = {
+        let _refine = crate::profile::span("table_refinement");
+        if limits.matching.channels.text {
+            refine_table_views(&mut old_graph, &mut new_graph, &old, &new, pipeline, limits)
+                .map_err(DiffError::from)?
+        } else {
+            TableRefinements {
+                old: Vec::new(),
+                new: Vec::new(),
+                exhaustive: true,
+            }
         }
     };
+    let compare_span = crate::profile::span("shared_evidence_compare");
     let mut comparison = compare_document_views(
         DocumentView {
             evidence: &old,
@@ -260,6 +270,7 @@ pub fn compare(
         HierarchyLimits::default(),
     )
     .map_err(DiffError::from)?;
+    drop(compare_span);
     if !table_refinements.exhaustive {
         comparison.retain_relation_unresolved(
             pdfdelta_core::document::UnresolvedObligation::new(
@@ -286,6 +297,7 @@ pub fn compare(
     if options.flow_text.is_some() {
         coverage_channels.remove(&Channel::Text);
     }
+    let coverage_span = crate::profile::span("coverage");
     let mut coverage = document_coverage(
         DocumentView {
             evidence: &old,
@@ -298,6 +310,7 @@ pub fn compare(
         &comparison,
         &coverage_channels,
     );
+    drop(coverage_span);
     if let Some(flow) = options.flow_text {
         let text_complete = flow.text_complete();
         let old_tokens = flow.old_side.stream.tokens.len();
@@ -469,6 +482,7 @@ pub fn compare(
         comparison,
     };
     if let Some(path) = output.json_path {
+        let _json = crate::profile::span("json_report");
         write_output_atomically(path, "document JSON report", |writer| {
             serde_json::to_writer_pretty(writer, &report)
                 .map_err(|error| format!("cannot write document report: {error}"))
@@ -574,6 +588,7 @@ pub fn compare(
         "Document comparison: {}\nTyped changes: {changes}\nInferred changes: {inferred_changes}\nScope content changes (B; non-owning): {scope_content_changes}\nInferred scope changes (C; non-owning): {inferred_scope_changes}\n",
         if complete { "complete" } else { "incomplete" }
     );
+    let _text_report = crate::profile::span("text_report");
     for coverage in &report.coverage {
         use std::fmt::Write as _;
         let _ = writeln!(
@@ -922,9 +937,11 @@ fn collect(
 ) -> Result<CollectedEvidence, DiffError> {
     let parse_limits = ParseLimits::default();
     let limits = EvidenceLimits::default();
+    let read_span = crate::profile::span("evidence_read");
     let bytes = read_limited_typed(input.path, parse_limits.max_input_bytes).map_err(|error| {
         input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
     })?;
+    drop(read_span);
     let password = input
         .password_file
         .map(read_password_file_typed)
@@ -932,15 +949,19 @@ fn collect(
         .map_err(|error| {
             input_read_diff_error(error, "password file bytes", MAX_PASSWORD_FILE_BYTES)
         })?;
-    let (mut store, page_refs) = crate::native_worker::collect(
-        &bytes,
-        password.as_deref(),
-        input.font_identities,
-        cache_dir,
-        &options.channels,
-    )?;
+    let (mut store, page_refs) = {
+        let _native = crate::profile::span("native_worker_collect");
+        crate::native_worker::collect(
+            &bytes,
+            password.as_deref(),
+            input.font_identities,
+            cache_dir,
+            &options.channels,
+        )?
+    };
     let mut image_cpu = crate::image_hashes::ImageCpuSummary::default();
     let mut images = options.channels.contains(&Channel::Visual).then(|| {
+        let _images = crate::profile::span("image_hashes");
         let (inventory, cpu) =
             crate::image_hashes::collect(&bytes, &page_refs, password.is_some(), limit_scale);
         image_cpu = cpu;
@@ -963,6 +984,7 @@ fn collect(
         || options.channels.contains(&Channel::Presentation)
         || store.structured.iter().any(|field| matches!(&field.value, pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()))
     {
+        let _render = crate::profile::span("render_pages");
         render_cpu = crate::render::collect(
             &mut store,
             &bytes,

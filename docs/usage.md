@@ -721,6 +721,18 @@ be writable by untrusted users.
 pdfdelta old.pdf new.pdf --extraction-cache-dir ~/.cache/pdfdelta
 ```
 
+`PDFDELTA_TIMINGS=1` prints one `[timings]` line per comparison stage to
+standard error: input reading, parsing, glyph extraction, reading-order
+hypotheses, order selection, diffing, page rendering, image hashing,
+shared-evidence graph construction and comparison, and report writing. Each
+line carries the stage's wall time and, on Linux, the process's current and peak
+resident memory. Timings go to standard error only and never change report
+content, exit codes, or limits. Use it to find the slow stage of one comparison:
+
+```bash
+PDFDELTA_TIMINGS=1 pdfdelta old.pdf new.pdf -j report.json -o report.txt
+```
+
 ## Encrypted PDFs and font identities
 
 PDFs with an empty user password are decrypted automatically. For other

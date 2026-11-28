@@ -211,19 +211,26 @@ pub fn collect(
         cache_dir: cache_dir.clone(),
     };
     let forms = channels.contains(&Channel::Forms) || channels.contains(&Channel::Relations);
-    let mut metadata = forms.then(|| invoke(bytes, &request(Job::Metadata { forms }), &hash));
+    let mut metadata = forms.then(|| {
+        let _job = crate::profile::span("native_job_metadata");
+        invoke(bytes, &request(Job::Metadata { forms }), &hash)
+    });
     let first_structure_id = metadata
         .as_ref()
         .and_then(|result| result.as_ref().ok())
         .map_or(0, |result| result.store.structured.len() as u64);
-    let content = invoke(
-        bytes,
-        &request(Job::Content {
-            structure: channels.contains(&Channel::Text) || channels.contains(&Channel::Relations),
-            first_structure_id,
-        }),
-        &hash,
-    );
+    let content = {
+        let _job = crate::profile::span("native_job_content");
+        invoke(
+            bytes,
+            &request(Job::Content {
+                structure: channels.contains(&Channel::Text)
+                    || channels.contains(&Channel::Relations),
+                first_structure_id,
+            }),
+            &hash,
+        )
+    };
     if metadata.is_none() && content.is_err() {
         metadata = Some(invoke(
             bytes,

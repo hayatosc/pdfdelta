@@ -24,6 +24,7 @@ mod fs;
 mod image_hashes;
 mod inspect;
 mod native_worker;
+mod profile;
 mod render;
 mod review;
 mod text_envelope;
@@ -146,6 +147,7 @@ fn restart_flow_with_bounded_allocator_arenas(_cli: &Cli) {}
 const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
 
 fn main() -> ExitCode {
+    let _total = profile::span("process_total");
     let cli = Cli::parse();
     restart_flow_with_bounded_allocator_arenas(&cli);
     let stderr = io::stderr();
@@ -373,6 +375,7 @@ fn main() -> ExitCode {
                         .trace_json
                         .as_deref()
                         .map(|_| crate::flow_trace::FlowTrace::new(old, new, cli.limit_scale));
+                    let flow_span = profile::span("main_flow_comparison");
                     let flow = if channels.contains(&pdfdelta_core::document::Channel::Text) {
                         match flow_cmd::compare_flow(
                             old,
@@ -410,6 +413,7 @@ fn main() -> ExitCode {
                     } else {
                         None
                     };
+                    drop(flow_span);
                     let channel_start = std::time::Instant::now();
                     let channel_count = channels.len();
                     // The flow trace is written here; the shared evidence
