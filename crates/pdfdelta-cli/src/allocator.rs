@@ -1,5 +1,31 @@
 //! Process-wide allocator maintenance between pipeline phases.
 
+/// Selects the allocator's delayed-purge policy (10 ms).
+///
+/// The default build's option value can differ from the vendored mimalloc
+/// default, and purging later leaves large normalization buffers charged to
+/// the cgroup. Option 15 is `mi_option_purge_delay` in the pinned mimalloc
+/// 3.x enum; the value is the documented default.
+#[cfg(not(target_os = "macos"))]
+#[allow(unsafe_code)]
+pub(crate) fn configure() {
+    // libmimalloc-sys 0.1.49 does not bind `mi_option_purge_delay` (15) but
+    // does bind its successor `mi_option_use_numa_nodes` (16) in the vendored
+    // mimalloc 3.x enum. The dependency is pinned to that exact version so
+    // this offset cannot drift silently.
+    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t =
+        libmimalloc_sys::mi_option_use_numa_nodes - 1;
+    // SAFETY: `mi_option_set` has no pointer arguments and only writes an
+    // allocator option.
+    unsafe {
+        libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 10);
+    }
+}
+
+/// Other platforms either use the system allocator or the counting allocator.
+#[cfg(target_os = "macos")]
+pub(crate) fn configure() {}
+
 /// Releases free pages retained by the bundled allocator.
 ///
 /// Flow candidate construction allocates and frees large normalization

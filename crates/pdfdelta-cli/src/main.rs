@@ -112,6 +112,7 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
 const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
 
 fn main() -> ExitCode {
+    allocator::configure();
     let cli = Cli::parse();
     // Hidden worker modes exist only to serve one bounded request; their
     // stderr is usually discarded, so timing them would add noise (or, for a
