@@ -111,10 +111,17 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
 const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
 
 fn main() -> ExitCode {
-    let _total = profile::span("process_total");
     let cli = Cli::parse();
-    let stderr = io::stderr();
-    let mut stderr = stderr.lock();
+    // Hidden worker modes exist only to serve one bounded request; their
+    // stderr is usually discarded, so timing them would add noise (or, for a
+    // worker whose stderr is inherited, unrelated lines) without a reader.
+    let _total = (!cli.command.as_ref().is_some_and(Command::is_worker))
+        .then(|| profile::span("process_total"));
+    // Each diagnostic takes the stderr lock for its own write and releases
+    // it. Holding the guard for the lifetime of the command would block every
+    // worker thread that writes a diagnostic while this thread waits to join
+    // it, which deadlocks: the lock is only re-entrant for this thread.
+    let mut stderr = io::stderr();
     if cli.engine == Some(Engine::Proof) {
         report_fatal_error(&mut stderr, PROOF_ENGINE_REMOVED);
         return ExitCode::from(ExitStatus::ExecutionError.code());
@@ -343,13 +350,10 @@ fn main() -> ExitCode {
                     // independent, and the collection spends most of its time
                     // waiting for bounded child processes while the flow engine
                     // is CPU-bound in this process. Both run on separate OS
-                    // threads when stage timings are off. Timings write to
-                    // stderr from both threads and that combination waits
-                    // indefinitely on some runs, so the diagnostic mode keeps
-                    // the sequential order.
-                    let collect_together = channels
-                        .contains(&pdfdelta_core::document::Channel::Text)
-                        && !profile::enabled();
+                    // threads; only the collection thread starts children, so
+                    // process creation stays single-source.
+                    let collect_together =
+                        channels.contains(&pdfdelta_core::document::Channel::Text);
                     let (flow, collected) = std::thread::scope(|scope| {
                         let collection = collect_together
                             .then(|| scope.spawn(|| compare::collect_evidence(command, &channels)));

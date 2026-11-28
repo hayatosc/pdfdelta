@@ -249,7 +249,9 @@ pub fn compare_documents_with_evidence(
 }
 
 pub fn report_fatal_error<W: Write>(writer: &mut W, error: &str) {
-    let _ = writeln!(writer, "{}", escape_terminal_controls(error));
+    let mut line = escape_terminal_controls(error);
+    line.push('\n');
+    let _ = writer.write_all(line.as_bytes());
     let _ = writer.flush();
 }
 

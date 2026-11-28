@@ -538,6 +538,22 @@ fn parse_limit_scale(value: &str) -> Result<f64, String> {
     validate_pipeline_limit_scale(scale).map_err(|error| error.to_string())
 }
 
+impl Command {
+    /// Whether this invocation is a hidden bounded worker that serves one
+    /// request for a parent command.
+    #[must_use]
+    pub const fn is_worker(&self) -> bool {
+        matches!(
+            self,
+            Self::HashImages { .. }
+                | Self::HashImagePage { .. }
+                | Self::HashImagePageEncoded { .. }
+                | Self::AcquireNative
+                | Self::RenderPage { .. }
+        )
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use clap::Parser;
