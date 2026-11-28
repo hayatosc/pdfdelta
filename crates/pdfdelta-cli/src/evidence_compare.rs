@@ -167,6 +167,7 @@ pub fn compare(
     output: ComparisonOptions<'_>,
     cache_dir: Option<&Path>,
     options: &EvidenceOptions<'_>,
+    collected: Option<(CollectedEvidence, CollectedEvidence)>,
 ) -> Result<
     (
         u8,
@@ -178,24 +179,27 @@ pub fn compare(
 > {
     let started = std::time::Instant::now();
     let retain_inputs = output.review_dir.is_some() || output.agent_review_dir.is_some();
-    let old_collect = crate::profile::span("evidence_collect_old");
-    let (old, old_bytes, old_images, old_image_cpu, old_render_cpu) = collect(
-        old_input,
-        cache_dir,
-        options,
-        retain_inputs,
-        output.limit_scale,
-    )?;
-    drop(old_collect);
-    let new_collect = crate::profile::span("evidence_collect_new");
-    let (new, new_bytes, new_images, new_image_cpu, new_render_cpu) = collect(
-        new_input,
-        cache_dir,
-        options,
-        retain_inputs,
-        output.limit_scale,
-    )?;
-    drop(new_collect);
+    let (old_collected, new_collected) = match collected {
+        Some(pair) => pair,
+        None => (
+            collect(
+                old_input,
+                cache_dir,
+                &options.channels,
+                retain_inputs,
+                output.limit_scale,
+            )?,
+            collect(
+                new_input,
+                cache_dir,
+                &options.channels,
+                retain_inputs,
+                output.limit_scale,
+            )?,
+        ),
+    };
+    let (old, old_bytes, old_images, old_image_cpu, old_render_cpu) = old_collected;
+    let (new, new_bytes, new_images, new_image_cpu, new_render_cpu) = new_collected;
     let image_diff = match (old_images, new_images) {
         (Some(old), Some(new)) => {
             let comparison = compare_images(&old, &new).map_err(DiffError::from)?;
@@ -966,7 +970,7 @@ fn store_has_pixel_consumers(retain_input: bool, store: &EvidenceStore) -> bool 
     pixel_consumers(retain_input, widgets) == crate::render::PixelConsumers::Present
 }
 
-type CollectedEvidence = (
+pub(crate) type CollectedEvidence = (
     EvidenceStore,
     Option<Arc<[u8]>>,
     Option<ImageInventory>,
@@ -974,10 +978,11 @@ type CollectedEvidence = (
     crate::render::RenderCpuSummary,
 );
 
-fn collect(
+/// Collects one input's shared evidence.
+pub(crate) fn collect(
     input: ComparisonInput<'_>,
     cache_dir: Option<&Path>,
-    options: &EvidenceOptions,
+    channels: &BTreeSet<Channel>,
     retain_input: bool,
     limit_scale: f64,
 ) -> Result<CollectedEvidence, DiffError> {
@@ -1002,11 +1007,11 @@ fn collect(
             password.as_deref(),
             input.font_identities,
             cache_dir,
-            &options.channels,
+            channels,
         )?
     };
     let mut image_cpu = crate::image_hashes::ImageCpuSummary::default();
-    let mut images = options.channels.contains(&Channel::Visual).then(|| {
+    let mut images = channels.contains(&Channel::Visual).then(|| {
         let _images = crate::profile::span("image_hashes");
         let (inventory, cpu) =
             crate::image_hashes::collect(&bytes, &page_refs, password.is_some(), limit_scale);
@@ -1035,9 +1040,9 @@ fn collect(
         )
     });
     let pixels = pixel_consumers(retain_input, widgets_sampled);
-    if options.channels.contains(&Channel::Text)
-        || options.channels.contains(&Channel::Visual)
-        || options.channels.contains(&Channel::Presentation)
+    if channels.contains(&Channel::Text)
+        || channels.contains(&Channel::Visual)
+        || channels.contains(&Channel::Presentation)
         || widgets_sampled
     {
         let _render = crate::profile::span("render_pages");
@@ -1052,7 +1057,7 @@ fn collect(
     }
     crate::widgets::collect(&mut store);
     for channel in [Channel::Presentation] {
-        if options.channels.contains(&channel) {
+        if channels.contains(&channel) {
             for page in &store.pages {
                 store.issues.push(EvidenceIssue {
                     boundary: None,

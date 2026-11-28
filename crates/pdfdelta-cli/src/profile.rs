@@ -11,7 +11,7 @@ use std::{
     time::{Duration, Instant},
 };
 
-fn enabled() -> bool {
+pub(crate) fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| std::env::var_os("PDFDELTA_TIMINGS").is_some_and(|value| value != "0"))
 }

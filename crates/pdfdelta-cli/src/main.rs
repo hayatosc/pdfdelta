@@ -339,43 +339,67 @@ fn main() -> ExitCode {
                         .as_deref()
                         .map(|_| crate::flow_trace::FlowTrace::new(old, new, cli.limit_scale));
                     let flow_span = profile::span("main_flow_comparison");
-                    let flow = if channels.contains(&pdfdelta_core::document::Channel::Text) {
-                        match flow_cmd::compare_flow(
-                            old,
-                            new,
-                            &flow_cmd::FlowComparisonOptions {
-                                limit_scale: cli.limit_scale,
-                                // The agent bundle cites exact glyph sources
-                                // and publishes the input bytes; the HTML
-                                // bundle publishes the bytes but reads
-                                // geometry from tokens. A full report needs
-                                // the glyph records themselves.
-                                retain_sources: cli.agent_review.is_some(),
-                                retain_source_glyphs: false,
-                                retain_input: cli.review.is_some() || cli.agent_review.is_some(),
-                                old_password: old_password.as_deref(),
-                                new_password: new_password.as_deref(),
-                                old_font_identities: &old_fonts,
-                                new_font_identities: &new_fonts,
-                                cache: cache.as_ref(),
-                            },
-                            flow_trace.as_mut(),
-                        ) {
-                            Ok(flow) => Some(flow),
-                            Err(error) => {
-                                if let Some(trace) = flow_trace.as_mut() {
-                                    trace.finish(2, false, true);
-                                    crate::flow_trace::write_atomically(
-                                        cli.trace_json.as_deref().expect("trace exists"),
-                                        trace,
-                                    )?;
+                    // Shared-evidence collection and the flow text engine are
+                    // independent, and the collection spends most of its time
+                    // waiting for bounded child processes while the flow engine
+                    // is CPU-bound in this process. Both run on separate OS
+                    // threads when stage timings are off. Timings write to
+                    // stderr from both threads and that combination waits
+                    // indefinitely on some runs, so the diagnostic mode keeps
+                    // the sequential order.
+                    let collect_together = channels
+                        .contains(&pdfdelta_core::document::Channel::Text)
+                        && !profile::enabled();
+                    let (flow, collected) = std::thread::scope(|scope| {
+                        let collection = collect_together
+                            .then(|| scope.spawn(|| compare::collect_evidence(command, &channels)));
+                        let flow = if channels.contains(&pdfdelta_core::document::Channel::Text) {
+                            match flow_cmd::compare_flow(
+                                old,
+                                new,
+                                &flow_cmd::FlowComparisonOptions {
+                                    limit_scale: cli.limit_scale,
+                                    // The agent bundle cites exact glyph sources
+                                    // and publishes the input bytes; the HTML
+                                    // bundle publishes the bytes but reads
+                                    // geometry from tokens. A full report needs
+                                    // the glyph records themselves.
+                                    retain_sources: cli.agent_review.is_some(),
+                                    retain_source_glyphs: false,
+                                    retain_input: cli.review.is_some()
+                                        || cli.agent_review.is_some(),
+                                    old_password: old_password.as_deref(),
+                                    new_password: new_password.as_deref(),
+                                    old_font_identities: &old_fonts,
+                                    new_font_identities: &new_fonts,
+                                    cache: cache.as_ref(),
+                                },
+                                flow_trace.as_mut(),
+                            ) {
+                                Ok(flow) => Some(flow),
+                                Err(error) => {
+                                    if let Some(trace) = flow_trace.as_mut() {
+                                        trace.finish(2, false, true);
+                                        crate::flow_trace::write_atomically(
+                                            cli.trace_json.as_deref().expect("trace exists"),
+                                            trace,
+                                        )?;
+                                    }
+                                    return Err(error);
                                 }
-                                return Err(error);
                             }
-                        }
-                    } else {
-                        None
-                    };
+                        } else {
+                            None
+                        };
+                        let collected =
+                            match collection {
+                                Some(handle) => Some(handle.join().unwrap_or_else(|payload| {
+                                    std::panic::resume_unwind(payload)
+                                })?),
+                                None => None,
+                            };
+                        Ok::<_, DiffError>((flow, collected))
+                    })?;
                     drop(flow_span);
                     let channel_start = std::time::Instant::now();
                     let channel_count = channels.len();
@@ -390,6 +414,7 @@ fn main() -> ExitCode {
                             flow_text: flow.as_ref(),
                             agent_case_budget: cli.agent_case_budget,
                         },
+                        collected,
                     );
                     if let Some(trace) = flow_trace.as_mut() {
                         match &result {
