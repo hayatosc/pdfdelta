@@ -16,8 +16,6 @@ use hayro::hayro_syntax::{
     object::{Dict, Name, Stream},
     page::Resources,
 };
-use rayon::prelude::*;
-
 use pdfdelta_core::{
     document::{
         BackendIdentity, BackendKind, Channel, ChannelInventory, EvidenceFailure, EvidenceIssue,
@@ -266,22 +264,35 @@ fn collect_with_budgets(
         // evidence-only rejections; do not start children for them.
         let launchable =
             !password_supplied && !document_cpu.exhausted() && elapsed < budgets.document_wall;
-        let attempts: Vec<PageAttempt> = pages[next..end]
-            .par_iter()
-            .map(|page| {
-                let launch = PageLaunch {
-                    total_pages: pages.len(),
-                    page_refs,
-                    bytes,
-                    password_supplied,
-                    budgets,
-                    elapsed,
-                    launchable,
-                    retained_bytes,
-                };
-                prepare_page(page, &launch)
-            })
-            .collect();
+        // Page attempts block on child processes, so they run on dedicated OS
+        // threads rather than rayon workers: a rayon worker parked on a pipe
+        // would hold stolen jobs and stall the pool.
+        let attempts: Vec<PageAttempt> = std::thread::scope(|scope| {
+            let handles = pages[next..end]
+                .iter()
+                .map(|page| {
+                    let launch = PageLaunch {
+                        total_pages: pages.len(),
+                        page_refs,
+                        bytes,
+                        password_supplied,
+                        budgets,
+                        elapsed,
+                        launchable,
+                        retained_bytes,
+                    };
+                    scope.spawn(move || prepare_page(page, &launch))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                })
+                .collect()
+        });
         for (index, attempt) in (next..end).zip(attempts) {
             let page = pages[index].page;
             let mut sources = Vec::new();
@@ -496,8 +507,8 @@ fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
     // The retained-raster budget only grows, so a page that cannot fit the
     // budget at chunk start could never fit later in the walk either; the
     // replay reports the same resource-limit outcome without a child.
-    let fits_retained = retained_bytes.saturating_add(pixels * 3)
-        <= EvidenceLimits::default().max_raster_bytes;
+    let fits_retained =
+        retained_bytes.saturating_add(pixels * 3) <= EvidenceLimits::default().max_raster_bytes;
     let reference = page_refs
         .get(page.page.0 as usize)
         .map(|reference| reference.0);
@@ -609,14 +620,10 @@ pub fn run_bounded(
             format!("evidence process: {error}"),
         )
     };
-    command.stderr(if crate::profile::enabled() {
-        Stdio::inherit()
-    } else {
-        Stdio::null()
-    });
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
+        .stderr(Stdio::null())
         .spawn()
         .map_err(failure)?;
     let stdin = child
@@ -829,13 +836,11 @@ pub fn worker(
     if bytes.len() > input_limit {
         return Err(3);
     }
-    let parse_span = crate::profile::span("render_worker_parse");
     let pdf = hayro::hayro_syntax::Pdf::new(bytes).map_err(|_| 2)?;
     if pdf.pages().len() != pages {
         return Err(2);
     }
     let page = pdf.pages().get(page).ok_or(2)?;
-    drop(parse_span);
     let reference = page.raw().obj_id().ok_or(2)?;
     if u32::try_from(reference.obj_number).ok() != Some(object_number)
         || u16::try_from(reference.gen_number).ok() != Some(generation)
@@ -857,7 +862,6 @@ pub fn worker(
         }),
         ..Default::default()
     };
-    let render_span = crate::profile::span("render_worker_render");
     let pixmap = hayro::render(
         page,
         &hayro::RenderCache::new(),
@@ -869,7 +873,6 @@ pub fn worker(
             ..Default::default()
         },
     );
-    drop(render_span);
     let cpu_micros = process_cpu_micros();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     stdout
