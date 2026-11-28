@@ -585,11 +585,14 @@ object renumbering alone does not change the hash; lossy recompression can.
   complete and no unmatched rival remains; ambiguous replacements and decoding
   failures stay unresolved.
 
-Pages are also rendered at 72 dpi against white and retained for review. Page
-rasters are context: the CLI does not emit full-page pixel masks as a second
-diff of native text, and composited-page proposals are disabled. A retained
-page raster is therefore a discovered visual source that no comparison
-consumes, so every rendered page leaves the visual inventory incomplete.
+Pages are rendered at 72 dpi against white only when a requested output reads
+page pixels: a review bundle publishes them and widget appearance crops sample
+them. A plain report does not, so it does not rasterize pages and records an
+explicit "not rendered" reason on every page instead. Page rasters are context:
+the CLI does not emit full-page pixel masks as a second diff of native text,
+and composited-page proposals are disabled. A retained page raster is therefore
+a discovered visual source that no comparison consumes, so every page leaves
+the visual inventory incomplete.
 Scanned and image-only pages keep their pixels for review, but their text is
 not recognized, so text coverage for them stays incomplete.
 

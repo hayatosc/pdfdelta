@@ -271,6 +271,23 @@ pub fn compare(
     )
     .map_err(DiffError::from)?;
     drop(compare_span);
+    // When no page raster was produced, composited-page visual candidates were
+    // never enumerated. Record that gap instead of leaving the visual search
+    // looking complete just because it saw no visual nodes.
+    if options.channels.contains(&Channel::Visual)
+        && !(store_has_pixel_consumers(retain_inputs, &old)
+            && store_has_pixel_consumers(retain_inputs, &new))
+    {
+        for scope in &mut comparison.scopes {
+            scope.result.visual_search.exhaustive = false;
+            scope.result.retain_unresolved(
+                pdfdelta_core::document::UnresolvedObligation::new(
+                    pdfdelta_core::document::UnresolvedReason::VisualCandidateEnumerationIncomplete,
+                ),
+                "page rasters were not rendered because no requested output compares them; composited-page visual candidates were not enumerated",
+            );
+        }
+    }
     if !table_refinements.exhaustive {
         comparison.retain_relation_unresolved(
             pdfdelta_core::document::UnresolvedObligation::new(
@@ -920,6 +937,26 @@ fn bundle_identity(
     }
 }
 
+/// Decides whether page pixel content has a consumer in this run.
+fn pixel_consumers(retain_input: bool, widgets_sampled: bool) -> crate::render::PixelConsumers {
+    if retain_input || widgets_sampled {
+        crate::render::PixelConsumers::Present
+    } else {
+        crate::render::PixelConsumers::Absent
+    }
+}
+
+/// Whether one store's pages keep page rasters for this run's outputs.
+fn store_has_pixel_consumers(retain_input: bool, store: &EvidenceStore) -> bool {
+    let widgets = store.structured.iter().any(|field| {
+        matches!(
+            &field.value,
+            pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()
+        )
+    });
+    pixel_consumers(retain_input, widgets) == crate::render::PixelConsumers::Present
+}
+
 type CollectedEvidence = (
     EvidenceStore,
     Option<Arc<[u8]>>,
@@ -979,10 +1016,20 @@ fn collect(
         );
     }
     let mut render_cpu = crate::render::RenderCpuSummary::default();
+    // Page rasters are review context, not compared evidence: nothing in the
+    // report reads their pixels. Only the review bundles that publish them and
+    // the form-widget crop analysis that samples them need pixel content.
+    let widgets_sampled = store.structured.iter().any(|field| {
+        matches!(
+            &field.value,
+            pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()
+        )
+    });
+    let pixels = pixel_consumers(retain_input, widgets_sampled);
     if options.channels.contains(&Channel::Text)
         || options.channels.contains(&Channel::Visual)
         || options.channels.contains(&Channel::Presentation)
-        || store.structured.iter().any(|field| matches!(&field.value, pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()))
+        || widgets_sampled
     {
         let _render = crate::profile::span("render_pages");
         render_cpu = crate::render::collect(
@@ -991,6 +1038,7 @@ fn collect(
             &page_refs,
             password.is_some(),
             limit_scale,
+            pixels,
         );
     }
     crate::widgets::collect(&mut store);

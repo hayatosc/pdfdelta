@@ -350,7 +350,7 @@ when every selected channel was fully examined.
 | Channel | Compares |
 | --- | --- |
 | `text` | Native glyph text. The flow engine compares one token stream built from the reconstructed layout. |
-| `visual` | Embedded raster images by decoded pixel hash; page rasters are retained for review. |
+| `visual` | Embedded raster images by decoded pixel hash. Page rasters are produced only when a requested output reads their pixels: a `--review`/`--agent-review` bundle publishes them, and widget appearance crops sample them. |
 | `forms` | Saved AcroForm field values and widget appearance crops, by field name. |
 | `relations` | Typed relationships such as table membership, labels, captions, and references. |
 | `presentation` | Presentation context; retained as supporting evidence. |
@@ -709,6 +709,15 @@ limits, and retained-raster budgets are unchanged.
 ```bash
 pdfdelta old.pdf new.pdf --limit-scale 16
 ```
+
+Page rasters are review context, never compared evidence: no report field
+depends on their pixels. A comparison that does not request a review bundle and
+whose inputs have no form widgets therefore does not rasterize pages at all.
+The visual channel then stays unexamined and every page records
+`page pixels were not rendered because no requested output compares page
+rasters`, instead of claiming a render. A document with form widgets, or a run
+that writes `--review` or `--agent-review` output, asks for page pixels and
+renders under the same budgets as before.
 
 `--extraction-cache-dir DIR` reuses glyph extraction results keyed by file
 contents and every extraction input (limits, password, and asserted font

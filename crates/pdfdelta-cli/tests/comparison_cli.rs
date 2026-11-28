@@ -1700,11 +1700,26 @@ fn default_contract_retains_image_evidence_without_claiming_complete_coverage() 
             .expect("issues")
             .is_empty()
     );
-    // Rendering is available on every platform with a worker, not only Linux.
+    // Page rasters are review context: a plain report does not ask for page
+    // pixels, so no raster is retained even where a renderer worker exists. The
+    // visual channel stays unexamined with an explicit reason.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        assert_eq!(report["old"]["rendered_regions"], 1);
-        assert_eq!(report["old"]["issues"][0]["kind"], "unresolved");
+        assert_eq!(report["old"]["rendered_regions"], 0);
+        assert_eq!(report["old"]["rendered_sources"], serde_json::json!([]));
+        let visual = report["old"]["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .find(|issue| issue["channel"] == "visual")
+            .expect("page visual issue");
+        assert_eq!(visual["kind"], "unresolved");
+        assert!(
+            visual["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("not rendered")),
+            "{visual}"
+        );
         assert_eq!(report["inferred_changes"], 0);
 
         let changed = directory.join("changed-image.pdf");
@@ -4569,11 +4584,14 @@ fn huge_inline_image_page_is_a_resource_limit_not_a_renderer_abort() {
     write_inline_image_pdf(&old);
     write_inline_image_pdf(&new);
 
+    let review = directory.join("review");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
         .arg(&old)
         .arg(&new)
         .arg("--json")
         .arg(&report)
+        .arg("--review")
+        .arg(&review)
         .output()
         .expect("inline-image comparison CLI");
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
@@ -4595,7 +4613,18 @@ fn huge_image_page_is_a_resource_limit_not_a_renderer_abort() {
     let input = directory.join("huge-image.pdf");
     write_huge_image_pdf(&input);
     let report = directory.join("huge-image.json");
-    let output = run_default_engine(&input, &input, &["-q", "-j", path_text(&report)]);
+    let review = directory.join("review");
+    let output = run_default_engine(
+        &input,
+        &input,
+        &[
+            "-q",
+            "-j",
+            path_text(&report),
+            "--review",
+            path_text(&review),
+        ],
+    );
     // The renderer would request a multi-gigabyte buffer for this 1-bit mask.
     // The page must be a typed resource limit, not a SIGABRT/backend failure.
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
@@ -4897,8 +4926,23 @@ fn flow_review_links_changes_formatting_and_verdicts_to_its_json() {
         serde_json::from_slice(&fs::read(&plain).expect("plain report")).expect("JSON");
     let mut reviewed_json: Value =
         serde_json::from_slice(&fs::read(&report).expect("report")).expect("JSON");
-    plain_json["comparison_wall_time_ms"] = Value::Null;
-    reviewed_json["comparison_wall_time_ms"] = Value::Null;
+    // A review bundle publishes page rasters, so it asks for page pixels while a
+    // plain report does not; that page-raster evidence is the only difference.
+    for report in [&mut plain_json, &mut reviewed_json] {
+        report["comparison_wall_time_ms"] = Value::Null;
+        for side in ["old", "new"] {
+            report[side]["rendered_regions"] = Value::Null;
+            report[side]["rendered_sources"] = Value::Null;
+            let issues = report[side]["issues"]
+                .as_array_mut()
+                .expect("report issues are an array");
+            issues.retain(|issue| issue["channel"] != "visual");
+            let inventories = report[side]["inventories"]
+                .as_array_mut()
+                .expect("report inventories are an array");
+            inventories.retain(|inventory| inventory["channel"] != "visual");
+        }
+    }
     assert_eq!(
         plain_json, reviewed_json,
         "export must not alter the report"

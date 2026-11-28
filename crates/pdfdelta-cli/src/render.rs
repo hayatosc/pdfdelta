@@ -207,6 +207,22 @@ pub(crate) struct RenderCpuReport {
     pub(crate) new: RenderCpuSummary,
 }
 
+/// Whether any requested output consumes page pixel content.
+///
+/// Page rasters are review context: nothing compares their pixels. The only
+/// consumers are the review bundles that publish them and the form-widget crop
+/// analysis, which samples them for field appearance evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelConsumers {
+    /// At least one requested output publishes or samples pixel content.
+    Present,
+    /// No requested output reads page pixels, so no raster is produced.
+    Absent,
+}
+
+/// Reason recorded for every page when page pixels were not produced.
+pub(crate) const PAGE_PIXELS_NOT_REQUESTED_REASON: &str = "page pixels were not rendered because no requested output compares page rasters; page content is unexamined";
+
 /// Retains partial page evidence without claiming renderer or annotation coverage.
 ///
 /// `limit_scale` is the validated `--limit-scale` factor; it scales both the
@@ -217,6 +233,7 @@ pub fn collect(
     page_refs: &[PageRef],
     password_supplied: bool,
     limit_scale: f64,
+    pixels: PixelConsumers,
 ) -> RenderCpuSummary {
     collect_with_budgets(
         store,
@@ -224,6 +241,7 @@ pub fn collect(
         page_refs,
         password_supplied,
         RenderBudgets::for_limit_scale(limit_scale),
+        pixels,
     )
 }
 
@@ -234,6 +252,7 @@ fn collect_with_budgets(
     page_refs: &[PageRef],
     password_supplied: bool,
     budgets: RenderBudgets,
+    pixels: PixelConsumers,
 ) -> RenderCpuSummary {
     let backend = store.backends.len();
     store.backends.push(BackendIdentity {
@@ -255,6 +274,13 @@ fn collect_with_budgets(
     // document-level budgets are charged in page order afterwards, so the
     // retained evidence is exactly what a sequential walk would have kept.
     let pages = store.pages.clone();
+    if pixels == PixelConsumers::Absent {
+        for page in &pages {
+            record_unrendered_page(store, page, backend, password_supplied);
+        }
+        summary.pages = store.pages.len();
+        return summary;
+    }
     let concurrency = page_render_concurrency();
     let mut next = 0;
     while next < pages.len() {
@@ -401,6 +427,50 @@ fn collect_with_budgets(
     summary.pages = store.pages.len();
     summary.used_micros = document_cpu.used_micros;
     summary
+}
+
+/// Records that one page's pixels were not produced.
+///
+/// The stateless pre-launch checks still run so a page that could never be
+/// rendered keeps its exact rejection; every other page states that its content
+/// was not examined because nothing compares page rasters.
+fn record_unrendered_page(
+    store: &mut EvidenceStore,
+    page: &PageEvidence,
+    backend: usize,
+    password_supplied: bool,
+) {
+    let kind_reason = if password_supplied {
+        (
+            EvidenceFailure::Unsupported,
+            "password-assisted rendering is not implemented".to_string(),
+        )
+    } else if page.bounds.is_none() {
+        (
+            EvidenceFailure::Unresolved,
+            "native page geometry is unavailable".to_string(),
+        )
+    } else {
+        (
+            EvidenceFailure::Unresolved,
+            PAGE_PIXELS_NOT_REQUESTED_REASON.to_string(),
+        )
+    };
+    store.inventories.push(ChannelInventory {
+        page: Some(page.page),
+        channel: Channel::Visual,
+        backend,
+        sources: Vec::new(),
+        complete: false,
+    });
+    store.issues.push(EvidenceIssue {
+        boundary: None,
+        page: Some(page.page),
+        channel: Channel::Visual,
+        sources: Vec::new(),
+        kind: kind_reason.0,
+        reason: kind_reason.1,
+    });
 }
 
 /// Number of page render children allowed to run at once.
@@ -1093,6 +1163,7 @@ mod tests {
                 page_wall: Duration::from_secs(1),
                 document_wall: Duration::from_secs(1),
             },
+            PixelConsumers::Present,
         );
         assert!(store.rendered.is_empty(), "an exhausted page has no raster");
         assert_eq!(store.issues.len(), 1);
