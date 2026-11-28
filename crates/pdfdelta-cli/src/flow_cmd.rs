@@ -787,26 +787,59 @@ pub(crate) fn compare_flow(
                 source_glyphs: options.retain_source_glyphs,
                 input: options.retain_input,
             };
-            let old_span = crate::profile::span("flow_prepare_side_old");
-            let (old_prepared, old_meta, old_source_cache) = prepare_side(
-                old_path,
-                &old_options,
-                retention,
-                source_directory.as_ref(),
-                trace.as_deref_mut(),
-                TraceSide::Old,
-            )?;
-            drop(old_span);
-            let new_span = crate::profile::span("flow_prepare_side_new");
-            let (new_prepared, new_meta, new_source_cache) = prepare_side(
-                new_path,
-                &new_options,
-                retention,
-                source_directory.as_ref(),
-                trace.as_deref_mut(),
-                TraceSide::New,
-            )?;
-            drop(new_span);
+            // The two sides are independent. Extraction, layout
+            // reconstruction, and normalization are CPU-bound and partly
+            // serial per side, so preparing both sides on separate OS threads
+            // fills one side's serial stretches with the other side's work.
+            // Traces record per-stage durations and stage timings write to
+            // stderr, so both keep the sequential order.
+            let (old_result, new_result) = if trace.is_none() {
+                std::thread::scope(|scope| {
+                    let old = scope.spawn(|| {
+                        prepare_side(
+                            old_path,
+                            &old_options,
+                            retention,
+                            source_directory.as_ref(),
+                            None,
+                            TraceSide::Old,
+                        )
+                    });
+                    let new = prepare_side(
+                        new_path,
+                        &new_options,
+                        retention,
+                        source_directory.as_ref(),
+                        None,
+                        TraceSide::New,
+                    );
+                    let old = old
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+                    (old, new)
+                })
+            } else {
+                let old = prepare_side(
+                    old_path,
+                    &old_options,
+                    retention,
+                    source_directory.as_ref(),
+                    trace.as_deref_mut(),
+                    TraceSide::Old,
+                );
+                let new = prepare_side(
+                    new_path,
+                    &new_options,
+                    retention,
+                    source_directory.as_ref(),
+                    trace.as_deref_mut(),
+                    TraceSide::New,
+                );
+                (old, new)
+            };
+            // Old-side failures are reported first, as in the sequential path.
+            let (old_prepared, old_meta, old_source_cache) = old_result?;
+            let (new_prepared, new_meta, new_source_cache) = new_result?;
             (
                 old_prepared,
                 old_meta,
