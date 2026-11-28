@@ -35,7 +35,7 @@ pub mod verify;
 
 use std::{
     collections::{HashMap, HashSet},
-    rc::Rc,
+    sync::Arc,
 };
 
 mod furniture;
@@ -607,7 +607,7 @@ pub fn intern_tokens(old: &[Token], new: &[Token]) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Equal pairs of one alignment, strictly increasing on both sides.
-type Spine = Rc<Vec<(usize, usize)>>;
+type Spine = Arc<Vec<(usize, usize)>>;
 
 /// One promoted-pair set used as an alignment key.
 type PromotedSet = Vec<(usize, usize)>;
@@ -653,7 +653,7 @@ const CONTENTS_RULE: script::MoveRule = script::MoveRule {
 /// promoted pairs, so one result serves every later request with that key.
 struct AlignmentCache {
     entries: HashMap<(AlignmentStrategy, PromotedSet), Spine>,
-    refined: HashMap<(AlignmentStrategy, PromotedSet), Rc<RefinedScript>>,
+    refined: HashMap<(AlignmentStrategy, PromotedSet), Arc<RefinedScript>>,
     segments: align::SegmentCache,
 }
 
@@ -683,7 +683,7 @@ impl AlignmentCache {
     ) -> Spine {
         let key = (strategy, promoted.to_vec());
         if let Some(cached) = self.entries.get(&key) {
-            return Rc::clone(cached);
+            return Arc::clone(cached);
         }
         let DiffStreams {
             old_ids,
@@ -709,8 +709,8 @@ impl AlignmentCache {
                 &mut self.segments,
             ),
         };
-        let aligned = Rc::new(aligned);
-        self.entries.insert(key, Rc::clone(&aligned));
+        let aligned = Arc::new(aligned);
+        self.entries.insert(key, Arc::clone(&aligned));
         aligned
     }
 
@@ -724,7 +724,7 @@ impl AlignmentCache {
         promoted: &[(usize, usize)],
         spine: &Spine,
         streams: &DiffStreams<'_>,
-    ) -> Rc<RefinedScript> {
+    ) -> Arc<RefinedScript> {
         let DiffStreams {
             old,
             new,
@@ -734,12 +734,12 @@ impl AlignmentCache {
         } = *streams;
         let key = (strategy, promoted.to_vec());
         if let Some(cached) = self.refined.get(&key) {
-            return Rc::clone(cached);
+            return Arc::clone(cached);
         }
-        let spine = Rc::new(refine_residual_gaps(spine, old_ids, new_ids));
+        let spine = Arc::new(refine_residual_gaps(spine, old_ids, new_ids));
         let base = script::build_script_base(old, new, &spine);
-        let refined = Rc::new(RefinedScript { spine, base });
-        self.refined.insert(key, Rc::clone(&refined));
+        let refined = Arc::new(RefinedScript { spine, base });
+        self.refined.insert(key, Arc::clone(&refined));
         refined
     }
 
@@ -771,12 +771,12 @@ impl Selection {
         changes: Vec<Change>,
     ) {
         if let Some((previous_spine, previous_changes)) = &self.considered
-            && Rc::ptr_eq(previous_spine, &spine)
+            && Arc::ptr_eq(previous_spine, &spine)
             && *previous_changes == changes
         {
             return;
         }
-        self.considered = Some((Rc::clone(&spine), changes.clone()));
+        self.considered = Some((Arc::clone(&spine), changes.clone()));
         self.consider(streams, strategy, rule_rank, spine, changes);
     }
 
@@ -806,7 +806,7 @@ impl Selection {
                 count,
                 rule_rank,
                 strategy,
-                spine: Rc::new(spine),
+                spine: Arc::new(spine),
                 changes,
             });
         }
@@ -857,9 +857,13 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
     // highest rule rank, because that is the variant the full evaluation would
     // have preferred at equal changed-token counts.
     let dot_leaders = script::DotLeaderCache::new(old, new);
-    let mut cache = AlignmentCache::new();
-    let mut selection = Selection::default();
-    for strategy in [AlignmentStrategy::Information, AlignmentStrategy::Runs] {
+    // Each strategy keeps its own alignment cache and is independent of the
+    // other, so the two run on separate OS threads. Their recorded variants are
+    // merged in the original strategy order, which keeps the tie-breaking
+    // identical to a sequential evaluation.
+    let evaluate = |strategy: AlignmentStrategy| {
+        let mut cache = AlignmentCache::new();
+        let mut records = Vec::new();
         let (baseline_spine, baseline_changes, baseline_candidates) = diff_once(
             &streams,
             strategy,
@@ -870,9 +874,9 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
             &dot_leaders,
         );
         if !baseline_candidates {
-            selection.record(&streams, strategy, 2, baseline_spine, baseline_changes);
+            records.push((2, baseline_spine, baseline_changes));
             cache.release(strategy);
-            continue;
+            return records;
         }
         let (information_spine, information_changes, _) = diff_once(
             &streams,
@@ -895,26 +899,36 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
             );
             (spine, changes)
         } else {
-            (Rc::clone(&information_spine), information_changes.clone())
+            (Arc::clone(&information_spine), information_changes.clone())
         };
         // Record every rule with its own rank. When two rules produce the same
         // script the higher rank already dominates the lower one, so the extra
         // entry changes neither the selected script nor the tie-breaking.
-        selection.record(&streams, strategy, 2, richer_spine, richer_changes);
-        selection.record(
-            &streams,
-            strategy,
-            1,
-            information_spine,
-            information_changes,
-        );
-        selection.record(&streams, strategy, 0, baseline_spine, baseline_changes);
+        records.push((2, richer_spine, richer_changes));
+        records.push((1, information_spine, information_changes));
+        records.push((0, baseline_spine, baseline_changes));
         cache.release(strategy);
+        records
+    };
+    let strategies = [AlignmentStrategy::Information, AlignmentStrategy::Runs];
+    let evaluated = std::thread::scope(|scope| {
+        let first = scope.spawn(|| evaluate(AlignmentStrategy::Information));
+        let second = evaluate(AlignmentStrategy::Runs);
+        let first = first
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        [first, second]
+    });
+    let mut selection = Selection::default();
+    for (strategy, records) in strategies.into_iter().zip(evaluated) {
+        for (rank, spine, changes) in records {
+            selection.record(&streams, strategy, rank, spine, changes);
+        }
     }
     let best = selection
         .best
         .expect("at least one diff variant was evaluated");
-    let spine = Rc::try_unwrap(best.spine).unwrap_or_else(|shared| (*shared).clone());
+    let spine = Arc::try_unwrap(best.spine).unwrap_or_else(|shared| (*shared).clone());
     let mut changes = best.changes;
     reclassify_reading_order(&streams, &mut changes);
     verify(old, new, &changes)?;
@@ -1044,7 +1058,7 @@ fn diff_once(
                 script::script_from_base(&context, &refined.base, rule).0
             };
             return (
-                Rc::clone(&refined.spine),
+                Arc::clone(&refined.spine),
                 changes,
                 first_round_candidates.unwrap_or(false),
             );
@@ -1056,7 +1070,7 @@ fn diff_once(
             let refined = cache.refine(strategy, &promoted, &spine, streams);
             let changes = script::script_from_base(&context, &refined.base, rule).0;
             return (
-                Rc::clone(&refined.spine),
+                Arc::clone(&refined.spine),
                 changes,
                 first_round_candidates.unwrap_or(false),
             );
