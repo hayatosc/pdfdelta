@@ -5,9 +5,9 @@ use pdfdelta_core::{
     document::{
         BackendIdentity, Channel, ChannelCoverage, ComparisonContract, CorrespondenceScope,
         DocumentComparisonLimits, DocumentGraph, DocumentView, DocumentViewComparison,
-        EvidenceFailure, EvidenceIssue, EvidenceLimits, EvidenceStore, HierarchyLimits,
-        InterpretationStatus, KeyDomain, MatchingChannels, MatchingLimits, NodeContent, NodeId,
-        TableRefinements, compare_document_views, document_coverage, refine_table_views,
+        EvidenceFailure, EvidenceIssue, EvidenceStore, HierarchyLimits, InterpretationStatus,
+        KeyDomain, MatchingChannels, MatchingLimits, NodeContent, NodeId, TableRefinements,
+        compare_document_views, compare_validated_documents, document_coverage, refine_table_views,
     },
     model::PageId,
     options::PipelineOptions,
@@ -160,6 +160,40 @@ pub(super) struct ImageReport {
     pub comparison: ImageDiff,
 }
 
+/// Comparison limits derived only from the selected channels and whether flow
+/// owns the text channel.
+pub(crate) fn comparison_limits(
+    channels: &BTreeSet<Channel>,
+    flow_owns_text: bool,
+) -> DocumentComparisonLimits {
+    let mut matching_channels = MatchingChannels::from(channels);
+    if flow_owns_text {
+        matching_channels.text = false;
+    }
+    // The flow engine owns text whenever it is selected. When text is not a
+    // selected channel, text views remain available as relationship
+    // correspondence context, but their local comparisons must not become exit
+    // evidence: they are superseded as they are when flow owns the text
+    // channel. Without this, a forms- or relations-only run could exit 1 on a
+    // text difference the caller did not select.
+    let text_superseded = flow_owns_text || !channels.contains(&Channel::Text);
+    DocumentComparisonLimits {
+        matching: MatchingLimits {
+            channels: matching_channels,
+            ..MatchingLimits::default()
+        },
+        // Local text comparisons do not become exit evidence when flow owns
+        // the text channel or text is unselected.
+        supersede_text: text_superseded,
+        // Page rasters remain review context, not a second diff of native text.
+        visual: pdfdelta_core::document::VisualCandidateLimits {
+            include_composited_pages: false,
+            ..Default::default()
+        },
+        ..DocumentComparisonLimits::default()
+    }
+}
+
 pub fn compare(
     old_input: ComparisonInput<'_>,
     new_input: ComparisonInput<'_>,
@@ -198,8 +232,8 @@ pub fn compare(
             )?,
         ),
     };
-    let (old, old_bytes, old_images, old_image_cpu, old_render_cpu) = old_collected;
-    let (new, new_bytes, new_images, new_image_cpu, new_render_cpu) = new_collected;
+    let (old_store, old_bytes, old_images, old_image_cpu, old_render_cpu) = old_collected;
+    let (new_store, new_bytes, new_images, new_image_cpu, new_render_cpu) = new_collected;
     let image_diff = match (old_images, new_images) {
         (Some(old), Some(new)) => {
             let comparison = compare_images(&old, &new).map_err(DiffError::from)?;
@@ -211,78 +245,89 @@ pub fn compare(
         }
         _ => None,
     };
-    let mut matching_channels = MatchingChannels::from(&options.channels);
-    if options.flow_text.is_some() {
-        matching_channels.text = false;
-    }
-    // The flow engine owns text whenever it is selected. When text is not a
-    // selected channel, text views remain available as relationship
-    // correspondence context, but their local comparisons must not become exit
-    // evidence: they are superseded as they are when flow owns the text
-    // channel. Without this, a forms- or relations-only run could exit 1 on a
-    // text difference the caller did not select.
-    let text_superseded = options.flow_text.is_some() || !options.channels.contains(&Channel::Text);
-    let limits = DocumentComparisonLimits {
-        matching: MatchingLimits {
-            channels: matching_channels,
-            ..MatchingLimits::default()
-        },
-        // Local text comparisons do not become exit evidence when flow owns
-        // the text channel or text is unselected.
-        supersede_text: text_superseded,
-        // Page rasters remain review context, not a second diff of native text.
-        visual: pdfdelta_core::document::VisualCandidateLimits {
-            include_composited_pages: false,
-            ..Default::default()
-        },
-        ..DocumentComparisonLimits::default()
-    };
+    let limits = comparison_limits(&options.channels, options.flow_text.is_some());
     let graph_span = crate::profile::span("evidence_graphs");
     // Both graphs are built and retained for the comparison anyway, and each
     // build spends part of its time in serial layout reconstruction. They only
     // compute, so two OS threads overlap the serial parts without any child
     // process or blocking wait.
-    let (mut old_graph, mut new_graph) = std::thread::scope(|scope| {
-        let old_graph = scope
-            .spawn(|| DocumentGraph::from_evidence(&old, pipeline, limits.evidence, limits.graph));
-        let new_graph = DocumentGraph::from_evidence(&new, pipeline, limits.evidence, limits.graph);
+    let (old_validated_graph, new_validated_graph) = std::thread::scope(|scope| {
+        let old_graph = scope.spawn(|| {
+            DocumentGraph::from_evidence_owned(old_store, pipeline, limits.evidence, limits.graph)
+        });
+        let new_graph =
+            DocumentGraph::from_evidence_owned(new_store, pipeline, limits.evidence, limits.graph);
         let old_graph = old_graph
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload))?;
         Ok::<_, DiffError>((old_graph, new_graph.map_err(DiffError::from)?))
     })?;
     drop(graph_span);
-    let table_refinements = {
-        let _refine = crate::profile::span("table_refinement");
-        if limits.matching.channels.text {
-            refine_table_views(&mut old_graph, &mut new_graph, &old, &new, pipeline, limits)
-                .map_err(DiffError::from)?
-        } else {
-            TableRefinements {
-                old: Vec::new(),
-                new: Vec::new(),
-                exhaustive: true,
-            }
-        }
-    };
     let compare_span = crate::profile::span("shared_evidence_compare");
-    let mut comparison = compare_document_views(
-        DocumentView {
-            evidence: &old,
-            graph: &old_graph,
-        },
-        DocumentView {
-            evidence: &new,
-            graph: &new_graph,
-        },
-        CorrespondenceScope {
-            old: NodeId(0),
-            new: NodeId(0),
-        },
-        limits,
-        HierarchyLimits::default(),
-    )
-    .map_err(DiffError::from)?;
+    let (old, old_graph, new, new_graph, table_refinements, mut comparison) =
+        if limits.matching.channels.text {
+            // Refinement mutates both graphs, which drops their proof. It
+            // validates the graphs before and after the mutation, so the
+            // ordinary comparison entry point revalidates once more.
+            let (mut old_graph, old) = old_validated_graph.into_parts();
+            let (mut new_graph, new) = new_validated_graph.into_parts();
+            let refine = crate::profile::span("table_refinement");
+            let table_refinements =
+                refine_table_views(&mut old_graph, &mut new_graph, &old, &new, pipeline, limits)
+                    .map_err(DiffError::from)?;
+            let comparison = compare_document_views(
+                DocumentView {
+                    evidence: &old,
+                    graph: &old_graph,
+                },
+                DocumentView {
+                    evidence: &new,
+                    graph: &new_graph,
+                },
+                CorrespondenceScope {
+                    old: NodeId(0),
+                    new: NodeId(0),
+                },
+                limits,
+                HierarchyLimits::default(),
+            )
+            .map_err(DiffError::from)?;
+            drop(refine);
+            (
+                old,
+                old_graph,
+                new,
+                new_graph,
+                table_refinements,
+                comparison,
+            )
+        } else {
+            let comparison = compare_validated_documents(
+                &old_validated_graph,
+                &new_validated_graph,
+                CorrespondenceScope {
+                    old: NodeId(0),
+                    new: NodeId(0),
+                },
+                limits,
+                HierarchyLimits::default(),
+            )
+            .map_err(DiffError::from)?;
+            let (old_graph, old) = old_validated_graph.into_parts();
+            let (new_graph, new) = new_validated_graph.into_parts();
+            (
+                old,
+                old_graph,
+                new,
+                new_graph,
+                TableRefinements {
+                    old: Vec::new(),
+                    new: Vec::new(),
+                    exhaustive: true,
+                },
+                comparison,
+            )
+        };
     drop(compare_span);
     // When no page raster was produced, composited-page visual candidates were
     // never enumerated. Record that gap instead of leaving the visual search
@@ -987,7 +1032,6 @@ pub(crate) fn collect(
     limit_scale: f64,
 ) -> Result<CollectedEvidence, DiffError> {
     let parse_limits = ParseLimits::default();
-    let limits = EvidenceLimits::default();
     let read_span = crate::profile::span("evidence_read");
     let bytes = read_limited_typed(input.path, parse_limits.max_input_bytes).map_err(|error| {
         input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
@@ -1071,7 +1115,6 @@ pub(crate) fn collect(
             }
         }
     }
-    store.validate(limits).map_err(DiffError::from)?;
     Ok((
         store,
         retain_input.then_some(bytes),

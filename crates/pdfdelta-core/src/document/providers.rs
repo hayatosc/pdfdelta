@@ -5,7 +5,7 @@ use crate::{Result, model::GlyphId, normalize::ComparableToken, options::Pipelin
 use super::{
     BackendKind, DocumentGraph, EdgeKind, EvidenceLimits, EvidenceStore, GraphEdge, GraphLimits,
     GraphNode, IdentityKey, NodeContent, NodeId, NodeKind, SourceRef, StructuredValue,
-    TextNormalization, TextView, ViewBasis,
+    TextNormalization, TextView, ValidatedGraph, ViewBasis,
     evidence::{bounded, invalid},
     graph::charge,
 };
@@ -28,7 +28,42 @@ impl DocumentGraph {
         evidence_limits: EvidenceLimits,
         graph_limits: GraphLimits,
     ) -> Result<Self> {
-        let mut graph = Self::from_native(store, options, evidence_limits, graph_limits)?;
+        Self::from_evidence_impl(store, options, evidence_limits, graph_limits, false)
+    }
+
+    /// Builds and validates evidence views while taking ownership of the
+    /// store, returning them together as a reusable validation proof.
+    ///
+    /// # Errors
+    /// Matches [`Self::from_evidence`].
+    pub fn from_evidence_owned(
+        store: EvidenceStore,
+        options: PipelineOptions,
+        evidence_limits: EvidenceLimits,
+        graph_limits: GraphLimits,
+    ) -> Result<ValidatedGraph> {
+        let graph =
+            Self::from_evidence_impl(&store, options, evidence_limits, graph_limits, false)?;
+        Ok(ValidatedGraph::new(
+            graph,
+            store,
+            evidence_limits,
+            graph_limits,
+        ))
+    }
+
+    fn from_evidence_impl(
+        store: &EvidenceStore,
+        options: PipelineOptions,
+        evidence_limits: EvidenceLimits,
+        graph_limits: GraphLimits,
+        store_prevalidated: bool,
+    ) -> Result<Self> {
+        let mut graph = if store_prevalidated {
+            Self::from_native_impl(store, options, evidence_limits, graph_limits, false)?
+        } else {
+            Self::from_native(store, options, evidence_limits, graph_limits)?
+        };
         bounded(
             graph
                 .nodes

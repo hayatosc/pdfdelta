@@ -247,6 +247,68 @@ impl EvidenceStore {
     }
 }
 
+/// Owned graph and evidence store that passed validation together.
+///
+/// Constructing this wrapper is the only way to obtain the proof, and its
+/// fields cannot be mutated while the wrapper exists. Conversion back to plain
+/// parts drops the proof, so later use must validate again.
+pub struct ValidatedGraph {
+    graph: DocumentGraph,
+    store: EvidenceStore,
+    evidence_limits: EvidenceLimits,
+    graph_limits: GraphLimits,
+}
+
+impl ValidatedGraph {
+    pub(crate) fn new(
+        graph: DocumentGraph,
+        store: EvidenceStore,
+        evidence_limits: EvidenceLimits,
+        graph_limits: GraphLimits,
+    ) -> Self {
+        Self {
+            graph,
+            store,
+            evidence_limits,
+            graph_limits,
+        }
+    }
+
+    #[must_use]
+    pub fn graph(&self) -> &DocumentGraph {
+        &self.graph
+    }
+
+    #[must_use]
+    pub fn store(&self) -> &EvidenceStore {
+        &self.store
+    }
+
+    #[must_use]
+    pub fn evidence_limits(&self) -> EvidenceLimits {
+        self.evidence_limits
+    }
+
+    #[must_use]
+    pub fn graph_limits(&self) -> GraphLimits {
+        self.graph_limits
+    }
+
+    #[must_use]
+    pub fn view(&self) -> crate::document::DocumentView<'_> {
+        crate::document::DocumentView {
+            evidence: &self.store,
+            graph: &self.graph,
+        }
+    }
+
+    /// Drops the validation proof and returns the graph and its store.
+    #[must_use]
+    pub fn into_parts(self) -> (DocumentGraph, EvidenceStore) {
+        (self.graph, self.store)
+    }
+}
+
 impl DocumentGraph {
     /// Checks source accounting and graph invariants without assuming one global order.
     ///

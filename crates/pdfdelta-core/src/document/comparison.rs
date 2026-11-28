@@ -7,7 +7,7 @@ use crate::Result;
 use super::{
     CorrespondenceScope, DocumentGraph, EvidenceLimits, EvidenceStore, GraphLimits,
     InterpretationStatus, LocalComparisonLimits, LocalViewComparison, MatchingLimits, NodeContent,
-    NodeId, ProposalBasis, ScopeMatching, ScopeProposals, VisualCandidateLimits,
+    NodeId, ProposalBasis, ScopeMatching, ScopeProposals, ValidatedGraph, VisualCandidateLimits,
     VisualCandidateSearch, compare_local_views, dependencies::candidate_dependencies,
     propose_scope_correspondences, solve_correspondence_scope, visual::append_visual_candidates,
 };
@@ -234,15 +234,49 @@ pub fn compare_document_views(
     limits: DocumentComparisonLimits,
     hierarchy: HierarchyLimits,
 ) -> Result<DocumentViewComparison> {
+    old.graph
+        .validate(old.evidence, limits.evidence, limits.graph)?;
+    new.graph
+        .validate(new.evidence, limits.evidence, limits.graph)?;
+    compare_views(old, new, root, limits, hierarchy)
+}
+
+/// Compares graphs that already carry their evidence validation proof.
+///
+/// # Errors
+/// Rejects a zero scope budget, comparison limits that differ from the limits
+/// the graphs were validated with, and malformed local inputs.
+pub fn compare_validated_documents(
+    old: &ValidatedGraph,
+    new: &ValidatedGraph,
+    root: CorrespondenceScope,
+    limits: DocumentComparisonLimits,
+    hierarchy: HierarchyLimits,
+) -> Result<DocumentViewComparison> {
+    if limits.evidence != old.evidence_limits()
+        || limits.evidence != new.evidence_limits()
+        || limits.graph != old.graph_limits()
+        || limits.graph != new.graph_limits()
+    {
+        return Err(super::evidence::invalid(
+            "comparison limits differ from the validated graph limits",
+        ));
+    }
+    compare_views(old.view(), new.view(), root, limits, hierarchy)
+}
+
+fn compare_views(
+    old: DocumentView<'_>,
+    new: DocumentView<'_>,
+    root: CorrespondenceScope,
+    limits: DocumentComparisonLimits,
+    hierarchy: HierarchyLimits,
+) -> Result<DocumentViewComparison> {
     if hierarchy.max_scopes == 0 {
         return Err(super::evidence::invalid(
             "document comparison requires a root scope budget",
         ));
     }
-    old.graph
-        .validate(old.evidence, limits.evidence, limits.graph)?;
-    new.graph
-        .validate(new.evidence, limits.evidence, limits.graph)?;
     let old_nodes: BTreeMap<_, _> = old.graph.nodes.iter().map(|node| (node.id, node)).collect();
     let new_nodes: BTreeMap<_, _> = new.graph.nodes.iter().map(|node| (node.id, node)).collect();
     let mut document = DocumentViewComparison {
