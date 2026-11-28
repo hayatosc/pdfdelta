@@ -371,6 +371,12 @@ fn main() -> ExitCode {
                     let serial_sides = preparation
                         .as_ref()
                         .is_some_and(flow_cmd::PreparationEstimate::needs_serial_sides);
+                    // A per-side child holds its own extraction, candidates, and
+                    // evidence, so the pair budget differs from the in-process
+                    // flow budget.
+                    let serial_prepared_sides = preparation
+                        .as_ref()
+                        .is_some_and(flow_cmd::PreparationEstimate::needs_serial_prepared_sides);
                     let collect_together = channels
                         .contains(&pdfdelta_core::document::Channel::Text)
                         && !preparation
@@ -389,7 +395,7 @@ fn main() -> ExitCode {
                                     std::path::Path::new(new),
                                     &command,
                                     &channels,
-                                    serial_sides,
+                                    serial_prepared_sides,
                                 )
                             })
                             .transpose()?;

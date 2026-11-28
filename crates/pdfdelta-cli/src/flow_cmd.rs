@@ -641,15 +641,15 @@ pub(crate) fn cache_side_from_extraction(
             encoded_image_pages.push((page, hash));
         }
     }
-    let candidates = pdfdelta_diff::candidates(document).map_err(|error| {
-        DiffError::from(error).with_context("failed to reconstruct reading order")
-    })?;
+    // Build and write one hypothesis at a time: the evidence store keeps the
+    // extraction, so retaining all three hypotheses next to it is the child's
+    // peak.
     let file = File::create(context.candidates).map_err(|error| {
         DiffError::backend(format!("cannot create cached flow candidates: {error}"))
     })?;
     let mut writer = BufWriter::new(file);
-    candidates.write_cache(&mut writer).map_err(|error| {
-        DiffError::backend(format!("cannot write cached flow candidates: {error}"))
+    OrderCandidates::write_cache_from_document(document, false, &mut writer).map_err(|error| {
+        DiffError::from(error).with_context("failed to write cached flow candidates")
     })?;
     writer.flush().map_err(|error| {
         DiffError::backend(format!("cannot flush cached flow candidates: {error}"))
@@ -749,12 +749,29 @@ pub(crate) fn render_text(comparison: &FlowComparison) -> String {
 /// above the 3.4 GB flow budget; evidence collection runs after flow above the
 /// lower 2.6 GB budget because it adds the evidence stores and a bounded
 /// native worker child.
+///
+/// A side prepared by its own bounded child keeps its extraction, its order
+/// candidates, and its evidence store in one process, and the parent keeps only
+/// the compact candidates and stores. Two such children therefore use a
+/// different budget: [`Self::PREPARED_BUDGET_BYTES`]. Above it the sides are
+/// prepared one after the other, so no run ever holds two child extractions at
+/// once.
 pub(crate) struct PreparationEstimate(Option<u64>);
 
 impl PreparationEstimate {
     const BYTES_PER_PAGE: u64 = 1_550_000;
     const FLOW_BUDGET_BYTES: u64 = 3_400_000_000;
     const COLLECTION_BUDGET_BYTES: u64 = 2_600_000_000;
+    /// Concurrent ceiling for two per-side preparation children.
+    ///
+    /// Each child holds one side's extraction, one order hypothesis, and the
+    /// evidence it transports, which is the same order of magnitude as the
+    /// per-page figure above. The measured worst case is gcc at 1.43 GB per
+    /// child for 1,093 pages; the parent adds under a gigabyte of compact
+    /// candidates, stores, and diff state. A pair at this threshold therefore
+    /// peaks below 5 GB of the 6 GB workload budget. Larger pairs prepare one
+    /// side at a time, so no run holds two child extractions at once.
+    const PREPARED_BUDGET_BYTES: u64 = 4_000_000_000;
 
     pub(crate) fn measure(old: &Path, new: &Path) -> Self {
         if old == Path::new("-") || new == Path::new("-") {
@@ -786,6 +803,12 @@ impl PreparationEstimate {
     pub(crate) fn needs_serial_collection(&self) -> bool {
         self.0
             .is_some_and(|bytes| bytes > Self::COLLECTION_BUDGET_BYTES)
+    }
+
+    /// Whether two per-side preparation children would exceed their budget.
+    pub(crate) fn needs_serial_prepared_sides(&self) -> bool {
+        self.0
+            .is_some_and(|bytes| bytes > Self::PREPARED_BUDGET_BYTES)
     }
 }
 
