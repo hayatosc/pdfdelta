@@ -2054,12 +2054,20 @@ impl<'a> GlyphLookup<'a> {
     /// such documents before any token lookup happens.
     pub(crate) fn new(document: &'a Document<Glyph>) -> Self {
         let items = document.items();
-        let len = items.len() as u64;
-        if items.iter().all(|glyph| glyph.id.0 < len) {
-            let mut direct = vec![None; items.len()];
+        let width = items
+            .iter()
+            .map(|glyph| glyph.id.0)
+            .max()
+            .and_then(|max_id| {
+                let width = usize::try_from(max_id.checked_add(1)?).ok()?;
+                (width <= items.len().saturating_mul(2).max(1024)).then_some(width)
+            });
+        if let Some(width) = width {
+            let mut direct = vec![None; width];
             let mut unique = true;
             for glyph in items {
-                let slot = usize::try_from(glyph.id.0).expect("validated against len above");
+                let slot = usize::try_from(glyph.id.0)
+                    .expect("direct table width was derived from this id");
                 if direct[slot].replace(glyph).is_some() {
                     unique = false;
                     break;

@@ -1142,9 +1142,12 @@ fn normalize_blocks_impl(
     retain_comparison_evidence: bool,
 ) -> Result<Vec<NormalizedBlock>> {
     let glyphs = index_glyphs(document)?;
-    let lines = index_lines(lines)?;
+    let lines = LineIndex::new(lines)?;
     let mut block_ids = HashSet::with_capacity(blocks.len());
-    let mut assigned_lines = HashSet::new();
+    let mut assigned_lines = lines.dense_len().map_or_else(
+        || LineSeen::Hashed(HashSet::new()),
+        |len| LineSeen::Dense(vec![false; len]),
+    );
     let mut assigned_glyphs = glyphs.dense_len().map_or_else(
         || GlyphSeen::Hashed(HashSet::new()),
         |len| GlyphSeen::Dense(vec![false; len]),
@@ -1459,17 +1462,105 @@ struct RawBlock {
     page_break_following_glyphs: Vec<GlyphId>,
 }
 
-fn index_lines(lines: &[Line]) -> Result<HashMap<LineId, &Line>> {
-    let mut indexed = HashMap::with_capacity(lines.len());
-    for line in lines {
-        if indexed.insert(line.id, line).is_some() {
-            return Err(Error::Unresolved(format!(
-                "duplicate line id {}",
-                line.id.0
-            )));
+/// Id lookup for reconstructed lines.
+///
+/// Line ids are sequential unless an earlier stage filtered a document, so a
+/// direct table covers the common case including small holes. Only ids far
+/// beyond the line count fall back to hashing.
+enum LineIndex<'a> {
+    Direct {
+        slots: Vec<Option<&'a Line>>,
+        count: usize,
+    },
+    Hashed(HashMap<LineId, &'a Line>),
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(lines: &'a [Line]) -> Result<Self> {
+        let width = lines.iter().map(|line| line.id.0).max().and_then(|max_id| {
+            let width = usize::try_from(max_id.checked_add(1)?).ok()?;
+            (width <= lines.len().saturating_mul(2).max(1024)).then_some(width)
+        });
+        if let Some(width) = width {
+            let mut slots = vec![None; width];
+            for line in lines {
+                let slot = usize::try_from(line.id.0)
+                    .expect("direct table width was derived from this id");
+                if slots[slot].replace(line).is_some() {
+                    return Err(Error::Unresolved(format!(
+                        "duplicate line id {}",
+                        line.id.0
+                    )));
+                }
+            }
+            return Ok(Self::Direct {
+                slots,
+                count: lines.len(),
+            });
+        }
+        let mut indexed = HashMap::with_capacity(lines.len());
+        for line in lines {
+            if indexed.insert(line.id, line).is_some() {
+                return Err(Error::Unresolved(format!(
+                    "duplicate line id {}",
+                    line.id.0
+                )));
+            }
+        }
+        Ok(Self::Hashed(indexed))
+    }
+
+    fn get(&self, id: LineId) -> Option<&'a Line> {
+        match self {
+            Self::Direct { slots, .. } => usize::try_from(id.0)
+                .ok()
+                .and_then(|index| slots.get(index))
+                .copied()
+                .flatten(),
+            Self::Hashed(indexed) => indexed.get(&id).copied(),
         }
     }
-    Ok(indexed)
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct { count, .. } => *count,
+            Self::Hashed(indexed) => indexed.len(),
+        }
+    }
+
+    fn dense_len(&self) -> Option<usize> {
+        match self {
+            Self::Direct { slots, .. } => Some(slots.len()),
+            Self::Hashed(_) => None,
+        }
+    }
+}
+
+/// Duplicate-detection set for line ids, with the same dense/hashed split as
+/// [`LineIndex`] and [`GlyphSeen`].
+enum LineSeen {
+    Dense(Vec<bool>),
+    Hashed(HashSet<LineId>),
+}
+
+impl LineSeen {
+    fn insert(&mut self, id: LineId) -> bool {
+        match self {
+            Self::Dense(seen) => {
+                let index = usize::try_from(id.0).expect("dense line ids fit usize");
+                seen.get_mut(index)
+                    .is_none_or(|seen| !std::mem::replace(seen, true))
+            }
+            Self::Hashed(seen) => seen.insert(id),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(seen) => seen.iter().filter(|seen| **seen).count(),
+            Self::Hashed(seen) => seen.len(),
+        }
+    }
 }
 
 /// Duplicate-detection set for glyph ids.
@@ -1507,9 +1598,9 @@ impl GlyphSeen {
 
 fn build_raw_block(
     block: &Block,
-    lines: &HashMap<LineId, &Line>,
+    lines: &LineIndex<'_>,
     glyphs: &GlyphIndex<'_>,
-    assigned_lines: &mut HashSet<LineId>,
+    assigned_lines: &mut LineSeen,
     assigned_glyphs: &mut GlyphSeen,
 ) -> Result<RawBlock> {
     let mut builder = RawBuilder::default();
@@ -1522,7 +1613,7 @@ fn build_raw_block(
                 line_id.0
             )));
         }
-        let line = lines.get(&line_id).ok_or_else(|| {
+        let line = lines.get(line_id).ok_or_else(|| {
             Error::Unresolved(format!(
                 "block {} references unknown line {}",
                 block.id.0, line_id.0
@@ -1767,11 +1858,17 @@ impl TextSource {
     }
 }
 
-fn block_pages(block: &Block, lines: &HashMap<LineId, &Line>) -> Vec<u32> {
+fn block_pages(block: &Block, lines: &LineIndex<'_>) -> Vec<u32> {
     let mut pages = block
         .lines
         .iter()
-        .map(|line_id| lines[line_id].page.0)
+        .map(|line_id| {
+            lines
+                .get(*line_id)
+                .expect("block lines were validated before page collection")
+                .page
+                .0
+        })
         .collect::<Vec<_>>();
     pages.sort_unstable();
     pages.dedup();
