@@ -104,6 +104,7 @@ impl ContentStreamGlyphExtractor {
         pdf: &dyn ParsedPdf,
         limits: ExtractionLimits,
         external_font_identities: &ExternalFontIdentities,
+        retain_layout_sidecars: bool,
     ) -> Result<ExtractionOutcome> {
         let pages = match pdf.pages() {
             Ok(pages) => pages,
@@ -121,6 +122,7 @@ impl ContentStreamGlyphExtractor {
         }
         let mut extraction =
             Extraction::new_with_external_font_identities(pdf, limits, external_font_identities);
+        extraction.retain_layout_sidecars = retain_layout_sidecars;
         let mut issues = pdf
             .issues()
             .iter()
@@ -165,13 +167,31 @@ impl ContentStreamGlyphExtractor {
         limits: ExtractionLimits,
         external_font_identities: &ExternalFontIdentities,
     ) -> Result<ExtractionOutcome> {
-        self.extract_outcome_inner(pdf, limits, external_font_identities)
+        self.extract_outcome_inner(pdf, limits, external_font_identities, true)
+    }
+
+    /// Extracts glyphs and paint identities without layout sidecars.
+    ///
+    /// The flow tokenizer drops vector lines, marked content, and per-glyph
+    /// displacement records before layout reconstruction. Omitting them here
+    /// preserves the same glyph and paint evidence while avoiding a second
+    /// full copy of those records during extraction.
+    ///
+    /// # Errors
+    /// Matches [`Self::extract_outcome_with_external_font_identities`].
+    pub fn extract_outcome_for_flow(
+        &self,
+        pdf: &dyn ParsedPdf,
+        limits: ExtractionLimits,
+        external_font_identities: &ExternalFontIdentities,
+    ) -> Result<ExtractionOutcome> {
+        self.extract_outcome_inner(pdf, limits, external_font_identities, false)
     }
 }
 
 impl GlyphExtractor for ContentStreamGlyphExtractor {
     fn extract(&self, pdf: &dyn ParsedPdf, limits: ExtractionLimits) -> Result<Document<Glyph>> {
-        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default())?
+        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default(), true)?
             .into_complete()
     }
 
@@ -180,7 +200,7 @@ impl GlyphExtractor for ContentStreamGlyphExtractor {
         pdf: &dyn ParsedPdf,
         limits: ExtractionLimits,
     ) -> Result<ExtractionOutcome> {
-        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default())
+        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default(), true)
     }
 }
 
@@ -192,6 +212,11 @@ struct Extraction<'a> {
     vector_lines: Vec<VectorLine>,
     marked_content: Vec<MarkedContent>,
     displacements: Vec<GlyphDisplacement>,
+    displacement_records: usize,
+    /// Reading-order tokenization reads only glyphs and paint identities.
+    /// Flow extraction therefore skips vector lines, marked content, and
+    /// displacement records instead of allocating evidence it would drop.
+    retain_layout_sidecars: bool,
     next_run: u32,
     run_overflow: bool,
     non_text_paint_bounds: Vec<NonTextPaint>,
@@ -884,6 +909,8 @@ impl<'a> Extraction<'a> {
             vector_lines: Vec::new(),
             marked_content: Vec::new(),
             displacements: Vec::new(),
+            displacement_records: 0,
+            retain_layout_sidecars: true,
             next_run: 1,
             run_overflow: false,
             non_text_paint_bounds: Vec::new(),
@@ -2772,55 +2799,58 @@ impl Extraction<'_> {
             state.text_run = self.next_run;
             self.next_run += 1;
         }
-        if self.displacements.len() >= self.limits.max_glyphs {
+        if self.displacement_records >= self.limits.max_glyphs {
             return Err(Error::LimitExceeded {
                 resource: "glyph displacement records",
                 limit: self.limits.max_glyphs,
             });
         }
-        let raw_code = self
-            .glyphs
-            .last()
-            .map(|last| last.raw_code.clone())
-            .unwrap_or_default();
-        self.displacements.push(GlyphDisplacement {
-            glyph: id,
-            page,
-            raw_code,
-            width_1000_em: glyph.width_1000_em,
-            font_size: state.graphics.font_size,
-            character_spacing: state.graphics.character_spacing,
-            word_spacing_applied: word_spacing,
-            horizontal_scale_percent: state.graphics.horizontal_scale_percent,
-            horizontal_scale: state.graphics.horizontal_scale,
-            rise: state.graphics.rise,
-            horizontal: !is_vertical,
-            run: state.text_run,
-            text_matrix: [
-                state.text_matrix.a,
-                state.text_matrix.b,
-                state.text_matrix.c,
-                state.text_matrix.d,
-                state.text_matrix.e,
-                state.text_matrix.f,
-            ],
-            ctm: [
-                state.graphics.ctm.a,
-                state.graphics.ctm.b,
-                state.graphics.ctm.c,
-                state.graphics.ctm.d,
-                state.graphics.ctm.e,
-                state.graphics.ctm.f,
-            ],
-            page_transform: [
-                page_geometry.transform.a,
-                page_geometry.transform.b,
-                page_geometry.transform.c,
-                page_geometry.transform.d,
-                page_geometry.transform.e,
-                page_geometry.transform.f,
-            ],
-        });
+        self.displacement_records += 1;
+        if self.retain_layout_sidecars {
+            let raw_code = self
+                .glyphs
+                .last()
+                .map(|last| last.raw_code.clone())
+                .unwrap_or_default();
+            self.displacements.push(GlyphDisplacement {
+                glyph: id,
+                page,
+                raw_code,
+                width_1000_em: glyph.width_1000_em,
+                font_size: state.graphics.font_size,
+                character_spacing: state.graphics.character_spacing,
+                word_spacing_applied: word_spacing,
+                horizontal_scale_percent: state.graphics.horizontal_scale_percent,
+                horizontal_scale: state.graphics.horizontal_scale,
+                rise: state.graphics.rise,
+                horizontal: !is_vertical,
+                run: state.text_run,
+                text_matrix: [
+                    state.text_matrix.a,
+                    state.text_matrix.b,
+                    state.text_matrix.c,
+                    state.text_matrix.d,
+                    state.text_matrix.e,
+                    state.text_matrix.f,
+                ],
+                ctm: [
+                    state.graphics.ctm.a,
+                    state.graphics.ctm.b,
+                    state.graphics.ctm.c,
+                    state.graphics.ctm.d,
+                    state.graphics.ctm.e,
+                    state.graphics.ctm.f,
+                ],
+                page_transform: [
+                    page_geometry.transform.a,
+                    page_geometry.transform.b,
+                    page_geometry.transform.c,
+                    page_geometry.transform.d,
+                    page_geometry.transform.e,
+                    page_geometry.transform.f,
+                ],
+            });
+        }
         state.text_matrix = state
             .text_matrix
             .concatenate(Matrix::translation(advance_x, advance_y)?)?;

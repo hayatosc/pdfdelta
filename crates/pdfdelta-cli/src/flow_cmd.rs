@@ -590,36 +590,41 @@ pub(crate) fn render_text(comparison: &FlowComparison) -> String {
     text
 }
 
-/// Combined page count above which flow preparation runs one side at a time.
+/// Budget for the concurrent preparation peak.
 ///
-/// Measured on gcc-13-3-to-13-4 (2,188 pages) and unicode-standard-15-to-16
-/// (~2,120 pages): keeping both extracted documents and their candidate
-/// streams alive peaks near 5 GB, while one side at a time stays near 3.4 GB.
-/// Smaller pairs (libreoffice 1,032 pages, nist 262) keep the faster
-/// concurrent path. The count is read from the parsed page tree, so it is a
-/// document property rather than a fixed pixel or time threshold.
-const SERIAL_PREPARATION_TOTAL_PAGES: usize = 1500;
+/// One side's extracted document, its visible glyphs, layout streams, and
+/// token streams are estimated at 2.1 MB per page from the measured
+/// gcc-13-3-to-13-4 (2,188 pages, 4.46 GB with layout sidecars omitted) and
+/// unicode-standard-15-to-16 (~2,120 pages) peaks. Keeping both sides below
+/// this budget leaves room for the evidence stores and worker children of the
+/// default command under the 6 GB run limit.
+const CONCURRENT_PREPARATION_BUDGET_BYTES: u64 = 3_400_000_000;
+const CONCURRENT_PREPARATION_BYTES_PER_PAGE: u64 = 2_100_000;
 
-/// Returns whether both inputs together exceed the serial-preparation page
-/// count. Unreadable or stdin inputs keep the default concurrent path; the
-/// real extraction reports their errors.
+/// Returns whether both inputs together are estimated to exceed the concurrent
+/// preparation budget. Unreadable or stdin inputs keep the default concurrent
+/// path; the real extraction reports their errors.
 pub(crate) fn inputs_need_serial_preparation(old: &Path, new: &Path) -> bool {
     if old == Path::new("-") || new == Path::new("-") {
         return false;
     }
-    let page_count = |path: &Path| -> Option<usize> {
+    let page_count = |path: &Path| -> Option<u64> {
         // A large file is already known to need serial preparation; counting
         // its pages would only read the whole input a second time.
         const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
         if std::fs::metadata(path).is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES) {
-            return Some(SERIAL_PREPARATION_TOTAL_PAGES);
+            return Some(u64::MAX);
         }
         let bytes = read_limited_typed(path, ParseLimits::default().max_input_bytes).ok()?;
         let pdf = parse_lopdf(bytes, ParseLimits::default(), None).ok()?;
-        pdf.pages().ok().map(|pages| pages.len())
+        pdf.pages().ok().map(|pages| pages.len() as u64)
     };
     match (page_count(old), page_count(new)) {
-        (Some(old), Some(new)) => old.saturating_add(new) > SERIAL_PREPARATION_TOTAL_PAGES,
+        (Some(old), Some(new)) => {
+            old.saturating_add(new)
+                .saturating_mul(CONCURRENT_PREPARATION_BYTES_PER_PAGE)
+                > CONCURRENT_PREPARATION_BUDGET_BYTES
+        }
         _ => false,
     }
 }
@@ -1351,15 +1356,25 @@ fn extract_side(
     let glyph_span =
         crate::profile::span("extract_glyphs").with_detail(|| format!("side={side:?}"));
     let extract = || {
-        ContentStreamGlyphExtractor
-            .extract_outcome_with_external_font_identities(
+        let extractor = ContentStreamGlyphExtractor;
+        let outcome = if options.cache.is_some() {
+            // A cache entry carries the full outcome; its sidecars still give
+            // later non-flow consumers the same evidence a cache hit always did.
+            extractor.extract_outcome_with_external_font_identities(
                 pdf.as_ref(),
                 options.extraction_limits,
                 options.font_identities,
             )
-            .map_err(|error| {
-                DiffError::from(error).with_context(format!("failed to extract {}", path.display()))
-            })
+        } else {
+            extractor.extract_outcome_for_flow(
+                pdf.as_ref(),
+                options.extraction_limits,
+                options.font_identities,
+            )
+        };
+        outcome.map_err(|error| {
+            DiffError::from(error).with_context(format!("failed to extract {}", path.display()))
+        })
     };
     let outcome = match options.cache {
         Some(cache) => cache
@@ -1422,12 +1437,20 @@ fn extract_side(
         .filter(|issue| is_image_only_issue(issue))
         .filter_map(issue_page)
         .collect::<BTreeSet<_>>();
+    // Keep only the page references needed by the image fallback. The parsed
+    // object tree is the largest transient of extraction; it must not stay
+    // alive through candidate construction or image child processes.
+    let image_pages = if image_issue_pages.is_empty() {
+        None
+    } else {
+        Some(pdf.pages().map_err(|error| {
+            DiffError::from(error).with_context(format!("failed to enumerate {}", path.display()))
+        })?)
+    };
+    drop(pdf);
     let mut encoded_image_pages = BTreeMap::new();
     let mut image_input = None;
-    if !image_issue_pages.is_empty() {
-        let pages = pdf.pages().map_err(|error| {
-            DiffError::from(error).with_context(format!("failed to enumerate {}", path.display()))
-        })?;
+    if let Some(pages) = image_pages {
         for &page in &image_issue_pages {
             let (encoded, cpu) = crate::image_hashes::collect_encoded_page(
                 &image_bytes,
