@@ -16,12 +16,14 @@ use hayro::hayro_syntax::{
     object::{Dict, Name, Stream},
     page::Resources,
 };
+use rayon::prelude::*;
+
 use pdfdelta_core::{
     document::{
         BackendIdentity, BackendKind, Channel, ChannelInventory, EvidenceFailure, EvidenceIssue,
-        EvidenceLimits, EvidenceStore, Raster, RenderedEvidence, SourceRef,
+        EvidenceLimits, EvidenceStore, PageEvidence, Raster, RenderedEvidence, SourceRef,
     },
-    model::Vec2,
+    model::{Rect, Vec2},
     pdf::{ObjectRef, PageRef, ParseLimits},
 };
 
@@ -82,6 +84,15 @@ const DOCUMENT_CPU_BUDGET_REASON: &str =
 /// distribution. Its expiry is reported as a distinct resource-limit reason
 /// that depends on machine load.
 const DOCUMENT_WALL_SAFETY_SECONDS: u64 = 600;
+
+/// Upper bound on page render children that run at once.
+///
+/// Each child is an independent process with its own address-space ceiling and
+/// page CPU budget, so concurrency changes only how long a document takes, not
+/// what any page reports: document-level accounting is replayed in page order
+/// after a chunk finishes. The bound keeps concurrent child responses small
+/// (one maximum-size raster is 24 MiB) and leaves the machine usable.
+const MAX_PARALLEL_PAGE_RENDERS: usize = 8;
 
 /// Child CPU and wall-clock budgets for channel rendering.
 ///
@@ -241,152 +252,279 @@ fn collect_with_budgets(
         budgets.page_cpu_seconds.saturating_mul(1_000_000),
     );
     let mut summary = RenderCpuSummary::default();
-    for page in &store.pages {
-        let mut attempted = false;
-        let result = (|| {
-            if password_supplied {
-                return Err((
-                    EvidenceFailure::Unsupported,
-                    "password-assisted rendering is not implemented".into(),
-                ));
-            }
-            let bounds = page.bounds.ok_or_else(|| {
-                (
-                    EvidenceFailure::Unresolved,
-                    "native page geometry is unavailable".into(),
-                )
-            })?;
-            let width = bounds.max.x - bounds.min.x;
-            let height = bounds.max.y - bounds.min.y;
-            if !width.is_finite()
-                || !height.is_finite()
-                || width <= 0.0
-                || height <= 0.0
-                || width.ceil() > f64::from(u16::MAX)
-                || height.ceil() > f64::from(u16::MAX)
-            {
-                return Err((
-                    EvidenceFailure::ResourceLimit,
-                    "page dimensions exceed the raster limit".into(),
-                ));
-            }
-            let (width, height) = (width.ceil() as u16, height.ceil() as u16);
-            let pixels = usize::from(width) * usize::from(height);
-            if pixels > MAX_PIXELS
-                || retained_bytes.saturating_add(pixels * 3)
-                    > EvidenceLimits::default().max_raster_bytes
-            {
-                return Err((
-                    EvidenceFailure::ResourceLimit,
-                    "retained raster budget exhausted".into(),
-                ));
-            }
-            if document_cpu.exhausted() {
-                return Err((
-                    EvidenceFailure::ResourceLimit,
-                    DOCUMENT_CPU_BUDGET_REASON.into(),
-                ));
-            }
-            let remaining = budgets
-                .document_wall
-                .checked_sub(started.elapsed())
-                .ok_or_else(|| {
-                    (
-                        EvidenceFailure::ResourceLimit,
-                        "document wall-clock safety stop expired; this outcome depends on machine load".into(),
-                    )
-                })?;
-            attempted = true;
-            let rendered = render_page(
+    // Page rendering dominates a multi-page comparison, and every page is an
+    // independent child process. Pages are launched a chunk at a time and the
+    // document-level budgets are charged in page order afterwards, so the
+    // retained evidence is exactly what a sequential walk would have kept.
+    let pages = store.pages.clone();
+    let concurrency = page_render_concurrency();
+    let mut next = 0;
+    while next < pages.len() {
+        let end = (next + concurrency).min(pages.len());
+        let elapsed = started.elapsed();
+        // Once the deterministic budgets are spent the remaining pages are
+        // evidence-only rejections; do not start children for them.
+        let launchable =
+            !password_supplied && !document_cpu.exhausted() && elapsed < budgets.document_wall;
+        let attempts: Vec<PageAttempt> = pages[next..end]
+            .par_iter()
+            .map(|page| {
+                let launch = PageLaunch {
+                    total_pages: pages.len(),
+                    page_refs,
+                    bytes,
+                    password_supplied,
+                    budgets,
+                    elapsed,
+                    launchable,
+                };
+                prepare_page(page, &launch)
+            })
+            .collect();
+        for (index, attempt) in (next..end).zip(attempts) {
+            let page = pages[index].page;
+            let mut sources = Vec::new();
+            let (kind, reason) = match attempt {
+                PageAttempt::Unrenderable(error) => error,
+                PageAttempt::Launched {
+                    bounds,
+                    pixels,
+                    elapsed,
+                    outcome,
+                } => {
+                    // The checks below repeat the pre-launch order of the
+                    // sequential walk against the state the walk would have
+                    // had at this page. A page the walk would have rejected is
+                    // reported as that rejection and its result is discarded,
+                    // so launching it early changes no evidence.
+                    let retained = retained_bytes.saturating_add(pixels * 3)
+                        <= EvidenceLimits::default().max_raster_bytes;
+                    if !retained {
+                        (
+                            EvidenceFailure::ResourceLimit,
+                            "retained raster budget exhausted".into(),
+                        )
+                    } else if document_cpu.exhausted() {
+                        (
+                            EvidenceFailure::ResourceLimit,
+                            DOCUMENT_CPU_BUDGET_REASON.into(),
+                        )
+                    } else if budgets.document_wall <= elapsed {
+                        (
+                            EvidenceFailure::ResourceLimit,
+                            "document wall-clock safety stop expired; this outcome depends on machine load".into(),
+                        )
+                    } else {
+                        match outcome.expect("a page the walk keeps was launched") {
+                            PageRenderOutcome::Rendered(raster, warned, page_cpu_micros) => {
+                                summary.rendered_pages += 1;
+                                summary.page_micros.push(page_cpu_micros);
+                                document_cpu.charge(page_cpu_micros);
+                                let id = store.rendered.len() as u64;
+                                retained_bytes += raster.rgb.len();
+                                store.rendered.push(RenderedEvidence {
+                                    id,
+                                    page,
+                                    backend,
+                                    raster,
+                                    composited_page: true,
+                                    polygon: vec![
+                                        Vec2 {
+                                            x: bounds.min.x,
+                                            y: bounds.max.y,
+                                        },
+                                        bounds.max,
+                                        Vec2 {
+                                            x: bounds.max.x,
+                                            y: bounds.min.y,
+                                        },
+                                        bounds.min,
+                                    ],
+                                });
+                                sources.push(SourceRef::Rendered { region: id });
+                                (EvidenceFailure::Unresolved, if warned {
+                                    "renderer reported interpretation warnings; retained pixels do not establish complete visible content"
+                                } else {
+                                    "page pixels retained; renderer feature coverage, annotation completeness, and content-region interpretation remain unverified"
+                                }.into())
+                            }
+                            PageRenderOutcome::ChildFailed(error) => {
+                                // A failed render attempt can consume up to the
+                                // per-page CPU budget without returning a
+                                // complete response, so charge the full page
+                                // budget.
+                                summary.failed_pages += 1;
+                                document_cpu.charge_failed_page();
+                                error
+                            }
+                            PageRenderOutcome::Unstarted(error) => {
+                                // The attempt stopped before a child existed, so
+                                // no child CPU is charged, but the page still
+                                // counts as an attempted render.
+                                summary.failed_pages += 1;
+                                error
+                            }
+                        }
+                    }
+                }
+            };
+            store.inventories.push(ChannelInventory {
+                page: Some(page),
+                channel: Channel::Visual,
+                backend,
+                sources: sources.clone(),
+                complete: false,
+            });
+            store.issues.push(EvidenceIssue {
+                boundary: None,
+                page: Some(page),
+                channel: Channel::Visual,
+                sources,
+                kind,
+                reason,
+            });
+        }
+        next = end;
+    }
+    summary.pages = store.pages.len();
+    summary.used_micros = document_cpu.used_micros;
+    summary
+}
+
+/// Number of page render children allowed to run at once.
+fn page_render_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MAX_PARALLEL_PAGE_RENDERS)
+}
+
+/// One page's render attempt, before document-level budgets are charged.
+enum PageAttempt {
+    /// The page cannot be rendered for a reason document state cannot change.
+    Unrenderable((EvidenceFailure, String)),
+    /// The page passed the stateless checks. `outcome` is `None` when the
+    /// document budgets were already spent at chunk start, so no child ran; the
+    /// replay then rejects the page with the budget reason it would have used.
+    Launched {
+        bounds: Rect,
+        pixels: usize,
+        elapsed: Duration,
+        outcome: Option<PageRenderOutcome>,
+    },
+}
+
+/// What one launched page attempt produced.
+enum PageRenderOutcome {
+    /// The child returned pixels, its interpretation-warning flag, and its CPU.
+    Rendered(Raster, bool, u64),
+    /// The child ran and failed, so the attempt charges the page CPU budget.
+    ChildFailed((EvidenceFailure, String)),
+    /// The attempt stopped before any child ran, for example because the page
+    /// reference is unavailable; it charges no child CPU.
+    Unstarted((EvidenceFailure, String)),
+}
+
+/// Inputs shared by every page attempt within one document.
+#[derive(Clone, Copy)]
+struct PageLaunch<'a> {
+    total_pages: usize,
+    page_refs: &'a [PageRef],
+    bytes: &'a [u8],
+    password_supplied: bool,
+    budgets: RenderBudgets,
+    /// Document elapsed time when the chunk started. The wall safety stop is
+    /// evaluated against it so the replay reaches the same decision after the
+    /// chunk finishes.
+    elapsed: Duration,
+    launchable: bool,
+}
+
+/// Runs the stateless part of one page's render attempt.
+fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
+    let PageLaunch {
+        total_pages,
+        page_refs,
+        bytes,
+        password_supplied,
+        budgets,
+        elapsed,
+        launchable,
+    } = *launch;
+    if password_supplied {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::Unsupported,
+            "password-assisted rendering is not implemented".into(),
+        ));
+    }
+    let Some(bounds) = page.bounds else {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::Unresolved,
+            "native page geometry is unavailable".into(),
+        ));
+    };
+    let width = bounds.max.x - bounds.min.x;
+    let height = bounds.max.y - bounds.min.y;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || width.ceil() > f64::from(u16::MAX)
+        || height.ceil() > f64::from(u16::MAX)
+    {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::ResourceLimit,
+            "page dimensions exceed the raster limit".into(),
+        ));
+    }
+    let (width, height) = (width.ceil() as u16, height.ceil() as u16);
+    let pixels = usize::from(width) * usize::from(height);
+    if pixels > MAX_PIXELS {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::ResourceLimit,
+            "retained raster budget exhausted".into(),
+        ));
+    }
+    // A missing page reference stops the attempt after the budget checks but
+    // before a child exists, so it is reported as an unstarted attempt rather
+    // than a child failure.
+    let reference = page_refs
+        .get(page.page.0 as usize)
+        .map(|reference| reference.0);
+    let outcome = if !launchable {
+        None
+    } else if let Some(reference) = reference {
+        let remaining = budgets.document_wall.saturating_sub(elapsed);
+        Some(
+            match render_page(
                 bytes,
                 PageRender {
                     page: page.page.0 as usize,
-                    pages: store.pages.len(),
-                    reference: page_refs
-                        .get(page.page.0 as usize)
-                        .ok_or_else(|| {
-                            (
-                                EvidenceFailure::Unresolved,
-                                "native page reference is unavailable".into(),
-                            )
-                        })?
-                        .0,
+                    pages: total_pages,
+                    reference,
                 },
                 width,
                 height,
                 remaining.min(budgets.page_wall),
                 budgets,
-            );
-            if rendered.is_err() {
-                // A failed render attempt can consume up to the per-page CPU
-                // budget without returning a complete response, so charge the
-                // full page budget. A page rejected before the attempt (for
-                // example by the raster budget) consumes no child CPU.
-                document_cpu.charge_failed_page();
-            }
-            let (raster, warned, page_cpu_micros) = rendered?;
-            document_cpu.charge(page_cpu_micros);
-            Ok((bounds, raster, warned, page_cpu_micros))
-        })();
-        let mut sources = Vec::new();
-        let (kind, reason) = match result {
-            Ok((bounds, raster, warned, page_cpu_micros)) => {
-                summary.rendered_pages += 1;
-                summary.page_micros.push(page_cpu_micros);
-                let id = store.rendered.len() as u64;
-                retained_bytes += raster.rgb.len();
-                store.rendered.push(RenderedEvidence {
-                    id,
-                    page: page.page,
-                    backend,
-                    raster,
-                    composited_page: true,
-                    polygon: vec![
-                        Vec2 {
-                            x: bounds.min.x,
-                            y: bounds.max.y,
-                        },
-                        bounds.max,
-                        Vec2 {
-                            x: bounds.max.x,
-                            y: bounds.min.y,
-                        },
-                        bounds.min,
-                    ],
-                });
-                sources.push(SourceRef::Rendered { region: id });
-                (EvidenceFailure::Unresolved, if warned {
-                    "renderer reported interpretation warnings; retained pixels do not establish complete visible content"
-                } else {
-                    "page pixels retained; renderer feature coverage, annotation completeness, and content-region interpretation remain unverified"
-                }.into())
-            }
-            Err(error) => {
-                if attempted {
-                    summary.failed_pages += 1;
+            ) {
+                Ok((raster, warned, page_cpu_micros)) => {
+                    PageRenderOutcome::Rendered(raster, warned, page_cpu_micros)
                 }
-                error
-            }
-        };
-        store.inventories.push(ChannelInventory {
-            page: Some(page.page),
-            channel: Channel::Visual,
-            backend,
-            sources: sources.clone(),
-            complete: false,
-        });
-        store.issues.push(EvidenceIssue {
-            boundary: None,
-            page: Some(page.page),
-            channel: Channel::Visual,
-            sources,
-            kind,
-            reason,
-        });
+                Err(error) => PageRenderOutcome::ChildFailed(error),
+            },
+        )
+    } else {
+        Some(PageRenderOutcome::Unstarted((
+            EvidenceFailure::Unresolved,
+            "native page reference is unavailable".into(),
+        )))
+    };
+    PageAttempt::Launched {
+        bounds,
+        pixels,
+        elapsed,
+        outcome,
     }
-    summary.pages = store.pages.len();
-    summary.used_micros = document_cpu.used_micros;
-    summary
 }
 
 /// One page identity passed to the bounded render child.
