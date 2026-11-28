@@ -277,6 +277,7 @@ fn collect_with_budgets(
                     budgets,
                     elapsed,
                     launchable,
+                    retained_bytes,
                 };
                 prepare_page(page, &launch)
             })
@@ -437,6 +438,10 @@ struct PageLaunch<'a> {
     /// chunk finishes.
     elapsed: Duration,
     launchable: bool,
+    /// Raster bytes retained before this chunk started. Once a page cannot fit
+    /// the remaining retained-raster budget, no later page can add to it, so
+    /// the page is rejected without starting a child.
+    retained_bytes: usize,
 }
 
 /// Runs the stateless part of one page's render attempt.
@@ -449,6 +454,7 @@ fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
         budgets,
         elapsed,
         launchable,
+        retained_bytes,
     } = *launch;
     if password_supplied {
         return PageAttempt::Unrenderable((
@@ -487,10 +493,15 @@ fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
     // A missing page reference stops the attempt after the budget checks but
     // before a child exists, so it is reported as an unstarted attempt rather
     // than a child failure.
+    // The retained-raster budget only grows, so a page that cannot fit the
+    // budget at chunk start could never fit later in the walk either; the
+    // replay reports the same resource-limit outcome without a child.
+    let fits_retained = retained_bytes.saturating_add(pixels * 3)
+        <= EvidenceLimits::default().max_raster_bytes;
     let reference = page_refs
         .get(page.page.0 as usize)
         .map(|reference| reference.0);
-    let outcome = if !launchable {
+    let outcome = if !launchable || !fits_retained {
         None
     } else if let Some(reference) = reference {
         let remaining = budgets.document_wall.saturating_sub(elapsed);
@@ -598,10 +609,14 @@ pub fn run_bounded(
             format!("evidence process: {error}"),
         )
     };
+    command.stderr(if crate::profile::enabled() {
+        Stdio::inherit()
+    } else {
+        Stdio::null()
+    });
     let mut child = command
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
         .spawn()
         .map_err(failure)?;
     let stdin = child
@@ -814,11 +829,13 @@ pub fn worker(
     if bytes.len() > input_limit {
         return Err(3);
     }
+    let parse_span = crate::profile::span("render_worker_parse");
     let pdf = hayro::hayro_syntax::Pdf::new(bytes).map_err(|_| 2)?;
     if pdf.pages().len() != pages {
         return Err(2);
     }
     let page = pdf.pages().get(page).ok_or(2)?;
+    drop(parse_span);
     let reference = page.raw().obj_id().ok_or(2)?;
     if u32::try_from(reference.obj_number).ok() != Some(object_number)
         || u16::try_from(reference.gen_number).ok() != Some(generation)
@@ -840,6 +857,7 @@ pub fn worker(
         }),
         ..Default::default()
     };
+    let render_span = crate::profile::span("render_worker_render");
     let pixmap = hayro::render(
         page,
         &hayro::RenderCache::new(),
@@ -851,6 +869,7 @@ pub fn worker(
             ..Default::default()
         },
     );
+    drop(render_span);
     let cpu_micros = process_cpu_micros();
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     stdout
