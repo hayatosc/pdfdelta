@@ -192,8 +192,8 @@ pub fn order_pair(
     old_document: &Document<Glyph>,
     new_document: &Document<Glyph>,
 ) -> Result<OrderPair> {
-    let old = candidates_partial(visible_document(old_document), false)?;
-    let new = candidates_partial(visible_document(new_document), false)?;
+    let old = candidates_partial(visible_document(old_document), false, true)?;
+    let new = candidates_partial(visible_document(new_document), false, true)?;
     order_pair_partial(old, new)
 }
 
@@ -929,6 +929,7 @@ impl SideCandidates {
 pub fn candidates_partial(
     document: Document<Glyph>,
     retain_sources: bool,
+    parallel_hypotheses: bool,
 ) -> Result<SideCandidates> {
     let paint_inventory = paint_inventory(&document);
     let visible = visible_document_owned(document);
@@ -943,6 +944,7 @@ pub fn candidates_partial(
         &lines,
         &blocks,
         retain_sources,
+        parallel_hypotheses,
     )?;
     let baseline = TokenStream {
         tokens: Vec::new(),
@@ -975,8 +977,30 @@ fn build_layout_and_stream(
     lines: &[Line],
     blocks: &[Block],
     retain_sources: bool,
+    parallel: bool,
 ) -> Result<(TokenStream, TokenStream)> {
     let (stream_lines, stream_blocks) = stream_layout(visible);
+    if !parallel {
+        let layout = stream_from_layout(
+            visible,
+            glyphs,
+            conservation,
+            lines,
+            blocks,
+            false,
+            retain_sources,
+        )?;
+        let stream = stream_from_layout(
+            visible,
+            glyphs,
+            conservation,
+            &stream_lines,
+            &stream_blocks,
+            false,
+            retain_sources,
+        )?;
+        return Ok((layout, stream));
+    }
     let (layout, stream) = std::thread::scope(|scope| {
         let layout = scope.spawn(|| {
             stream_from_layout(
@@ -1294,6 +1318,7 @@ fn candidates_from_visible(visible: Document<Glyph>, retain_sources: bool) -> Re
         &lines,
         &blocks,
         retain_sources,
+        true,
     )?;
     let (baseline_lines, baseline_blocks) = baseline_layout(&visible);
     let baseline = stream_from_layout(

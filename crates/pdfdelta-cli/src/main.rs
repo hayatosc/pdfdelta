@@ -352,8 +352,18 @@ fn main() -> ExitCode {
                     // is CPU-bound in this process. Both run on separate OS
                     // threads; only the collection thread starts children, so
                     // process creation stays single-source.
-                    let collect_together =
-                        channels.contains(&pdfdelta_core::document::Channel::Text);
+                    // Large inputs prepare one side at a time and collect
+                    // shared evidence after the flow phase, so two extracted
+                    // documents and two evidence stores never coexist.
+                    let serial_preparation = channels
+                        .contains(&pdfdelta_core::document::Channel::Text)
+                        && flow_cmd::inputs_need_serial_preparation(
+                            std::path::Path::new(old),
+                            std::path::Path::new(new),
+                        );
+                    let collect_together = channels
+                        .contains(&pdfdelta_core::document::Channel::Text)
+                        && !serial_preparation;
                     let (flow, collected) = std::thread::scope(|scope| {
                         let collection = collect_together
                             .then(|| scope.spawn(|| compare::collect_evidence(command, &channels)));
@@ -363,6 +373,7 @@ fn main() -> ExitCode {
                                 new,
                                 &flow_cmd::FlowComparisonOptions {
                                     limit_scale: cli.limit_scale,
+                                    prepare_sides_parallel: !serial_preparation,
                                     // The agent bundle cites exact glyph sources
                                     // and publishes the input bytes; the HTML
                                     // bundle publishes the bytes but reads

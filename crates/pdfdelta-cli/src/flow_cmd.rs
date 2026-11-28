@@ -368,14 +368,18 @@ fn prepare_side(
                 .map_err(DiffError::backend)?;
         (PreparedCandidates::Finished(candidates), Some(cache))
     } else if retention.sources {
-        let candidates = pdfdelta_diff::candidates_partial(document, true).map_err(|error| {
-            DiffError::from(error).with_context("failed to reconstruct reading order")
-        })?;
+        let candidates =
+            pdfdelta_diff::candidates_partial(document, true, options.prepare_hypotheses_parallel)
+                .map_err(|error| {
+                    DiffError::from(error).with_context("failed to reconstruct reading order")
+                })?;
         (PreparedCandidates::Partial(candidates), None)
     } else {
-        let candidates = pdfdelta_diff::candidates_partial(document, false).map_err(|error| {
-            DiffError::from(error).with_context("failed to reconstruct reading order")
-        })?;
+        let candidates =
+            pdfdelta_diff::candidates_partial(document, false, options.prepare_hypotheses_parallel)
+                .map_err(|error| {
+                    DiffError::from(error).with_context("failed to reconstruct reading order")
+                })?;
         (PreparedCandidates::Partial(candidates), None)
     };
     drop(candidates_span);
@@ -490,6 +494,7 @@ fn build_candidate_cache(path: &Path, output: &Path, limit_scale: f64) -> Result
     let options = FlowSideOptions {
         limits,
         extraction_limits,
+        prepare_hypotheses_parallel: true,
         limit_scale,
         password: None,
         font_identities: &fonts,
@@ -585,10 +590,48 @@ pub(crate) fn render_text(comparison: &FlowComparison) -> String {
     text
 }
 
+/// Combined page count above which flow preparation runs one side at a time.
+///
+/// Measured on gcc-13-3-to-13-4 (2,188 pages) and unicode-standard-15-to-16
+/// (~2,120 pages): keeping both extracted documents and their candidate
+/// streams alive peaks near 5 GB, while one side at a time stays near 3.4 GB.
+/// Smaller pairs (libreoffice 1,032 pages, nist 262) keep the faster
+/// concurrent path. The count is read from the parsed page tree, so it is a
+/// document property rather than a fixed pixel or time threshold.
+const SERIAL_PREPARATION_TOTAL_PAGES: usize = 1500;
+
+/// Returns whether both inputs together exceed the serial-preparation page
+/// count. Unreadable or stdin inputs keep the default concurrent path; the
+/// real extraction reports their errors.
+pub(crate) fn inputs_need_serial_preparation(old: &Path, new: &Path) -> bool {
+    if old == Path::new("-") || new == Path::new("-") {
+        return false;
+    }
+    let page_count = |path: &Path| -> Option<usize> {
+        // A large file is already known to need serial preparation; counting
+        // its pages would only read the whole input a second time.
+        const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES) {
+            return Some(SERIAL_PREPARATION_TOTAL_PAGES);
+        }
+        let bytes = read_limited_typed(path, ParseLimits::default().max_input_bytes).ok()?;
+        let pdf = parse_lopdf(bytes, ParseLimits::default(), None).ok()?;
+        pdf.pages().ok().map(|pages| pages.len())
+    };
+    match (page_count(old), page_count(new)) {
+        (Some(old), Some(new)) => old.saturating_add(new) > SERIAL_PREPARATION_TOTAL_PAGES,
+        _ => false,
+    }
+}
+
 /// Per-side extraction inputs for the flow engine.
 pub(crate) struct FlowSideOptions<'a> {
     pub(crate) limits: ParseLimits,
     pub(crate) extraction_limits: ExtractionLimits,
+    /// Build the layout and paint-order hypotheses at the same time. Large
+    /// inputs keep this off so one side's hypotheses and the other side's
+    /// document do not coexist.
+    pub(crate) prepare_hypotheses_parallel: bool,
     /// Validated `--limit-scale` factor for worker CPU and wall budgets.
     pub(crate) limit_scale: f64,
     pub(crate) password: Option<&'a str>,
@@ -605,6 +648,10 @@ pub(crate) struct FlowComparisonOptions<'a> {
     pub(crate) retain_source_glyphs: bool,
     /// Retain the exact acquired bytes for a review bundle.
     pub(crate) retain_input: bool,
+    /// Build both sides at once. Serial preparation is chosen for inputs
+    /// whose combined page count makes two extracted documents plus both
+    /// evidence stores exceed the memory budget.
+    pub(crate) prepare_sides_parallel: bool,
     pub(crate) old_password: Option<&'a str>,
     pub(crate) new_password: Option<&'a str>,
     pub(crate) old_font_identities: &'a ExternalFontIdentities,
@@ -688,6 +735,7 @@ pub(crate) fn compare_flow(
     let old_options = FlowSideOptions {
         limits,
         extraction_limits,
+        prepare_hypotheses_parallel: options.prepare_sides_parallel,
         limit_scale,
         password: old_password,
         font_identities: old_font_identities,
@@ -696,6 +744,7 @@ pub(crate) fn compare_flow(
     let new_options = FlowSideOptions {
         limits,
         extraction_limits,
+        prepare_hypotheses_parallel: options.prepare_sides_parallel,
         limit_scale,
         password: new_password,
         font_identities: new_font_identities,
@@ -793,7 +842,7 @@ pub(crate) fn compare_flow(
             // fills one side's serial stretches with the other side's work.
             // Traces record per-stage durations and stage timings write to
             // stderr, so both keep the sequential order.
-            let (old_result, new_result) = if trace.is_none() {
+            let (old_result, new_result) = if trace.is_none() && options.prepare_sides_parallel {
                 std::thread::scope(|scope| {
                     let old = scope.spawn(|| {
                         prepare_side(
@@ -1096,6 +1145,7 @@ pub fn run(
             new_path,
             &FlowComparisonOptions {
                 limit_scale,
+                prepare_sides_parallel: !inputs_need_serial_preparation(old_path, new_path),
                 retain_sources: false,
                 retain_source_glyphs: false,
                 retain_input: false,

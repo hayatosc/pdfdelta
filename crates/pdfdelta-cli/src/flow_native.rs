@@ -75,6 +75,7 @@ pub(crate) fn run(
         new_path,
         &FlowComparisonOptions {
             limit_scale: options.limit_scale,
+            prepare_sides_parallel: !flow_cmd::inputs_need_serial_preparation(old_path, new_path),
             retain_sources: options.full_json || options.agent_review_dir.is_some(),
             retain_source_glyphs: options.full_json,
             retain_input: options.agent_review_dir.is_some(),
