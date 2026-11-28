@@ -592,40 +592,51 @@ pub(crate) fn render_text(comparison: &FlowComparison) -> String {
 
 /// Budget for the concurrent preparation peak.
 ///
-/// One side's extracted document, its visible glyphs, layout streams, and
-/// token streams are estimated at 2.1 MB per page from the measured
-/// gcc-13-3-to-13-4 (2,188 pages, 4.46 GB with layout sidecars omitted) and
-/// unicode-standard-15-to-16 (~2,120 pages) peaks. Keeping both sides below
-/// this budget leaves room for the evidence stores and worker children of the
-/// default command under the 6 GB run limit.
-const CONCURRENT_PREPARATION_BUDGET_BYTES: u64 = 3_400_000_000;
-const CONCURRENT_PREPARATION_BYTES_PER_PAGE: u64 = 2_100_000;
+/// Estimated concurrent-preparation peak for both inputs.
+///
+/// The estimate is derived from the parsed page tree: 1.55 MB per page is the
+/// measured gcc/unicode concurrent candidate peak after the normalization
+/// batching and per-glyph representation changes. Sides are serialized only
+/// above the 3.4 GB flow budget; evidence collection runs after flow above the
+/// lower 2.6 GB budget because it adds the evidence stores and a bounded
+/// native worker child.
+pub(crate) struct PreparationEstimate(Option<u64>);
 
-/// Returns whether both inputs together are estimated to exceed the concurrent
-/// preparation budget. Unreadable or stdin inputs keep the default concurrent
-/// path; the real extraction reports their errors.
-pub(crate) fn inputs_need_serial_preparation(old: &Path, new: &Path) -> bool {
-    if old == Path::new("-") || new == Path::new("-") {
-        return false;
+impl PreparationEstimate {
+    const BYTES_PER_PAGE: u64 = 1_550_000;
+    const FLOW_BUDGET_BYTES: u64 = 3_400_000_000;
+    const COLLECTION_BUDGET_BYTES: u64 = 2_600_000_000;
+
+    pub(crate) fn measure(old: &Path, new: &Path) -> Self {
+        if old == Path::new("-") || new == Path::new("-") {
+            return Self(None);
+        }
+        let page_count = |path: &Path| -> Option<u64> {
+            // A large file is already known to exceed both budgets; counting
+            // its pages would only read the whole input a second time.
+            const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
+            if std::fs::metadata(path).is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES) {
+                return Some(u64::MAX);
+            }
+            let bytes = read_limited_typed(path, ParseLimits::default().max_input_bytes).ok()?;
+            let pdf = parse_lopdf(bytes, ParseLimits::default(), None).ok()?;
+            pdf.pages().ok().map(|pages| pages.len() as u64)
+        };
+        Self(match (page_count(old), page_count(new)) {
+            (Some(old), Some(new)) => {
+                Some(old.saturating_add(new).saturating_mul(Self::BYTES_PER_PAGE))
+            }
+            _ => None,
+        })
     }
-    let page_count = |path: &Path| -> Option<u64> {
-        // A large file is already known to need serial preparation; counting
-        // its pages would only read the whole input a second time.
-        const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-        if std::fs::metadata(path).is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES) {
-            return Some(u64::MAX);
-        }
-        let bytes = read_limited_typed(path, ParseLimits::default().max_input_bytes).ok()?;
-        let pdf = parse_lopdf(bytes, ParseLimits::default(), None).ok()?;
-        pdf.pages().ok().map(|pages| pages.len() as u64)
-    };
-    match (page_count(old), page_count(new)) {
-        (Some(old), Some(new)) => {
-            old.saturating_add(new)
-                .saturating_mul(CONCURRENT_PREPARATION_BYTES_PER_PAGE)
-                > CONCURRENT_PREPARATION_BUDGET_BYTES
-        }
-        _ => false,
+
+    pub(crate) fn needs_serial_sides(&self) -> bool {
+        self.0.is_some_and(|bytes| bytes > Self::FLOW_BUDGET_BYTES)
+    }
+
+    pub(crate) fn needs_serial_collection(&self) -> bool {
+        self.0
+            .is_some_and(|bytes| bytes > Self::COLLECTION_BUDGET_BYTES)
     }
 }
 
@@ -1150,7 +1161,8 @@ pub fn run(
             new_path,
             &FlowComparisonOptions {
                 limit_scale,
-                prepare_sides_parallel: !inputs_need_serial_preparation(old_path, new_path),
+                prepare_sides_parallel: !PreparationEstimate::measure(old_path, new_path)
+                    .needs_serial_sides(),
                 retain_sources: false,
                 retain_source_glyphs: false,
                 retain_input: false,
@@ -1837,7 +1849,7 @@ fn insert_image_tokens(stream: &mut TokenStream, image_tokens: &BTreeMap<PageId,
         stream.tokens.insert(
             position,
             Token {
-                text: text.clone(),
+                text: text.clone().into(),
                 page: *page,
                 bounds: None,
                 block: 0,

@@ -149,8 +149,8 @@ impl Fixture {
             let render_order = u32::try_from(spec.id).expect("fixture id should fit in u32");
             glyphs.push(Glyph {
                 id: glyph_id,
-                text: DecodedText::Mapped(spec.text.to_owned()),
-                raw_code: spec.text.as_bytes().to_vec(),
+                text: DecodedText::Mapped(spec.text.into()),
+                raw_code: spec.text.as_bytes().to_vec().into(),
                 page,
                 bbox,
                 baseline: Vec2 {

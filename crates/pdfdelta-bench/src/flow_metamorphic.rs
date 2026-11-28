@@ -904,7 +904,7 @@ fn insert_image_tokens(stream: &mut TokenStream, tokens: &BTreeMap<PageId, Strin
         stream.tokens.insert(
             position,
             Token {
-                text: text.clone(),
+                text: text.clone().into(),
                 page: *page,
                 bounds: None,
                 block: 0,
@@ -1272,7 +1272,7 @@ fn text_edit_cases(
         ) else {
             continue;
         };
-        let old_token = token.text.clone();
+        let old_token = token.text.to_string();
         let new_token = old_token.replacen(old_digit, &new_digit.to_string(), 1);
         page_plans
             .entry(glyph.page.0)
@@ -1415,10 +1415,10 @@ fn validate_text_edit(
     let index = change.ok_or("no glyph changed")?;
     let before = &original_items[index];
     let after = &edited_items[index];
-    let expected_before = DecodedText::Mapped(plan.old_digit.to_string());
-    let expected_after = DecodedText::Mapped(plan.new_digit.to_string());
-    if before.raw_code != [plan.old_code]
-        || after.raw_code != [plan.new_code]
+    let expected_before = DecodedText::Mapped(plan.old_digit.to_string().into());
+    let expected_after = DecodedText::Mapped(plan.new_digit.to_string().into());
+    if before.raw_code.as_slice() != [plan.old_code]
+        || after.raw_code.as_slice() != [plan.new_code]
         || before.text != expected_before
         || after.text != expected_after
     {
@@ -2321,7 +2321,7 @@ fn glyph_multiset(document: &Document<Glyph>) -> Multiset {
     let mut counts = Multiset::default();
     for glyph in document.items() {
         let text = match &glyph.text {
-            DecodedText::Mapped(text) => text.clone(),
+            DecodedText::Mapped(text) => text.to_string(),
             DecodedText::Unmapped { .. } => format!("unmapped:{}", hex_bytes(&glyph.raw_code)),
         };
         counts.add(&format!(

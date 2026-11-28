@@ -279,7 +279,7 @@ mod tests {
             .map(|id| Glyph {
                 id: GlyphId(id),
                 text: DecodedText::Mapped("a".into()),
-                raw_code: vec![65],
+                raw_code: vec![65].into(),
                 page: PageId(0),
                 bbox: Rect {
                     min: Vec2 {

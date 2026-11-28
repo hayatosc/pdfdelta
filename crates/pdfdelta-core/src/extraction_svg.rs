@@ -622,7 +622,7 @@ fn glyph_title(side: SnapshotSide, index: usize, glyph: &SnapshotGlyph) -> Strin
 
 fn text_display(text: &DecodedText) -> String {
     match text {
-        DecodedText::Mapped(value) => value.clone(),
+        DecodedText::Mapped(value) => value.to_string(),
         DecodedText::Unmapped {
             font_hash,
             glyph_id,

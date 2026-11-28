@@ -27,6 +27,7 @@ unicode-normalization.workspace = true
 unicode-segmentation.workspace = true
 unicode-bidi.workspace = true
 rustc-hash = "2"
+compact_str = { version = "0.9", features = ["serde"] }
 
 [dev-dependencies]
 proptest.workspace = true

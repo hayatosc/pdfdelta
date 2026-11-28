@@ -408,7 +408,7 @@ impl CompactGlyph {
         };
         Self(
             id,
-            atoms.encode((text, raw_code)),
+            atoms.encode((text, raw_code.to_vec())),
             [bbox.min.x, bbox.max.x],
             (baseline.x.to_bits() != bbox.min.x.to_bits()).then_some(baseline.x),
             render_order,
@@ -446,7 +446,7 @@ impl CompactGlyph {
         Glyph {
             id,
             text,
-            raw_code,
+            raw_code: raw_code.into(),
             page,
             bbox: Rect {
                 min: Vec2 {
@@ -753,7 +753,7 @@ mod tests {
         let mut atoms = Atoms::default();
         for index in 0..MAX_ATOMS {
             assert!(matches!(
-                atoms.encode((DecodedText::Mapped(index.to_string()), vec![255])),
+                atoms.encode((DecodedText::Mapped(index.to_string().into()), vec![255])),
                 Atom::Shared(value) if usize::from(value) == index
             ));
         }
@@ -769,7 +769,10 @@ mod tests {
         let table = atoms.finish();
         assert_eq!(table.len(), MAX_ATOMS);
         for (index, atom) in table.iter().enumerate() {
-            assert_eq!(*atom, (DecodedText::Mapped(index.to_string()), vec![255]));
+            assert_eq!(
+                *atom,
+                (DecodedText::Mapped(index.to_string().into()), vec![255])
+            );
         }
     }
 

@@ -364,7 +364,7 @@ fn empty_native_pages_with_invoked_images_keep_text_presence_unexamined() {
             );
             if glyph_count > 0 {
                 let glyph = &outcome.document().items()[0];
-                assert_eq!(glyph.raw_code, b"A");
+                assert_eq!(glyph.raw_code.as_slice(), b"A");
                 assert_ne!(glyph.provenance.content_stream.object_number, 0);
                 assert_eq!(outcome.document().displacements().len(), 1);
             }
@@ -550,7 +550,7 @@ fn extracts_rotated_simple_font_glyphs_with_provenance() -> Result<()> {
     let document = extract(pdf, ExtractionLimits::default())?;
     let glyphs = document.items();
     assert_eq!(mapped_text(glyphs), "AB");
-    assert_eq!(glyphs[0].raw_code, b"A");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
     assert_eq!(glyphs[0].crop_status, GlyphCropStatus::Inside);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
@@ -906,7 +906,7 @@ fn orthogonal_cells_support_general_steps_and_three_components_under_both_rules(
                 GlyphPathClipStatus::Unclipped
             ]
         );
-        assert_eq!(glyphs[2].raw_code, b"N");
+        assert_eq!(glyphs[2].raw_code.as_slice(), b"N");
         assert_eq!(glyphs[2].provenance.content_stream.object_number, content.0);
     }
     for (rule, status) in [
@@ -1070,7 +1070,7 @@ fn edge_notch_clips_retain_notch_glyphs_and_graphics_restoration() -> Result<()>
                     GlyphPathClipStatus::Unclipped
                 ]
             );
-            assert_eq!(glyphs[1].raw_code, b"N");
+            assert_eq!(glyphs[1].raw_code.as_slice(), b"N");
             assert_eq!(glyphs[1].provenance.content_stream.object_number, content.0);
         }
     }
@@ -1185,7 +1185,7 @@ fn separated_cutout_clips_keep_gap_notch_evidence_and_graphics_restore() -> Resu
                     ]
                 );
                 for (g, code) in glyphs.iter().zip(b"ANBGC") {
-                    assert_eq!(g.raw_code, [*code]);
+                    assert_eq!(g.raw_code.as_slice(), [*code]);
                     assert_eq!(g.provenance.content_stream.object_number, content.0);
                 }
             }
@@ -1285,7 +1285,7 @@ fn corner_cutout_clips_keep_the_notch_and_restore_graphics_state() -> Result<()>
                 GlyphPathClipStatus::Unclipped
             ]
         );
-        assert_eq!(glyphs[1].raw_code, b"N");
+        assert_eq!(glyphs[1].raw_code.as_slice(), b"N");
         assert_eq!(glyphs[1].provenance.content_stream.object_number, content.0);
     }
     Ok(())
@@ -1371,7 +1371,7 @@ fn separated_rectangle_clips_preserve_gap_glyphs_and_graphics_restore() -> Resul
                 GlyphPathClipStatus::Unclipped
             ]
         );
-        assert_eq!(glyphs[1].raw_code, b"G");
+        assert_eq!(glyphs[1].raw_code.as_slice(), b"G");
         assert_eq!(glyphs[1].provenance.content_stream.object_number, content.0);
     }
     Ok(())
@@ -1443,7 +1443,7 @@ fn convex_quadrilateral_clips_classify_glyphs_without_box_substitution() -> Resu
                 GlyphPathClipStatus::Unclipped,
             ]
         );
-        assert_eq!(glyphs[2].raw_code, b"O");
+        assert_eq!(glyphs[2].raw_code.as_slice(), b"O");
         assert_close(glyphs[2].baseline.x, 45.0);
         assert_eq!(glyphs[2].provenance.content_stream.object_number, content.0);
     }
@@ -1478,7 +1478,7 @@ fn convex_interior_witness_preserves_partial_glyphs_and_resumes_extraction() -> 
         GlyphPathClipStatus::PartiallyOutside
     );
     assert_eq!(glyphs[1].path_clip_status, GlyphPathClipStatus::Unclipped);
-    assert_eq!(glyphs[0].raw_code, b"A");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_close(glyphs[0].baseline.x, 95.0);
     assert_close(glyphs[0].baseline.y, 80.0);
@@ -2931,7 +2931,7 @@ fn form_box_intersects_caller_clip_and_preserves_raw_glyphs() -> Result<()> {
         assert_eq!(glyphs[3].path_clip_status, GlyphPathClipStatus::Unclipped);
         assert_close(glyphs[0].baseline.x, 30.0);
         assert_close(glyphs[0].baseline.y, 60.0);
-        assert_eq!(glyphs[0].raw_code, b"I");
+        assert_eq!(glyphs[0].raw_code.as_slice(), b"I");
         assert_eq!(glyphs[0].provenance.content_stream.object_number, form.0);
     }
     Ok(())
@@ -3830,7 +3830,7 @@ fn decodes_japanese_only_where_tounicode_behavior_is_required() -> Result<()> {
 
     let document = extract(pdf, ExtractionLimits::default())?;
     assert_eq!(mapped_text(document.items()), "日");
-    assert_eq!(document.items()[0].raw_code, [1]);
+    assert_eq!(document.items()[0].raw_code.as_slice(), [1]);
     Ok(())
 }
 
@@ -3880,8 +3880,8 @@ fn emits_stable_unmapped_tokens_from_decoded_embedded_font_programs() -> Result<
         tokens.iter().map(|token| token.1).collect::<Vec<_>>(),
         [65, 65, 66]
     );
-    assert_eq!(glyphs[0].raw_code, b"A");
-    assert_eq!(glyphs[2].raw_code, b"B");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
+    assert_eq!(glyphs[2].raw_code.as_slice(), b"B");
     assert_close(glyphs[0].baseline.x, 20.0);
     assert_close(glyphs[0].bbox.min.y, 28.0);
     assert_close(glyphs[0].bbox.max.y, 38.0);
@@ -3926,7 +3926,7 @@ fn preserves_partial_tounicode_gaps_as_embedded_font_tokens() -> Result<()> {
             glyph_id: 66,
         } if font_hash.0.len() == 32
     ));
-    assert_eq!(glyphs[1].raw_code, b"B");
+    assert_eq!(glyphs[1].raw_code.as_slice(), b"B");
     assert_close(glyphs[1].baseline.x, 26.0);
     Ok(())
 }
@@ -3974,12 +3974,12 @@ fn unknown_explicit_encoding_differences_preserve_opaque_unmapped_identity() -> 
     assert_eq!(glyphs[0].provenance.operator_index, 3);
     assert_eq!(glyphs[1].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[1].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![65]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![65]);
     let DecodedText::Mapped(first) = &glyphs[0].text else {
         panic!("Aacute must stay mapped");
     };
     assert_eq!(first, "Á");
-    assert_eq!(glyphs[1].raw_code, vec![66]);
+    assert_eq!(glyphs[1].raw_code.as_slice(), vec![66]);
     let DecodedText::Unmapped {
         font_hash,
         glyph_id,
@@ -4386,9 +4386,9 @@ fn extracts_encoding_differences_without_changing_codes_or_widths() -> Result<()
     let document = extract(pdf, ExtractionLimits::default())?;
     let glyphs = document.items();
     assert_eq!(mapped_text(glyphs), "ﬁ•ﬂ");
-    assert_eq!(glyphs[0].raw_code, b"A");
-    assert_eq!(glyphs[1].raw_code, b"B");
-    assert_eq!(glyphs[2].raw_code, b"C");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
+    assert_eq!(glyphs[1].raw_code.as_slice(), b"B");
+    assert_eq!(glyphs[2].raw_code.as_slice(), b"C");
     assert_close(glyphs[0].baseline.x, 20.0);
     assert_close(glyphs[1].baseline.x, 26.0);
     assert_close(glyphs[2].baseline.x, 33.0);
@@ -4435,9 +4435,9 @@ fn extracts_identity_h_type0_glyphs_with_cid_geometry_and_shared_cache() -> Resu
     )?;
     let glyphs = document.items();
     assert_eq!(mapped_text(glyphs), "ABC");
-    assert_eq!(glyphs[0].raw_code, [0, 1]);
-    assert_eq!(glyphs[1].raw_code, [0, 2]);
-    assert_eq!(glyphs[2].raw_code, [0, 3]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), [0, 1]);
+    assert_eq!(glyphs[1].raw_code.as_slice(), [0, 2]);
+    assert_eq!(glyphs[2].raw_code.as_slice(), [0, 3]);
     assert_eq!(glyphs[0].font_id, glyphs[2].font_id);
     assert_close(glyphs[0].baseline.x, 20.0);
     assert_close(glyphs[1].baseline.x, 25.0);
@@ -4522,9 +4522,9 @@ fn extracts_unijis_cid_widths_and_surrogate_provenance() -> Result<()> {
     let glyphs = document.items();
     assert_eq!(mapped_text(glyphs), "A富\u{31350}");
     assert_eq!(glyphs.len(), 3);
-    assert_eq!(glyphs[0].raw_code, [0, 0x41]);
-    assert_eq!(glyphs[1].raw_code, [0x5b, 0xcc]);
-    assert_eq!(glyphs[2].raw_code, [0xd8, 0x84, 0xdf, 0x50]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), [0, 0x41]);
+    assert_eq!(glyphs[1].raw_code.as_slice(), [0x5b, 0xcc]);
+    assert_eq!(glyphs[2].raw_code.as_slice(), [0xd8, 0x84, 0xdf, 0x50]);
     assert_close(glyphs[0].baseline.x, 20.0);
     assert_close(glyphs[1].baseline.x, 25.0);
     assert_close(glyphs[2].baseline.x, 36.5);
@@ -4604,7 +4604,7 @@ fn extracts_per_cid_vertical_origins_and_advances_with_tj_adjustments() -> Resul
     assert_close(glyphs[0].bbox.max.y, 103.29);
     assert_close(glyphs[1].bbox.min.x, 14.0);
     assert_close(glyphs[1].bbox.min.y, 80.21);
-    assert_eq!(glyphs[2].raw_code, [0, 3]);
+    assert_eq!(glyphs[2].raw_code.as_slice(), [0, 3]);
     Ok(())
 }
 
@@ -4642,7 +4642,7 @@ fn preserves_partial_identity_h_tounicode_gaps_with_descendant_font_identity() -
             glyph_id: 2,
         } if font_hash.0.len() == 32
     ));
-    assert_eq!(glyphs[1].raw_code, [0, 2]);
+    assert_eq!(glyphs[1].raw_code.as_slice(), [0, 2]);
     assert_close(glyphs[1].baseline.x, 25.0);
     assert_close(glyphs[1].bbox.max.x, 32.0);
     Ok(())
@@ -4819,7 +4819,7 @@ fn charges_shared_cid_widths_once_without_merging_font_mappings_or_provenance() 
     assert_eq!(glyphs[0].text, DecodedText::Mapped("A".into()));
     assert_eq!(glyphs[1].text, DecodedText::Mapped("B".into()));
     assert_ne!(glyphs[0].font_id, glyphs[1].font_id);
-    assert_eq!(glyphs[0].raw_code, glyphs[1].raw_code);
+    assert_eq!(glyphs[0].raw_code.as_slice(), glyphs[1].raw_code.as_slice());
     assert_eq!(glyphs[0].baseline.x, 20.0);
     assert_eq!(glyphs[1].baseline.x, 25.0);
     assert_eq!(
@@ -4905,7 +4905,7 @@ fn uses_difference_glyph_metrics_without_explicit_widths() -> Result<()> {
     let document = extract(pdf, ExtractionLimits::default())?;
     let glyphs = document.items();
     assert_eq!(mapped_text(glyphs), "iB");
-    assert_eq!(glyphs[0].raw_code, b"A");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
     assert_close(glyphs[0].baseline.x, 20.0);
     assert_close(glyphs[1].baseline.x, 22.22);
     Ok(())
@@ -5279,7 +5279,7 @@ fn embedded_simple_font_with_explicit_encoding_preserves_unmapped_code_with_iden
     assert_eq!(glyphs.len(), 1);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![65]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![65]);
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -5317,7 +5317,7 @@ fn embedded_simple_font_without_explicit_encoding_preserves_stable_unmapped_iden
     let document = extract(pdf, ExtractionLimits::default())?;
     let glyphs = document.items();
     assert_eq!(glyphs.len(), 1);
-    assert_eq!(glyphs[0].raw_code, b"A");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -5368,7 +5368,7 @@ fn embedded_simple_font_with_named_encoding_preserves_unmapped_code_with_identit
     assert_eq!(glyphs.len(), 1);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![0x81]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![0x81]);
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -5476,8 +5476,8 @@ fn cross_revision_divergent_encodings_do_not_fabricate_matching_unmapped_tokens(
     assert_eq!(new_tokens.len(), 1);
     assert_eq!(old_tokens[0].1, 0);
     assert_eq!(new_tokens[0].1, 0);
-    assert_eq!(old_tokens[0].2, vec![65]);
-    assert_eq!(new_tokens[0].2, vec![65]);
+    assert_eq!(old_tokens[0].2.as_slice(), [65]);
+    assert_eq!(new_tokens[0].2.as_slice(), [65]);
     assert_ne!(
         old_tokens[0].0, new_tokens[0].0,
         "divergent Differences bindings must not share a token identity"
@@ -5674,7 +5674,7 @@ fn embedded_simple_font_with_base_encoding_only_dictionary_preserves_unmapped_co
     assert_eq!(glyphs.len(), 1);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![0x81]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![0x81]);
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -5804,7 +5804,7 @@ fn embedded_program_with_standard14_name_under_base_encoding_dictionary_keeps_di
     assert_eq!(glyphs.len(), 1);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![0x81]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![0x81]);
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -5862,7 +5862,7 @@ fn embedded_program_with_standard14_name_under_named_encoding_keeps_distinct_ide
     assert_eq!(glyphs.len(), 1);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![0x81]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![0x81]);
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -5912,7 +5912,7 @@ fn embedded_program_with_standard14_name_under_no_encoding_uses_embedded_hash_no
     let document = extract(pdf, ExtractionLimits::default())?;
     let glyphs = document.items();
     assert_eq!(glyphs.len(), 1);
-    assert_eq!(glyphs[0].raw_code, vec![0x81]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![0x81]);
     let DecodedText::Unmapped {
         font_hash,
         glyph_id,
@@ -6183,7 +6183,7 @@ fn embedded_type1_program_with_standard14_name_under_named_encoding_keeps_distin
     assert_eq!(glyphs.len(), 1);
     assert_eq!(glyphs[0].provenance.content_stream.object_number, content.0);
     assert_eq!(glyphs[0].provenance.operator_index, 3);
-    assert_eq!(glyphs[0].raw_code, vec![0x81]);
+    assert_eq!(glyphs[0].raw_code.as_slice(), vec![0x81]);
     match &glyphs[0].text {
         DecodedText::Unmapped {
             font_hash,
@@ -7763,7 +7763,7 @@ fn curve_witness_retains_partial_glyphs_and_restores_graphics_state() -> Result<
             GlyphPathClipStatus::PartiallyOutside
         );
         assert_eq!(glyphs[1].path_clip_status, GlyphPathClipStatus::Unclipped);
-        assert_eq!(glyphs[0].raw_code, b"A");
+        assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
     }
     Ok(())
 }
@@ -7787,8 +7787,8 @@ fn curve_witness_whole_box_keeps_inside_and_outside_physical_glyphs() -> Result<
     assert_eq!(mapped_text(glyphs), "AB");
     assert_eq!(glyphs[0].path_clip_status, GlyphPathClipStatus::Inside);
     assert_eq!(glyphs[1].path_clip_status, GlyphPathClipStatus::Outside);
-    assert_eq!(glyphs[0].raw_code, b"A");
-    assert_eq!(glyphs[1].raw_code, b"B");
+    assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
+    assert_eq!(glyphs[1].raw_code.as_slice(), b"B");
     Ok(())
 }
 

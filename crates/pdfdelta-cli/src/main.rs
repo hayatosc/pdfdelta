@@ -8,6 +8,7 @@ use clap::{CommandFactory, Parser};
 use pdfdelta_diff::Error as DiffError;
 
 mod agent_review;
+mod allocator;
 mod args;
 mod compare;
 mod evidence_compare;
@@ -352,18 +353,27 @@ fn main() -> ExitCode {
                     // is CPU-bound in this process. Both run on separate OS
                     // threads; only the collection thread starts children, so
                     // process creation stays single-source.
-                    // Large inputs prepare one side at a time and collect
-                    // shared evidence after the flow phase, so two extracted
-                    // documents and two evidence stores never coexist.
-                    let serial_preparation = channels
+                    // The flow peak and the evidence-collection peak have
+                    // separate budgets: large inputs may still prepare both
+                    // flow sides at once, but collect evidence afterwards so
+                    // the stores and worker child do not overlap the flow
+                    // documents.
+                    let preparation = channels
                         .contains(&pdfdelta_core::document::Channel::Text)
-                        && flow_cmd::inputs_need_serial_preparation(
-                            std::path::Path::new(old),
-                            std::path::Path::new(new),
-                        );
+                        .then(|| {
+                            flow_cmd::PreparationEstimate::measure(
+                                std::path::Path::new(old),
+                                std::path::Path::new(new),
+                            )
+                        });
+                    let serial_sides = preparation
+                        .as_ref()
+                        .is_some_and(flow_cmd::PreparationEstimate::needs_serial_sides);
                     let collect_together = channels
                         .contains(&pdfdelta_core::document::Channel::Text)
-                        && !serial_preparation;
+                        && !preparation
+                            .as_ref()
+                            .is_some_and(flow_cmd::PreparationEstimate::needs_serial_collection);
                     let (flow, collected) = std::thread::scope(|scope| {
                         let collection = collect_together
                             .then(|| scope.spawn(|| compare::collect_evidence(command, &channels)));
@@ -373,7 +383,7 @@ fn main() -> ExitCode {
                                 new,
                                 &flow_cmd::FlowComparisonOptions {
                                     limit_scale: cli.limit_scale,
-                                    prepare_sides_parallel: !serial_preparation,
+                                    prepare_sides_parallel: !serial_sides,
                                     // The agent bundle cites exact glyph sources
                                     // and publishes the input bytes; the HTML
                                     // bundle publishes the bytes but reads
@@ -422,6 +432,12 @@ fn main() -> ExitCode {
                     // path must not also emit a trace for the same path.
                     let mut flow_command = command;
                     flow_command.trace_path = None;
+                    if preparation
+                        .as_ref()
+                        .is_some_and(flow_cmd::PreparationEstimate::needs_serial_collection)
+                    {
+                        allocator::release_free_memory();
+                    }
                     let result = compare::compare_documents_with_evidence(
                         flow_command,
                         &evidence_compare::EvidenceOptions {

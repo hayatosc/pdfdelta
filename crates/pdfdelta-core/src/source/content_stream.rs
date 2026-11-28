@@ -104,7 +104,8 @@ impl ContentStreamGlyphExtractor {
         pdf: &dyn ParsedPdf,
         limits: ExtractionLimits,
         external_font_identities: &ExternalFontIdentities,
-        retain_layout_sidecars: bool,
+        retain_displacements: bool,
+        retain_marked_content: bool,
     ) -> Result<ExtractionOutcome> {
         let pages = match pdf.pages() {
             Ok(pages) => pages,
@@ -122,7 +123,8 @@ impl ContentStreamGlyphExtractor {
         }
         let mut extraction =
             Extraction::new_with_external_font_identities(pdf, limits, external_font_identities);
-        extraction.retain_layout_sidecars = retain_layout_sidecars;
+        extraction.retain_displacements = retain_displacements;
+        extraction.retain_marked_content = retain_marked_content;
         let mut issues = pdf
             .issues()
             .iter()
@@ -153,10 +155,11 @@ impl ContentStreamGlyphExtractor {
         issues.extend(extraction.issues);
         let mut document = Document::with_vector_lines(extraction.glyphs, extraction.vector_lines)
             .with_non_text_paint_bounds(extraction.non_text_paint_bounds);
-        if retain_layout_sidecars {
-            document = document
-                .with_marked_content(extraction.marked_content)
-                .with_displacements(extraction.displacements);
+        if retain_marked_content {
+            document = document.with_marked_content(extraction.marked_content);
+        }
+        if retain_displacements {
+            document = document.with_displacements(extraction.displacements);
         }
         Ok(ExtractionOutcome::new(document, issues)?
             .with_glyph_name_identity_pages(extraction.glyph_name_identity_pages))
@@ -168,7 +171,7 @@ impl ContentStreamGlyphExtractor {
         limits: ExtractionLimits,
         external_font_identities: &ExternalFontIdentities,
     ) -> Result<ExtractionOutcome> {
-        self.extract_outcome_inner(pdf, limits, external_font_identities, true)
+        self.extract_outcome_inner(pdf, limits, external_font_identities, true, true)
     }
 
     /// Extracts glyphs and paint identities without layout sidecars.
@@ -186,13 +189,27 @@ impl ContentStreamGlyphExtractor {
         limits: ExtractionLimits,
         external_font_identities: &ExternalFontIdentities,
     ) -> Result<ExtractionOutcome> {
-        self.extract_outcome_inner(pdf, limits, external_font_identities, false)
+        self.extract_outcome_inner(pdf, limits, external_font_identities, false, false)
+    }
+
+    /// Extracts evidence without displacement records while retaining the
+    /// marked-content membership structure evidence reads.
+    ///
+    /// # Errors
+    /// Matches [`Self::extract_outcome_with_external_font_identities`].
+    pub fn extract_outcome_for_evidence(
+        &self,
+        pdf: &dyn ParsedPdf,
+        limits: ExtractionLimits,
+        external_font_identities: &ExternalFontIdentities,
+    ) -> Result<ExtractionOutcome> {
+        self.extract_outcome_inner(pdf, limits, external_font_identities, false, true)
     }
 }
 
 impl GlyphExtractor for ContentStreamGlyphExtractor {
     fn extract(&self, pdf: &dyn ParsedPdf, limits: ExtractionLimits) -> Result<Document<Glyph>> {
-        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default(), true)?
+        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default(), true, true)?
             .into_complete()
     }
 
@@ -201,7 +218,7 @@ impl GlyphExtractor for ContentStreamGlyphExtractor {
         pdf: &dyn ParsedPdf,
         limits: ExtractionLimits,
     ) -> Result<ExtractionOutcome> {
-        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default(), true)
+        self.extract_outcome_inner(pdf, limits, &ExternalFontIdentities::default(), true, true)
     }
 }
 
@@ -214,10 +231,10 @@ struct Extraction<'a> {
     marked_content: Vec<MarkedContent>,
     displacements: Vec<GlyphDisplacement>,
     displacement_records: usize,
-    /// Reading-order tokenization reads only glyphs and paint identities.
-    /// Flow extraction therefore skips vector lines, marked content, and
-    /// displacement records instead of allocating evidence it would drop.
-    retain_layout_sidecars: bool,
+    /// Flow extraction omits displacement records; the native evidence worker
+    /// also omits them but keeps marked content for structure evidence.
+    retain_displacements: bool,
+    retain_marked_content: bool,
     next_run: u32,
     run_overflow: bool,
     non_text_paint_bounds: Vec<NonTextPaint>,
@@ -911,7 +928,8 @@ impl<'a> Extraction<'a> {
             marked_content: Vec::new(),
             displacements: Vec::new(),
             displacement_records: 0,
-            retain_layout_sidecars: true,
+            retain_displacements: true,
+            retain_marked_content: true,
             next_run: 1,
             run_overflow: false,
             non_text_paint_bounds: Vec::new(),
@@ -1343,7 +1361,10 @@ impl<'a> Extraction<'a> {
                         }
                         _ => None,
                     };
-                    let index = mcid.map(|mcid| {
+                    let index = mcid.and_then(|mcid| {
+                        if !self.retain_marked_content {
+                            return None;
+                        }
                         let index = self.marked_content.len();
                         self.marked_content.push(MarkedContent {
                             page,
@@ -1352,7 +1373,7 @@ impl<'a> Extraction<'a> {
                             glyph_range: self.glyphs.len()..self.glyphs.len(),
                             complete: true,
                         });
-                        index
+                        Some(index)
                     });
                     state.marked_stack.push(index);
                 }
@@ -2594,7 +2615,7 @@ impl Extraction<'_> {
         let glyph_id = glyph.glyph_id;
         let is_vertical = glyph.vertical.is_some();
         let text = match glyph.mapping {
-            UnicodeMapping::Mapped(text) => DecodedText::Mapped(text),
+            UnicodeMapping::Mapped(text) => DecodedText::Mapped(text.into()),
             UnicodeMapping::Unmapped => DecodedText::Unmapped {
                 font_hash: glyph
                     .identity
@@ -2748,7 +2769,7 @@ impl Extraction<'_> {
         self.glyphs.push(Glyph {
             id,
             text,
-            raw_code,
+            raw_code: raw_code.into(),
             page,
             bbox,
             baseline: Vec2 {
@@ -2807,7 +2828,7 @@ impl Extraction<'_> {
             });
         }
         self.displacement_records += 1;
-        if self.retain_layout_sidecars {
+        if self.retain_displacements {
             let raw_code = self
                 .glyphs
                 .last()

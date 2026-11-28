@@ -38,6 +38,7 @@ rustix = { version = "1", features = ["process", "time"] }
 # `worker_allocator`, so the global allocator stays platform-specific there.
 [target.'cfg(not(target_os = "macos"))'.dependencies]
 mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 [dev-dependencies]
 lopdf.workspace = true

@@ -1,3 +1,6 @@
+use compact_str::CompactString;
+use smallvec::SmallVec;
+
 use crate::pdf::ObjectRef;
 use crate::{Error, Result};
 
@@ -105,7 +108,7 @@ impl FontProgramHash {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DecodedText {
-    Mapped(String),
+    Mapped(CompactString),
     Unmapped {
         font_hash: FontProgramHash,
         glyph_id: u16,
@@ -157,7 +160,7 @@ pub struct GlyphProvenance {
 pub struct Glyph {
     pub id: GlyphId,
     pub text: DecodedText,
-    pub raw_code: Vec<u8>,
+    pub raw_code: SmallVec<[u8; 4]>,
     pub page: PageId,
     pub bbox: Rect,
     pub baseline: Vec2,
@@ -235,7 +238,7 @@ impl From<&Glyph> for GlyphEvidence {
 pub struct GlyphDisplacement {
     pub glyph: GlyphId,
     pub page: PageId,
-    pub raw_code: Vec<u8>,
+    pub raw_code: SmallVec<[u8; 4]>,
     pub width_1000_em: f64,
     pub font_size: f64,
     pub character_spacing: f64,

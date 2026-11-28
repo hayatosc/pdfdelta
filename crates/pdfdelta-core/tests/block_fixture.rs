@@ -891,8 +891,8 @@ impl Fixture {
             };
             glyphs.push(Glyph {
                 id: glyph_id,
-                text: DecodedText::Mapped(spec.text.to_owned()),
-                raw_code: spec.text.as_bytes().to_vec(),
+                text: DecodedText::Mapped(spec.text.into()),
+                raw_code: spec.text.as_bytes().to_vec().into(),
                 page,
                 bbox,
                 baseline: Vec2 {
@@ -1960,8 +1960,8 @@ fn mixed_mapped_and_unmapped_repeated_margins_are_grouped_and_ordered_determinis
         glyphs.push(Glyph {
             id: g1_id,
             page,
-            text: DecodedText::Mapped("HEADER".to_owned()),
-            raw_code: vec![0x48, 0x45, 0x41, 0x44, 0x45, 0x52],
+            text: DecodedText::Mapped("HEADER".into()),
+            raw_code: vec![0x48, 0x45, 0x41, 0x44, 0x45, 0x52].into(),
             font_id: FontId(2),
             font_size: 10.0,
             bbox: Rect {
@@ -1992,7 +1992,7 @@ fn mixed_mapped_and_unmapped_repeated_margins_are_grouped_and_ordered_determinis
                 font_hash: font_hash_header.clone(),
                 glyph_id: 42,
             },
-            raw_code: vec![0x00, 0x2a],
+            raw_code: vec![0x00, 0x2a].into(),
             font_id: FontId(2),
             font_size: 10.0,
             bbox: Rect {
@@ -2040,8 +2040,8 @@ fn mixed_mapped_and_unmapped_repeated_margins_are_grouped_and_ordered_determinis
             glyphs.push(Glyph {
                 id: bg_id,
                 page,
-                text: DecodedText::Mapped(format!("body text line {b_idx}")),
-                raw_code: vec![0x62],
+                text: DecodedText::Mapped(format!("body text line {b_idx}").into()),
+                raw_code: vec![0x62].into(),
                 font_id: FontId(1),
                 font_size: 10.0,
                 bbox: Rect {
@@ -2095,7 +2095,7 @@ fn mixed_mapped_and_unmapped_repeated_margins_are_grouped_and_ordered_determinis
                 font_hash: font_hash_footer.clone(),
                 glyph_id: 88,
             },
-            raw_code: vec![0x00, 0x58],
+            raw_code: vec![0x00, 0x58].into(),
             font_id: FontId(2),
             font_size: 8.0,
             bbox: Rect {
@@ -2122,8 +2122,8 @@ fn mixed_mapped_and_unmapped_repeated_margins_are_grouped_and_ordered_determinis
         glyphs.push(Glyph {
             id: fg2_id,
             page,
-            text: DecodedText::Mapped("FOOTER".to_owned()),
-            raw_code: vec![0x46, 0x4f, 0x4f, 0x54, 0x45, 0x52],
+            text: DecodedText::Mapped("FOOTER".into()),
+            raw_code: vec![0x46, 0x4f, 0x4f, 0x54, 0x45, 0x52].into(),
             font_id: FontId(2),
             font_size: 8.0,
             bbox: Rect {

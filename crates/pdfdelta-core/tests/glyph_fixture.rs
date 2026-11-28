@@ -94,8 +94,8 @@ impl GlyphExtractor for LegacyIssueExtractor {
 fn fixture_glyph() -> Glyph {
     Glyph {
         id: GlyphId(1),
-        text: DecodedText::Mapped("A".to_owned()),
-        raw_code: vec![0x41],
+        text: DecodedText::Mapped("A".into()),
+        raw_code: vec![0x41].into(),
         page: PageId(0),
         bbox: Rect {
             min: Vec2 { x: 10.0, y: 20.0 },

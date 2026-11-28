@@ -152,8 +152,8 @@ fn document(lines: &[LineSpec<'_>]) -> Document<Glyph> {
             let id = GlyphId(next_id);
             glyphs.push(Glyph {
                 id,
-                text: DecodedText::Mapped(character.to_string()),
-                raw_code: character.to_string().into_bytes(),
+                text: DecodedText::Mapped(character.to_string().into()),
+                raw_code: character.to_string().into_bytes().into(),
                 page: PageId(line.page),
                 bbox: Rect {
                     min: Vec2 { x, y },

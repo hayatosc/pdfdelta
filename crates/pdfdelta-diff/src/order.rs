@@ -769,7 +769,7 @@ fn read_cached_stream(reader: &mut impl std::io::Read) -> std::io::Result<TokenS
         let text = String::from_utf8(text)
             .map_err(|_| cache_invalid("flow candidate cache has invalid text"))?;
         tokens.push(Token {
-            text,
+            text: text.into(),
             page,
             bounds,
             block,
@@ -2743,8 +2743,8 @@ mod tests {
     fn glyph(text: &str, id: u64, x: f64, baseline_y: f64, render_order: u32) -> Glyph {
         Glyph {
             id: GlyphId(id),
-            raw_code: text.as_bytes().to_vec(),
-            text: DecodedText::Mapped(text.to_owned()),
+            raw_code: text.as_bytes().to_vec().into(),
+            text: DecodedText::Mapped(text.into()),
             page: PageId(0),
             bbox: Rect {
                 min: Vec2 {
@@ -2811,7 +2811,7 @@ mod tests {
 
     fn token(page: u32) -> Token {
         Token {
-            text: "t".to_owned(),
+            text: "t".into(),
             page: PageId(page),
             bounds: None,
             block: 0,
@@ -2827,7 +2827,7 @@ mod tests {
 
     fn row_token(y: f64) -> Token {
         Token {
-            text: "t".to_owned(),
+            text: "t".into(),
             page: PageId(0),
             bounds: Some(Rect {
                 min: Vec2 { x: 0.0, y },
@@ -2949,7 +2949,7 @@ mod tests {
         for (page, texts) in pages.iter().enumerate() {
             for text in *texts {
                 tokens.push(Token {
-                    text: (*text).to_owned(),
+                    text: (*text).into(),
                     page: PageId(u32::try_from(page).expect("test page fits u32")),
                     bounds: None,
                     block: 0,

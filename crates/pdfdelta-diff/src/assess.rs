@@ -941,7 +941,7 @@ mod tests {
 
     fn token(text: &str, page: u32, size: f64) -> Token {
         Token {
-            text: text.to_owned(),
+            text: text.into(),
             page: PageId(page),
             bounds: None,
             block: 0,

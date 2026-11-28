@@ -73,7 +73,7 @@ pub struct Token {
     /// For mapped text this is the exact canonical scalar sequence. For an
     /// unmapped glyph it is an encoded identity (see [`tokens`]) so that
     /// identity equality is text equality.
-    pub text: String,
+    pub text: compact_str::CompactString,
     /// Page the token's first source glyph was painted on.
     pub page: PageId,
     /// Union of the source glyph bounding boxes, when any source glyph is known.
@@ -534,7 +534,7 @@ fn emit_fallback_tokens(glyph: &Glyph, block: usize, out: &mut Vec<(Token, Glyph
     let mut push = |text: String, uncertain: bool| {
         out.push((
             Token {
-                text,
+                text: text.into(),
                 page: glyph.page,
                 bounds: Some(glyph.bbox),
                 block,
@@ -2203,7 +2203,7 @@ pub(crate) fn block_tokens(
                     collect_source_glyphs(source, &mut glyph_sources);
                 }
                 out.push(Token {
-                    text: unmapped_token_text(font_hash, *glyph_id),
+                    text: unmapped_token_text(font_hash, *glyph_id).into(),
                     page: source_page(source, glyphs).unwrap_or(fallback_page),
                     bounds: source_bounds(source, glyphs),
                     block: block_index,
@@ -2260,7 +2260,7 @@ pub(crate) fn block_tokens(
                     }
                 }
                 out.push(Token {
-                    text: token_text,
+                    text: token_text.into(),
                     page: page.unwrap_or(fallback_page),
                     bounds,
                     block: block_index,
@@ -2320,8 +2320,8 @@ fn token_raw_text(
 fn source_position(source: &TextSource, glyphs: &GlyphLookup<'_>) -> Option<PositionSignature> {
     let glyph_id = source.atoms.first().map(|atom| match atom {
         pdfdelta_core::normalize::TextSourceAtom::Glyph(glyph) => *glyph,
-        pdfdelta_core::normalize::TextSourceAtom::SyntheticSpace { preceding, .. }
-        | pdfdelta_core::normalize::TextSourceAtom::LineBreak { preceding, .. } => *preceding,
+        pdfdelta_core::normalize::TextSourceAtom::SyntheticSpace(pair)
+        | pdfdelta_core::normalize::TextSourceAtom::LineBreak(pair) => pair[0],
     })?;
     let glyph = glyphs.get(glyph_id)?;
     PositionSignature::new(glyph.baseline, glyph.direction)
@@ -2473,8 +2473,8 @@ pub(crate) mod tests {
         Glyph {
             id: GlyphId(id),
             raw_code: match &text {
-                DecodedText::Mapped(mapped) => mapped.as_bytes().to_vec(),
-                DecodedText::Unmapped { glyph_id, .. } => glyph_id.to_be_bytes().to_vec(),
+                DecodedText::Mapped(mapped) => mapped.as_bytes().to_vec().into(),
+                DecodedText::Unmapped { glyph_id, .. } => glyph_id.to_be_bytes().to_vec().into(),
             },
             text,
             page: PageId(page),
@@ -2517,7 +2517,7 @@ pub(crate) mod tests {
                 if character != ' ' {
                     glyphs.push(glyph(
                         id,
-                        DecodedText::Mapped(character.to_string()),
+                        DecodedText::Mapped(character.to_string().into()),
                         page,
                         x,
                         y,
@@ -2542,7 +2542,7 @@ pub(crate) mod tests {
             for character in text.chars() {
                 glyphs.push(glyph(
                     id,
-                    DecodedText::Mapped(character.to_string()),
+                    DecodedText::Mapped(character.to_string().into()),
                     page,
                     x,
                     y,
@@ -2570,7 +2570,7 @@ pub(crate) mod tests {
                 if character != ' ' {
                     glyphs.push(glyph(
                         id,
-                        DecodedText::Mapped(character.to_string()),
+                        DecodedText::Mapped(character.to_string().into()),
                         page,
                         x,
                         y,
@@ -2980,7 +2980,7 @@ pub(crate) mod tests {
 
     fn line_token(text: &str, page: u32, y: f64) -> Token {
         Token {
-            text: text.to_owned(),
+            text: text.into(),
             page: PageId(page),
             bounds: Some(Rect {
                 min: Vec2 { x: 0.0, y },
@@ -3176,7 +3176,7 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             .map(|(index, word)| Token {
-                text: word.clone(),
+                text: word.clone().into(),
                 page: PageId(0),
                 bounds: None,
                 block: index / 8,
@@ -3516,7 +3516,7 @@ pub(crate) mod tests {
     #[test]
     fn fallback_tokens_are_appended_to_their_page_in_content_order() {
         let token = |text: &str, page: u32| Token {
-            text: text.to_owned(),
+            text: text.into(),
             page: PageId(page),
             bounds: None,
             block: 0,
@@ -3557,7 +3557,7 @@ pub(crate) mod tests {
         let old = token_stream(&words);
         let mut new = old.clone();
         for index in (0..count).step_by(97) {
-            new[index].text = format!("edit{index}");
+            new[index].text = format!("edit{index}").into();
         }
         let started = Instant::now();
         let diff = diff(&old, &new).expect("verified diff");

@@ -535,11 +535,7 @@ fn acquire(bytes: Arc<[u8]>, request: Request) -> Result<Acquisition, Failure> {
                     .map(|(outcome, _)| outcome)?
             }
             None => extractor
-                .extract_outcome_with_external_font_identities(
-                    parsed.as_ref(),
-                    ExtractionLimits::default(),
-                    &fonts,
-                )
+                .extract_outcome_for_evidence(parsed.as_ref(), ExtractionLimits::default(), &fonts)
                 .map_err(Failure::core)?,
         },
     };
@@ -657,7 +653,7 @@ mod tests {
                         glyph_id: 513,
                     }
                 },
-                raw_code: vec![0, 255, 3],
+                raw_code: vec![0, 255, 3].into(),
                 page: PageId(0),
                 bbox: Rect {
                     min: Vec2 {

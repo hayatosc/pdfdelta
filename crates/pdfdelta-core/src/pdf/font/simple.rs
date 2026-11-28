@@ -4088,7 +4088,7 @@ mod tests {
         let glyphs = loaded.decoder.decode(b"A", 1, usize::MAX)?;
         assert_eq!(glyphs.len(), 1);
         assert_eq!(glyphs[0].mapping, mapped_text("A"));
-        assert_eq!(glyphs[0].raw_code, b"A");
+        assert_eq!(glyphs[0].raw_code.as_slice(), b"A");
         assert!(matches!(
             loaded.decoder.decode(b"B", 1, usize::MAX),
             Err(Error::Unresolved(_))

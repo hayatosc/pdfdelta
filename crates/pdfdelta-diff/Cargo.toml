@@ -11,6 +11,7 @@ description = "Verifiable token-stream diff engine for PDF documents"
 fuzzing = []
 
 [dependencies]
+compact_str = { version = "0.9", features = ["serde"] }
 pdfdelta-core = { path = "../pdfdelta-core" }
 rustc-hash = "2"
 

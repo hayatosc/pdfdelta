@@ -248,7 +248,7 @@ mod tests {
         texts
             .iter()
             .map(|&text| Token {
-                text: text.to_owned(),
+                text: text.into(),
                 page: PageId(0),
                 bounds: None,
                 block: 0,

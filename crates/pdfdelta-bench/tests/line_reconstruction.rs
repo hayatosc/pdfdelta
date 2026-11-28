@@ -138,8 +138,8 @@ fn glyph(
 ) -> Glyph {
     Glyph {
         id: GlyphId(id),
-        text: DecodedText::Mapped(text.to_owned()),
-        raw_code: text.as_bytes().to_vec(),
+        text: DecodedText::Mapped(text.into()),
+        raw_code: text.as_bytes().to_vec().into(),
         page: PageId(0),
         bbox: Rect {
             min: Vec2 { x, y },

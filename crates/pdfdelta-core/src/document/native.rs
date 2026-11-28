@@ -44,14 +44,8 @@ pub(super) fn block_text_view(
                     refs.insert(SourceRef::Native { glyph });
                     backed = true;
                 }
-                TextSourceAtom::SyntheticSpace {
-                    preceding,
-                    following,
-                }
-                | TextSourceAtom::LineBreak {
-                    preceding,
-                    following,
-                } => {
+                TextSourceAtom::SyntheticSpace(pair) | TextSourceAtom::LineBreak(pair) => {
+                    let (preceding, following) = (pair[0], pair[1]);
                     refs.insert(SourceRef::Native { glyph: preceding });
                     refs.insert(SourceRef::Native { glyph: following });
                 }

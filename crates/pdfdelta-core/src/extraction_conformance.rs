@@ -41,7 +41,7 @@ pub struct SnapshotGlyph {
 impl SnapshotGlyph {
     /// Creates a mapped glyph without implementation-specific provenance.
     pub fn mapped(
-        text: impl Into<String>,
+        text: impl AsRef<str>,
         page: PageId,
         render_order: u32,
         bbox: Rect,
@@ -49,7 +49,7 @@ impl SnapshotGlyph {
         direction: Vec2,
     ) -> Self {
         Self {
-            text: DecodedText::Mapped(text.into()),
+            text: DecodedText::Mapped(compact_str::CompactString::from(text.as_ref())),
             page,
             render_order,
             bbox,
