@@ -101,4 +101,8 @@ debug = "line-tables-only"
 incremental = false
 
 [profile.release]
-lto = "thin"
+# One codegen unit and fat LTO let the optimizer inline across the core,
+# diff, and CLI crates, which matters most in the per-glyph normalization and
+# per-token matching loops.
+lto = "fat"
+codegen-units = 1
