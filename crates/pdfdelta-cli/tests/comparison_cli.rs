@@ -115,6 +115,72 @@ fn scaled_limit_scale_reaches_the_render_and_image_budgets() {
 }
 
 #[test]
+fn prepared_sides_match_in_process_preparation() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf_pages_with_font(
+        &old,
+        &[
+            &[
+                "Opening paragraph establishes context",
+                "Release 10 remains available",
+            ],
+            &["Closing paragraph confirms context"],
+        ],
+        30,
+        "Type1",
+        TextEncoding::Literal,
+    );
+    write_pdf_pages_with_font(
+        &new,
+        &[
+            &[
+                "Opening paragraph establishes context",
+                "Release 20 remains available",
+            ],
+            &["Closing paragraph confirms context, revised"],
+        ],
+        30,
+        "Type1",
+        TextEncoding::Literal,
+    );
+    let prepared_report = directory.join("prepared.json");
+    let in_process_report = directory.join("in-process.json");
+
+    // One extraction per side runs the flow candidates and the native evidence
+    // in one bounded child; the in-process path extracts each side twice.
+    let prepared = run_default_engine(&old, &new, &["-j", path_text(&prepared_report), "-q"]);
+    let in_process = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env("PDFDELTA_PREPARED_SIDES", "0")
+        .arg(&old)
+        .arg(&new)
+        .args(["-j", path_text(&in_process_report), "-q"])
+        .output()
+        .expect("pdfdelta should run");
+
+    assert_eq!(prepared.status.code(), Some(1), "{}", stderr(&prepared));
+    assert_eq!(
+        prepared.status.code(),
+        in_process.status.code(),
+        "{}",
+        stderr(&in_process)
+    );
+    let strip = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("comparison_wall_time_ms");
+        }
+        value
+    };
+    assert_eq!(
+        strip(&read_json(&prepared_report)),
+        strip(&read_json(&in_process_report)),
+        "prepared sides must produce the same report as in-process preparation"
+    );
+}
+
+#[test]
 fn extraction_cache_produces_identical_reports_cold_and_warm() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");

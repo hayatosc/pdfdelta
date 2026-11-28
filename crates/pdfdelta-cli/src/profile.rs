@@ -83,6 +83,13 @@ fn resident_kib() -> Option<(u64, u64)> {
     None
 }
 
+/// Prints one diagnostic note when stage timings are enabled.
+pub(crate) fn note(name: &str, detail: &str) {
+    if enabled() {
+        eprintln!("[timings] {name:<32} {detail}");
+    }
+}
+
 /// Starts a stage timer; the stage is printed when the returned span drops.
 pub(crate) fn span(name: &'static str) -> Span {
     Span {

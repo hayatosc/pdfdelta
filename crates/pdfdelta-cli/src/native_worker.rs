@@ -20,7 +20,8 @@ use pdfdelta_core::{
     model::{Document, FontProgramHash, PageId},
     pdf::{ObjectRef, PageRef, ParseLimits},
     source::{
-        ContentStreamGlyphExtractor, ExternalFontIdentities, ExtractionLimits, ExtractionOutcome,
+        ContentStreamGlyphExtractor, ExternalFontIdentities, ExtractionIssue, ExtractionLimits,
+        ExtractionOutcome,
     },
 };
 use pdfdelta_diff::Error as DiffError;
@@ -29,6 +30,7 @@ use sha2::{Digest, Sha256};
 
 use crate::{
     extraction_cache::{CeilingWriter, ExtractionCache},
+    flow_cmd::CachedSideContext,
     fs::{lowercase_hex, parse_external_font_identities, parse_lopdf},
 };
 
@@ -37,7 +39,27 @@ use crate::{
 /// allowance also covers JSON escaping of `BaseFont` names.
 const MAX_HEADER: usize = 1024 * 1024;
 const MAX_RESPONSE: usize = 128 * 1024 * 1024;
+/// Wall-clock safety stop for the native acquisition part.
 const TIMEOUT: Duration = Duration::from_secs(35);
+/// CPU seconds the native acquisition part of one worker may consume.
+const NATIVE_CPU_SECONDS: u64 = 30;
+/// Address space the native acquisition part may use.
+const NATIVE_ADDRESS_SPACE_BYTES: u64 = crate::render::WORKER_ADDRESS_SPACE_BYTES;
+/// CPU seconds a flow candidate build may add on top of the native budget.
+///
+/// This matches the document CPU budget channel rendering uses, so a document
+/// that completes a full render also completes its reading-order hypotheses.
+const FLOW_CPU_SECONDS: u64 = 120;
+/// Address space a flow candidate build may add on top of the native budget.
+///
+/// The measured concurrent peak of both sides' candidates and hypotheses is
+/// 3.1 GB for the largest benchmark input, about 1.5 GB per side; one side's
+/// extraction and evidence store share those pointers instead of duplicating
+/// them, so 2 GiB covers one side with headroom.
+const FLOW_ADDRESS_SPACE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+/// Wall-clock safety stop for the flow part: five times its CPU budget, so the
+/// deterministic CPU budget still expires first at a low CPU quota.
+const FLOW_TIMEOUT: Duration = Duration::from_secs(5 * FLOW_CPU_SECONDS);
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -51,6 +73,26 @@ enum Job {
     },
 }
 
+/// Where the content worker writes the flow products it builds.
+///
+/// Both paths live in a private directory the parent created. The worker writes
+/// the candidate cache first and its extraction evidence last, so the evidence
+/// file's presence certifies that the cache is complete. The parent validates
+/// the cache format and checksum before using either.
+#[derive(Clone, Copy)]
+pub(crate) struct FlowOutput<'a> {
+    pub(crate) candidates: &'a Path,
+    pub(crate) evidence: &'a Path,
+    pub(crate) limit_scale: f64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+struct FlowRequest {
+    candidates: String,
+    evidence: String,
+    limit_scale: f64,
+}
+
 #[derive(Serialize, Deserialize)]
 struct Request {
     job: Job,
@@ -62,12 +104,20 @@ struct Request {
     /// A UTF-8 cache directory, or `None` to disable the cache: the transport
     /// is JSON, and a non-UTF-8 path must not fail the whole acquisition.
     cache_dir: Option<String>,
+    /// Flow candidate preparation requested for the content job.
+    #[serde(default)]
+    flow: Option<FlowRequest>,
 }
 
 #[derive(Serialize, Deserialize)]
 struct Acquisition {
     store: EvidenceStore,
     page_refs: Vec<ObjectRef>,
+    /// Why a requested flow candidate cache is missing. Diagnostic only: the
+    /// parent falls back to preparing the side itself and never reports this
+    /// text, so a response that fails to decode loses nothing but the note.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flow_note: Option<String>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -188,6 +238,31 @@ pub fn collect(
     cache_dir: Option<&Path>,
     channels: &BTreeSet<Channel>,
 ) -> Result<(EvidenceStore, Vec<PageRef>), DiffError> {
+    collect_with_flow(bytes, password, font_identities, cache_dir, channels, None)
+}
+
+/// Acquires one side's evidence and, when asked, its flow candidates.
+///
+/// One bounded child parses and extracts the input once and returns both
+/// products: the native evidence store every channel reads and, when
+/// [`FlowOutput`] is given, the reading-order candidates the text channel
+/// needs. The candidates are not part of the response, so a response that
+/// exceeds a transport limit cannot discard them; the caller loads them from
+/// [`FlowOutput::candidates`] once [`FlowOutput::evidence`] exists.
+///
+/// A candidate build that fails or is unavailable leaves the evidence
+/// acquisition unaffected; the caller then prepares that side itself.
+///
+/// # Errors
+/// Matches [`collect`].
+pub(crate) fn collect_with_flow(
+    bytes: &[u8],
+    password: Option<&str>,
+    font_identities: &[String],
+    cache_dir: Option<&Path>,
+    channels: &BTreeSet<Channel>,
+    flow: Option<FlowOutput<'_>>,
+) -> Result<(EvidenceStore, Vec<PageRef>), DiffError> {
     // Validate user configuration before converting a child failure to evidence.
     let fonts = parse_external_font_identities(font_identities).map_err(DiffError::backend)?;
     let identities = fonts
@@ -200,20 +275,34 @@ pub fn collect(
         })
         .collect::<Vec<_>>();
     let hash = revision(bytes);
-    // The worker request is JSON, so a non-UTF-8 cache directory can only be
-    // transported by dropping the cache; the cache is best-effort and must
-    // never turn a valid comparison into missing evidence.
+    // The worker request is JSON, so a non-UTF-8 cache or candidate path can
+    // only be transported by dropping it; both are best-effort and must never
+    // turn a valid comparison into missing evidence.
     let cache_dir = cache_dir.and_then(|path| path.to_str().map(str::to_owned));
-    let request = |job| Request {
+    let flow_request = flow.and_then(|flow| {
+        let (candidates, evidence) = (flow.candidates.to_str()?, flow.evidence.to_str()?);
+        Some(FlowRequest {
+            candidates: candidates.to_owned(),
+            evidence: evidence.to_owned(),
+            limit_scale: flow.limit_scale,
+        })
+    });
+    let request = |job, flow: Option<&FlowRequest>| Request {
         job,
         password: password.map(str::to_owned),
         font_identities: identities.clone(),
         cache_dir: cache_dir.clone(),
+        flow: flow.cloned(),
     };
     let forms = channels.contains(&Channel::Forms) || channels.contains(&Channel::Relations);
     let mut metadata = forms.then(|| {
         let _job = crate::profile::span("native_job_metadata");
-        invoke(bytes, &request(Job::Metadata { forms }), &hash)
+        invoke(
+            bytes,
+            &request(Job::Metadata { forms }, None),
+            &hash,
+            TIMEOUT,
+        )
     });
     let first_structure_id = metadata
         .as_ref()
@@ -221,21 +310,31 @@ pub fn collect(
         .map_or(0, |result| result.store.structured.len() as u64);
     let content = {
         let _job = crate::profile::span("native_job_content");
+        let flow_request = flow_request.as_ref();
         invoke(
             bytes,
-            &request(Job::Content {
-                structure: channels.contains(&Channel::Text)
-                    || channels.contains(&Channel::Relations),
-                first_structure_id,
-            }),
+            &request(
+                Job::Content {
+                    structure: channels.contains(&Channel::Text)
+                        || channels.contains(&Channel::Relations),
+                    first_structure_id,
+                },
+                flow_request,
+            ),
             &hash,
+            if flow_request.is_some() {
+                TIMEOUT + FLOW_TIMEOUT
+            } else {
+                TIMEOUT
+            },
         )
     };
     if metadata.is_none() && content.is_err() {
         metadata = Some(invoke(
             bytes,
-            &request(Job::Metadata { forms: false }),
+            &request(Job::Metadata { forms: false }, None),
             &hash,
+            TIMEOUT,
         ));
     }
     combine(hash, metadata, content, forms)
@@ -271,6 +370,7 @@ fn combine(
                     .key_inventories
                     .extend(content.store.key_inventories);
                 base.store.issues.extend(content.store.issues);
+                base.flow_note = content.flow_note;
                 if let Err(error) = base.store.validate(EvidenceLimits::default()) {
                     base.store.native = Document::new(Vec::new());
                     base.store.structured.truncate(fields);
@@ -278,6 +378,7 @@ fn combine(
                     base.store.key_inventories.truncate(key_inventories);
                     base.store.native_structures.truncate(native_structures);
                     base.store.issues.truncate(issues);
+                    base.flow_note = None;
                     issue(
                         &mut base.store,
                         &Failure::core(error),
@@ -325,6 +426,7 @@ fn combine(
             Acquisition {
                 store,
                 page_refs: Vec::new(),
+                flow_note: None,
             }
         }
     };
@@ -332,13 +434,21 @@ fn combine(
         .store
         .validate(EvidenceLimits::default())
         .map_err(DiffError::from)?;
+    if let Some(note) = &acquisition.flow_note {
+        crate::profile::note("flow_candidates_unavailable", note);
+    }
     Ok((
         acquisition.store,
         acquisition.page_refs.into_iter().map(PageRef).collect(),
     ))
 }
 
-fn invoke(bytes: &[u8], request: &Request, hash: &str) -> Result<Acquisition, Failure> {
+fn invoke(
+    bytes: &[u8],
+    request: &Request,
+    hash: &str,
+    timeout: Duration,
+) -> Result<Acquisition, Failure> {
     let mut input =
         serde_json::to_vec(request).map_err(|error| Failure::backend(error.to_string()))?;
     if input.len() >= MAX_HEADER || bytes.len() > ParseLimits::default().max_input_bytes {
@@ -353,7 +463,7 @@ fn invoke(bytes: &[u8], request: &Request, hash: &str) -> Result<Acquisition, Fa
     let mut command =
         Command::new(std::env::current_exe().map_err(|error| Failure::backend(error.to_string()))?);
     command.arg("acquire-native");
-    let output = crate::render::run_bounded(&mut command, &input, MAX_RESPONSE, TIMEOUT).map_err(
+    let output = crate::render::run_bounded(&mut command, &input, MAX_RESPONSE, timeout).map_err(
         |(kind, reason)| Failure {
             kind,
             reason,
@@ -427,7 +537,17 @@ fn validate_response(value: &Acquisition, job: Job, hash: &str) -> Result<(), Fa
             "native response exceeds its acquisition role",
         ));
     }
+    if value.flow_note.is_some() && request_is_flowless(job) {
+        return Err(Failure::backend(
+            "native response carries flow status it was not asked for",
+        ));
+    }
     Ok(())
+}
+
+/// Whether this job never requests flow candidates.
+const fn request_is_flowless(job: Job) -> bool {
+    matches!(job, Job::Metadata { .. })
 }
 
 /// Reads one framed request after installing process limits and writes a bounded
@@ -437,7 +557,6 @@ fn validate_response(value: &Acquisition, job: Job, hash: &str) -> Result<(), Fa
 /// Returns exit code 2 for invalid framing or I/O, 3 for byte limits, and 4 when
 /// process restrictions cannot be installed. Acquisition errors are typed replies.
 pub fn worker() -> Result<(), u8> {
-    crate::render::restrict_process(30)?;
     let mut input = std::io::BufReader::new(std::io::stdin().lock());
     let mut header = Vec::new();
     input
@@ -452,6 +571,9 @@ pub fn worker() -> Result<(), u8> {
         return Err(2);
     }
     let request: Request = serde_json::from_slice(&header).map_err(|_| 2)?;
+    // The job is known only after the bounded header, and the limits must be
+    // installed before any untrusted body byte is read.
+    install_limits(request.flow.is_some())?;
     let mut bytes = Vec::new();
     let limit = ParseLimits::default().max_input_bytes;
     input
@@ -461,7 +583,10 @@ pub fn worker() -> Result<(), u8> {
     if bytes.len() > limit {
         return Err(3);
     }
-    let response = acquire(Arc::from(bytes), request).and_then(wire::Acquisition::encode);
+    let bytes: Arc<[u8]> = Arc::from(bytes);
+    let response = acquire(bytes.clone(), &request)
+        .and_then(|(acquisition, inputs)| attach_flow(acquisition, inputs, &bytes, &request))
+        .and_then(wire::Acquisition::encode);
     let mut stdout = std::io::BufWriter::new(std::io::stdout().lock());
     let mut bounded = CeilingWriter::new(&mut stdout, MAX_RESPONSE);
     if serde_json::to_writer(&mut bounded, &response).is_err() {
@@ -470,7 +595,89 @@ pub fn worker() -> Result<(), u8> {
     stdout.flush().map_err(|_| 2)
 }
 
-fn acquire(bytes: Arc<[u8]>, request: Request) -> Result<Acquisition, Failure> {
+/// Installs this worker's limits for its job.
+///
+/// A flow candidate build is allowed the flow CPU and address-space budgets on
+/// top of the native acquisition budgets: the native budget is then enforced at
+/// its own checkpoint inside the worker, and the process limits bound the sum.
+fn install_limits(flow: bool) -> Result<(), u8> {
+    let (cpu_seconds, address_space) = if flow {
+        (
+            NATIVE_CPU_SECONDS + FLOW_CPU_SECONDS,
+            Some(NATIVE_ADDRESS_SPACE_BYTES + FLOW_ADDRESS_SPACE_BYTES),
+        )
+    } else {
+        (NATIVE_CPU_SECONDS, None)
+    };
+    crate::render::restrict_process_with(cpu_seconds, NATIVE_ADDRESS_SPACE_BYTES, address_space)
+        .map_err(u8::from)
+}
+
+/// Builds the requested flow candidates from an acquisition that is already
+/// complete.
+///
+/// The native acquisition keeps its own CPU budget: the checkpoint here is the
+/// same measurement the process limit makes in a native-only worker, and it
+/// reports the same failure class. A candidate build that fails for any other
+/// reason leaves the evidence response intact; the parent then prepares the
+/// side itself, which is what it does today.
+fn attach_flow(
+    mut acquisition: Acquisition,
+    inputs: Option<FlowInputs>,
+    bytes: &[u8],
+    request: &Request,
+) -> Result<Acquisition, Failure> {
+    let (Some(flow), Some(inputs)) = (request.flow.as_ref(), inputs) else {
+        return Ok(acquisition);
+    };
+    if crate::render::process_cpu_micros() > NATIVE_CPU_SECONDS * 1_000_000 {
+        return Err(Failure {
+            kind: EvidenceFailure::ResourceLimit,
+            reason: crate::render::WORKER_CPU_LIMIT_REASON.into(),
+            fatal: false,
+        });
+    }
+    let page_refs = acquisition
+        .page_refs
+        .iter()
+        .copied()
+        .map(PageRef)
+        .collect::<Vec<_>>();
+    // The native evidence is complete, so the flow part may use the ceiling the
+    // process installed for it.
+    let outcome =
+        crate::render::raise_address_space(NATIVE_ADDRESS_SPACE_BYTES + FLOW_ADDRESS_SPACE_BYTES)
+            .map_err(|error| error.to_string())
+            .and_then(|()| {
+                crate::flow_cmd::cache_side_from_extraction(
+                    &acquisition.store.native,
+                    &inputs.issues,
+                    &inputs.glyph_name_identity_pages,
+                    &CachedSideContext {
+                        candidates: Path::new(&flow.candidates),
+                        evidence: Path::new(&flow.evidence),
+                        bytes,
+                        page_refs: &page_refs,
+                        limit_scale: flow.limit_scale,
+                    },
+                )
+                .map_err(|error| error.to_string())
+            });
+    acquisition.flow_note = outcome.err();
+    Ok(acquisition)
+}
+
+/// Extraction evidence the content worker needs before its store consumes the
+/// extraction.
+struct FlowInputs {
+    issues: Vec<ExtractionIssue>,
+    glyph_name_identity_pages: BTreeSet<PageId>,
+}
+
+fn acquire(
+    bytes: Arc<[u8]>,
+    request: &Request,
+) -> Result<(Acquisition, Option<FlowInputs>), Failure> {
     let limits = EvidenceLimits::default();
     if matches!(request.job, Job::Content { first_structure_id, .. } if first_structure_id > limits.max_items as u64)
     {
@@ -539,6 +746,12 @@ fn acquire(bytes: Arc<[u8]>, request: Request) -> Result<Acquisition, Failure> {
                 .map_err(Failure::core)?,
         },
     };
+    // A flow candidate build shares this extraction, so retain the evidence it
+    // needs before the store consumes it.
+    let flow_inputs = request.flow.as_ref().map(|_| FlowInputs {
+        issues: extraction.issues().to_vec(),
+        glyph_name_identity_pages: extraction.glyph_name_identity_pages().clone(),
+    });
     let mut store =
         EvidenceStore::from_native(revision(&bytes), backend(), pages, extraction, limits)
             .map_err(Failure::core)?;
@@ -587,7 +800,14 @@ fn acquire(bytes: Arc<[u8]>, request: Request) -> Result<Acquisition, Failure> {
         }
     }
     store.validate(limits).map_err(Failure::core)?;
-    Ok(Acquisition { store, page_refs })
+    Ok((
+        Acquisition {
+            store,
+            page_refs,
+            flow_note: None,
+        },
+        flow_inputs,
+    ))
 }
 
 #[cfg(test)]
@@ -617,6 +837,7 @@ mod tests {
                 object_number: 1,
                 generation: 0,
             }],
+            flow_note: None,
         }
     }
 

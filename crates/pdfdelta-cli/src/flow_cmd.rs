@@ -245,7 +245,8 @@ impl Drop for CacheDirectory {
 }
 
 /// Extraction evidence retained after a side's glyph document is consumed.
-struct SideMeta {
+#[derive(Default)]
+pub(crate) struct SideMeta {
     /// Exact input bytes, retained when a review bundle will publish them.
     bytes: Option<std::sync::Arc<[u8]>>,
     issues: Vec<ExtractionIssue>,
@@ -256,16 +257,40 @@ struct SideMeta {
     clip_uncertain_pages: BTreeSet<PageId>,
 }
 
+/// Flow-side extraction evidence a bounded child returns with its candidates.
+///
+/// The child extracts once for both products, so the evidence a parent would
+/// otherwise read from its own extraction is transported instead: extraction
+/// issues, the image-only pages and their encoded identities, glyph-name
+/// identity pages, and clip-uncertain pages.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct FlowSideEvidence {
+    pub(crate) issues: Vec<ExtractionIssue>,
+    pub(crate) image_issue_pages: BTreeSet<PageId>,
+    pub(crate) encoded_image_pages: Vec<(PageId, String)>,
+    pub(crate) glyph_name_identity_pages: BTreeSet<u64>,
+    pub(crate) clip_uncertain_pages: BTreeSet<PageId>,
+}
+
 impl SideMeta {
-    fn empty() -> Self {
+    /// Builds the flow metadata of a side whose candidates a child prepared.
+    pub(crate) fn from_cached_side(
+        evidence: FlowSideEvidence,
+        bytes: std::sync::Arc<[u8]>,
+        page_refs: &[PageRef],
+    ) -> Self {
+        let image_input = (!evidence.image_issue_pages.is_empty()).then(|| ImageInput {
+            bytes,
+            pages: page_refs.to_vec(),
+        });
         Self {
             bytes: None,
-            issues: Vec::new(),
-            image_issue_pages: BTreeSet::new(),
-            encoded_image_pages: BTreeMap::new(),
-            image_input: None,
-            glyph_name_identity_pages: BTreeSet::new(),
-            clip_uncertain_pages: BTreeSet::new(),
+            issues: evidence.issues,
+            image_issue_pages: evidence.image_issue_pages,
+            encoded_image_pages: evidence.encoded_image_pages.into_iter().collect(),
+            image_input,
+            glyph_name_identity_pages: evidence.glyph_name_identity_pages,
+            clip_uncertain_pages: evidence.clip_uncertain_pages,
         }
     }
 }
@@ -305,6 +330,11 @@ impl PreparedCandidates {
             Self::Partial(candidates) => candidates.paint_inventory(),
         }
     }
+}
+
+/// Reborrows a trace so several stages can record into the same trace.
+fn reborrow_trace<'a>(trace: &'a mut Option<&mut FlowTrace>) -> Option<&'a mut FlowTrace> {
+    trace.as_mut().map(|trace| &mut **trace)
 }
 
 /// Builds one side's reading-order hypotheses in this process.
@@ -466,8 +496,8 @@ fn build_cached_side(
     Ok(true)
 }
 
-/// Loads a cache file produced by [`build_cached_side`].
-fn load_cached_side(path: &Path) -> Result<OrderCandidates, DiffError> {
+/// Loads a candidate cache this executable wrote for the parent process.
+pub(crate) fn load_cached_side(path: &Path) -> Result<OrderCandidates, DiffError> {
     let file = File::open(path).map_err(|error| {
         DiffError::backend(format!("cannot open cached flow candidates: {error}"))
     })?;
@@ -549,6 +579,125 @@ fn build_candidate_cache(path: &Path, output: &Path, limit_scale: f64) -> Result
         DiffError::backend(format!("cannot flush cached flow candidates: {error}"))
     })?;
     Ok(0)
+}
+
+/// Inputs the bounded child needs while it builds one side's flow candidates.
+///
+/// The child already extracted the document for the native evidence store and
+/// keeps the input bytes and page references for the image-only page evidence.
+pub(crate) struct CachedSideContext<'a> {
+    /// Binary candidate cache this side writes.
+    pub(crate) candidates: &'a Path,
+    /// Extraction evidence the parent needs to continue the comparison.
+    pub(crate) evidence: &'a Path,
+    pub(crate) bytes: &'a [u8],
+    pub(crate) page_refs: &'a [PageRef],
+    pub(crate) limit_scale: f64,
+}
+
+/// Builds one side's order candidates from an extraction that is also evidence
+/// and writes the compact cache and extraction evidence the parent reloads.
+///
+/// The document is borrowed because the evidence store keeps it; the cached
+/// side holds the same three hypotheses [`build_candidate_cache`] writes, so
+/// the parent's order selection produces the same page orders and tokens. The
+/// evidence file is written last, so its presence certifies a complete cache.
+///
+/// # Errors
+///
+/// Returns an error when layout reconstruction fails or either file cannot be
+/// written. Callers may treat that as a recoverable preparation failure.
+pub(crate) fn cache_side_from_extraction(
+    document: &Document<Glyph>,
+    issues: &[ExtractionIssue],
+    glyph_name_identity_pages: &BTreeSet<PageId>,
+    context: &CachedSideContext<'_>,
+) -> Result<FlowSideEvidence, DiffError> {
+    let clip_uncertain_pages = issues
+        .iter()
+        .filter(|issue| {
+            matches!(issue.kind(), ExtractionIssueKind::Unsupported)
+                && issue.description().contains("clipping path")
+        })
+        .filter_map(issue_page)
+        .collect();
+    let image_issue_pages = issues
+        .iter()
+        .filter(|issue| is_image_only_issue(issue))
+        .filter_map(issue_page)
+        .collect::<BTreeSet<_>>();
+    let mut encoded_image_pages = Vec::new();
+    for &page in &image_issue_pages {
+        let (encoded, _cpu) = crate::image_hashes::collect_encoded_page(
+            context.bytes,
+            context.page_refs,
+            page,
+            false,
+            context.limit_scale,
+        );
+        if encoded.complete
+            && let Some(hash) = encoded.sha256
+        {
+            encoded_image_pages.push((page, hash));
+        }
+    }
+    let candidates = pdfdelta_diff::candidates(document).map_err(|error| {
+        DiffError::from(error).with_context("failed to reconstruct reading order")
+    })?;
+    let file = File::create(context.candidates).map_err(|error| {
+        DiffError::backend(format!("cannot create cached flow candidates: {error}"))
+    })?;
+    let mut writer = BufWriter::new(file);
+    candidates.write_cache(&mut writer).map_err(|error| {
+        DiffError::backend(format!("cannot write cached flow candidates: {error}"))
+    })?;
+    writer.flush().map_err(|error| {
+        DiffError::backend(format!("cannot flush cached flow candidates: {error}"))
+    })?;
+    let evidence = FlowSideEvidence {
+        issues: issues.to_vec(),
+        image_issue_pages,
+        encoded_image_pages,
+        glyph_name_identity_pages: glyph_name_identity_pages
+            .iter()
+            .map(|page| u64::from(page.0) + 1)
+            .collect(),
+        clip_uncertain_pages,
+    };
+    write_output_atomically(context.evidence, "cached flow evidence", |output| {
+        serde_json::to_writer(output, &evidence)
+            .map_err(|error| format!("cannot serialize cached flow evidence: {error}"))
+    })
+    .map_err(DiffError::backend)?;
+    Ok(evidence)
+}
+
+/// Loads the extraction evidence this executable wrote for a cached side.
+///
+/// Returns `None` when the file is absent, which means the child did not finish
+/// the candidate build and the caller prepares that side itself.
+///
+/// # Errors
+///
+/// Returns an error when an existing evidence file cannot be read or does not
+/// describe flow extraction evidence.
+pub(crate) fn load_cached_side_evidence(
+    path: &Path,
+) -> Result<Option<FlowSideEvidence>, DiffError> {
+    let file = match File::open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => {
+            return Err(DiffError::backend(format!(
+                "cannot read cached flow evidence: {error}"
+            )));
+        }
+    };
+    let evidence: FlowSideEvidence =
+        serde_json::from_reader(BufReader::new(file)).map_err(|error| {
+            DiffError::backend(format!("cannot decode cached flow evidence: {error}"))
+        })?;
+    Ok(Some(evidence))
 }
 
 /// Renders the human-readable report for one comparison.
@@ -724,6 +873,48 @@ pub(crate) fn compare_flow(
             "cannot read both OLD_PDF and NEW_PDF from standard input",
         ));
     }
+    let sides = prepare_flow_sides(old_path, new_path, options, trace.as_deref_mut())?;
+    compare_prepared(sides, options, trace)
+}
+
+/// One comparison's inputs after both sides were extracted and tokenized.
+pub(crate) struct FlowSides {
+    old_candidates: PreparedCandidates,
+    old_meta: SideMeta,
+    new_candidates: PreparedCandidates,
+    new_meta: SideMeta,
+    old_source_cache: Option<crate::flow_sources::SourceCache>,
+    new_source_cache: Option<crate::flow_sources::SourceCache>,
+}
+
+impl FlowSides {
+    /// Comparison inputs for sides whose candidates and extraction evidence a
+    /// bounded child prepared.
+    ///
+    /// A cached side carries every order hypothesis, so order selection uses
+    /// the eager path rather than deferring the baseline-row hypothesis.
+    pub(crate) fn cached(
+        old: (OrderCandidates, SideMeta),
+        new: (OrderCandidates, SideMeta),
+    ) -> Self {
+        Self {
+            old_candidates: PreparedCandidates::Finished(old.0),
+            old_meta: old.1,
+            new_candidates: PreparedCandidates::Finished(new.0),
+            new_meta: new.1,
+            old_source_cache: None,
+            new_source_cache: None,
+        }
+    }
+}
+
+/// Extracts and tokenizes both sides unless both were built in children.
+fn prepare_flow_sides(
+    old_path: &Path,
+    new_path: &Path,
+    options: &FlowComparisonOptions<'_>,
+    mut trace: Option<&mut FlowTrace>,
+) -> Result<FlowSides, DiffError> {
     let limit_scale = options.limit_scale;
     let old_password = options.old_password;
     let new_password = options.new_password;
@@ -835,9 +1026,9 @@ pub(crate) fn compare_flow(
         if let Some((old, new, old_sources, new_sources)) = cached {
             (
                 PreparedCandidates::Finished(old),
-                SideMeta::empty(),
+                SideMeta::default(),
                 PreparedCandidates::Finished(new),
-                SideMeta::empty(),
+                SideMeta::default(),
                 old_sources,
                 new_sources,
             )
@@ -889,7 +1080,7 @@ pub(crate) fn compare_flow(
                     &old_options,
                     retention,
                     source_directory.as_ref(),
-                    trace.as_deref_mut(),
+                    reborrow_trace(&mut trace),
                     TraceSide::Old,
                 );
                 let new = prepare_side(
@@ -897,7 +1088,7 @@ pub(crate) fn compare_flow(
                     &new_options,
                     retention,
                     source_directory.as_ref(),
-                    trace.as_deref_mut(),
+                    reborrow_trace(&mut trace),
                     TraceSide::New,
                 );
                 (old, new)
@@ -914,6 +1105,31 @@ pub(crate) fn compare_flow(
                 new_source_cache,
             )
         };
+    Ok(FlowSides {
+        old_candidates,
+        old_meta,
+        new_candidates,
+        new_meta,
+        old_source_cache,
+        new_source_cache,
+    })
+}
+
+/// Runs image resolution, order selection, the diff, and change assessment.
+pub(crate) fn compare_prepared(
+    sides: FlowSides,
+    options: &FlowComparisonOptions<'_>,
+    mut trace: Option<&mut FlowTrace>,
+) -> Result<FlowComparison, DiffError> {
+    let FlowSides {
+        old_candidates,
+        old_meta,
+        new_candidates,
+        new_meta,
+        old_source_cache,
+        new_source_cache,
+    } = sides;
+    let limit_scale = options.limit_scale;
     let old_paint = old_candidates.paint_inventory().map(<[_]>::to_vec);
     let new_paint = new_candidates.paint_inventory().map(<[_]>::to_vec);
     let (old_paint_issues, new_paint_issues) =

@@ -677,6 +677,20 @@ fn render_page(
     ))
 }
 
+/// Bytes of address space one bounded worker may use.
+///
+/// A worker that also builds flow candidates installs this as its initial soft
+/// limit and raises it to the sum with the flow ceiling before that phase.
+pub(crate) const WORKER_ADDRESS_SPACE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Reason reported when a worker exceeds the deterministic CPU budget.
+///
+/// A worker that trips `RLIMIT_CPU` is terminated by the kernel; a worker that
+/// enforces the same budget at its own checkpoint reports this same text, so
+/// both enforcement points produce one outcome.
+pub(crate) const WORKER_CPU_LIMIT_REASON: &str =
+    "evidence process exceeded its CPU budget; no complete response was retained";
+
 /// Drains bounded output concurrently with input, then kills and reaps on timeout.
 pub fn run_bounded(
     command: &mut Command,
@@ -761,8 +775,7 @@ pub fn run_bounded(
             if status.code().is_none() && cpu_limit_termination(status) {
                 return Err((
                     EvidenceFailure::ResourceLimit,
-                    "evidence process exceeded its CPU budget; no complete response was retained"
-                        .into(),
+                    WORKER_CPU_LIMIT_REASON.into(),
                 ));
             }
             let kind = match status.code() {
@@ -1015,15 +1028,16 @@ impl From<RestrictProcessError> for u8 {
 fn install_limit(
     resource: rustix::process::Resource,
     name: &'static str,
-    limit: u64,
+    soft: u64,
+    hard: u64,
 ) -> Result<(), RestrictProcessError> {
     use rustix::process::{Rlimit, setrlimit};
 
     setrlimit(
         resource,
         Rlimit {
-            current: Some(limit),
-            maximum: Some(limit),
+            current: Some(soft),
+            maximum: Some(hard),
         },
     )
     .map_err(|error| RestrictProcessError::new(name, error.to_string()))
@@ -1036,16 +1050,71 @@ fn install_limit(
 /// system's error when any limit cannot be installed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn restrict_process(cpu_seconds: u64) -> Result<(), RestrictProcessError> {
+    restrict_process_with(cpu_seconds, WORKER_ADDRESS_SPACE_BYTES, None)
+}
+
+/// Installs the worker's limits with an address-space ceiling that may be
+/// raised once.
+///
+/// `address_space` bounds the worker while it processes untrusted input with
+/// the limits of its acquisition role. `later_address_space` is the ceiling a
+/// worker may raise that bound to after finishing that role, for a phase that
+/// needs more memory; it is also installed as the hard limit, so nothing can
+/// exceed it. `None` keeps the initial ceiling for the whole process.
+///
+/// # Errors
+///
+/// Returns [`RestrictProcessError`] naming the limit and the operating
+/// system's error when any limit cannot be installed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn restrict_process_with(
+    cpu_seconds: u64,
+    address_space: u64,
+    later_address_space: Option<u64>,
+) -> Result<(), RestrictProcessError> {
     use rustix::process::Resource;
 
     // macOS rejects `RLIMIT_AS` at 2 GiB, so skip it there and arm the
     // counting allocator before any input is read; Linux enforces `RLIMIT_AS`.
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::enforce(crate::worker_allocator::WORKER_MEMORY_BUDGET_BYTES);
+    crate::worker_allocator::enforce(address_space);
     #[cfg(target_os = "linux")]
-    install_limit(Resource::As, "RLIMIT_AS", 2 * 1024 * 1024 * 1024)?;
-    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds)?;
-    install_limit(Resource::Core, "RLIMIT_CORE", 0)?;
+    install_limit(
+        Resource::As,
+        "RLIMIT_AS",
+        address_space,
+        later_address_space.unwrap_or(address_space),
+    )?;
+    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds, cpu_seconds)?;
+    install_limit(Resource::Core, "RLIMIT_CORE", 0, 0)?;
+    Ok(())
+}
+
+/// Raises the worker's address-space ceiling to the installed hard limit.
+///
+/// # Errors
+///
+/// Returns [`RestrictProcessError`] when the ceiling cannot be raised, for
+/// example because it was not installed as a raisable limit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn raise_address_space(address_space: u64) -> Result<(), RestrictProcessError> {
+    #[cfg(target_os = "macos")]
+    crate::worker_allocator::enforce(address_space);
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        // `Rlimit`'s `None` means unlimited, so the installed hard limit must be
+        // read back and passed explicitly instead of left unset.
+        let hard = getrlimit(Resource::As).maximum;
+        setrlimit(
+            Resource::As,
+            Rlimit {
+                current: Some(address_space),
+                maximum: hard,
+            },
+        )
+        .map_err(|error| RestrictProcessError::new("RLIMIT_AS", error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -1060,6 +1129,30 @@ pub fn restrict_process(_cpu_seconds: u64) -> Result<(), RestrictProcessError> {
         "worker resource limits",
         "unsupported platform",
     ))
+}
+
+/// Non-Unix platforms cannot install a raisable ceiling either.
+///
+/// # Errors
+///
+/// Always returns [`RestrictProcessError`].
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn restrict_process_with(
+    _cpu_seconds: u64,
+    _address_space: u64,
+    _later_address_space: Option<u64>,
+) -> Result<(), RestrictProcessError> {
+    restrict_process(0)
+}
+
+/// Non-Unix platforms cannot raise an address-space ceiling.
+///
+/// # Errors
+///
+/// Always returns [`RestrictProcessError`].
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn raise_address_space(_address_space: u64) -> Result<(), RestrictProcessError> {
+    restrict_process(0)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]

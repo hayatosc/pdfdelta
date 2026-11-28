@@ -25,6 +25,7 @@ mod fs;
 mod image_hashes;
 mod inspect;
 mod native_worker;
+mod prepared;
 mod profile;
 mod render;
 mod review;
@@ -375,33 +376,98 @@ fn main() -> ExitCode {
                         && !preparation
                             .as_ref()
                             .is_some_and(flow_cmd::PreparationEstimate::needs_serial_collection);
+                    // One bounded child per side extracts once for both products:
+                    // the reading-order candidates the text channel needs and the
+                    // native evidence every channel reads. The parent then holds
+                    // only the compact candidates and the evidence stores, never a
+                    // raw extraction.
+                    let prepared_pair =
+                        prepared::eligible(&command, &channels, flow_trace.is_some())
+                            .then(|| {
+                                prepared::prepare_pair(
+                                    std::path::Path::new(old),
+                                    std::path::Path::new(new),
+                                    &command,
+                                    &channels,
+                                    serial_sides,
+                                )
+                            })
+                            .transpose()?;
+                    let (prepared_flow, prepared_evidence) = match prepared_pair {
+                        Some((mut old_side, mut new_side)) => {
+                            // Order selection reads one candidate state per side, so
+                            // a side whose child could not build candidates prepares
+                            // both flow sides in process instead.
+                            let flow = match (old_side.flow.take(), new_side.flow.take()) {
+                                (Some(old_flow), Some(new_flow)) => {
+                                    Some(flow_cmd::FlowSides::cached(old_flow, new_flow))
+                                }
+                                _ => None,
+                            };
+                            (flow, Some((old_side, new_side)))
+                        }
+                        None => (None, None),
+                    };
+                    // Prepared evidence no longer waits for a native worker child,
+                    // so the image and render channels can always overlap the flow
+                    // phase; the in-process path keeps its memory gate.
+                    let overlap_collection = prepared_evidence.is_some() || collect_together;
                     let (flow, collected) = std::thread::scope(|scope| {
-                        let collection = collect_together
-                            .then(|| scope.spawn(|| compare::collect_evidence(command, &channels)));
+                        let collection = overlap_collection.then(|| {
+                            let channels = &channels;
+                            scope.spawn(move || match prepared_evidence {
+                                Some((old_side, new_side)) => {
+                                    prepared::finish_evidence(old_side, new_side, channels)
+                                }
+                                None => compare::collect_evidence(command, channels),
+                            })
+                        });
                         let flow = if channels.contains(&pdfdelta_core::document::Channel::Text) {
-                            match flow_cmd::compare_flow(
-                                old,
-                                new,
-                                &flow_cmd::FlowComparisonOptions {
-                                    limit_scale: cli.limit_scale,
-                                    prepare_sides_parallel: !serial_sides,
-                                    // The agent bundle cites exact glyph sources
-                                    // and publishes the input bytes; the HTML
-                                    // bundle publishes the bytes but reads
-                                    // geometry from tokens. A full report needs
-                                    // the glyph records themselves.
-                                    retain_sources: cli.agent_review.is_some(),
-                                    retain_source_glyphs: false,
-                                    retain_input: cli.review.is_some()
-                                        || cli.agent_review.is_some(),
-                                    old_password: old_password.as_deref(),
-                                    new_password: new_password.as_deref(),
-                                    old_font_identities: &old_fonts,
-                                    new_font_identities: &new_fonts,
-                                    cache: cache.as_ref(),
-                                },
-                                flow_trace.as_mut(),
-                            ) {
+                            let prepared_flow = prepared_flow.map(|sides| {
+                                flow_cmd::compare_prepared(
+                                    sides,
+                                    &flow_cmd::FlowComparisonOptions {
+                                        limit_scale: cli.limit_scale,
+                                        prepare_sides_parallel: !serial_sides,
+                                        retain_sources: false,
+                                        retain_source_glyphs: false,
+                                        retain_input: false,
+                                        old_password: None,
+                                        new_password: None,
+                                        old_font_identities: &old_fonts,
+                                        new_font_identities: &new_fonts,
+                                        cache: None,
+                                    },
+                                    flow_trace.as_mut(),
+                                )
+                            });
+                            let result = match prepared_flow {
+                                Some(result) => result,
+                                None => flow_cmd::compare_flow(
+                                    old,
+                                    new,
+                                    &flow_cmd::FlowComparisonOptions {
+                                        limit_scale: cli.limit_scale,
+                                        prepare_sides_parallel: !serial_sides,
+                                        // The agent bundle cites exact glyph sources
+                                        // and publishes the input bytes; the HTML
+                                        // bundle publishes the bytes but reads
+                                        // geometry from tokens. A full report needs
+                                        // the glyph records themselves.
+                                        retain_sources: cli.agent_review.is_some(),
+                                        retain_source_glyphs: false,
+                                        retain_input: cli.review.is_some()
+                                            || cli.agent_review.is_some(),
+                                        old_password: old_password.as_deref(),
+                                        new_password: new_password.as_deref(),
+                                        old_font_identities: &old_fonts,
+                                        new_font_identities: &new_fonts,
+                                        cache: cache.as_ref(),
+                                    },
+                                    flow_trace.as_mut(),
+                                ),
+                            };
+                            match result {
                                 Ok(flow) => Some(flow),
                                 Err(error) => {
                                     if let Some(trace) = flow_trace.as_mut() {

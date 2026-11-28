@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 // A version change is required when reordering positional fields. This format
 // is internal to one executable; public reports retain their named fields.
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 const MAX_ATOMS: usize = 4096;
 
 type GlyphAtom = (DecodedText, Vec<u8>);
@@ -68,6 +68,8 @@ pub(super) struct Acquisition {
     version: u8,
     store: Store,
     page_refs: Vec<ObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flow_note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -517,6 +519,7 @@ impl Acquisition {
                 issues,
             },
             page_refs: value.page_refs,
+            flow_note: value.flow_note,
         })
     }
 }
@@ -556,6 +559,7 @@ impl Acquisition {
                 issues,
             },
             page_refs: self.page_refs,
+            flow_note: self.flow_note,
         })
     }
 }

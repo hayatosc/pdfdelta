@@ -1044,7 +1044,7 @@ pub(crate) fn collect(
         .map_err(|error| {
             input_read_diff_error(error, "password file bytes", MAX_PASSWORD_FILE_BYTES)
         })?;
-    let (mut store, page_refs) = {
+    let (store, page_refs) = {
         let _native = crate::profile::span("native_worker_collect");
         crate::native_worker::collect(
             &bytes,
@@ -1054,11 +1054,36 @@ pub(crate) fn collect(
             channels,
         )?
     };
+    finish_collected(
+        bytes,
+        store,
+        &page_refs,
+        password.is_some(),
+        channels,
+        retain_input,
+        limit_scale,
+    )
+}
+
+/// Collects the evidence that needs the acquired bytes after native acquisition.
+///
+/// Native acquisition may run in the parent (through its bounded child) or be
+/// produced by a child that prepared the side's flow candidates at the same
+/// time; both paths finish the remaining channels here.
+pub(crate) fn finish_collected(
+    bytes: Arc<[u8]>,
+    mut store: EvidenceStore,
+    page_refs: &[pdfdelta_core::pdf::PageRef],
+    password_supplied: bool,
+    channels: &BTreeSet<Channel>,
+    retain_input: bool,
+    limit_scale: f64,
+) -> Result<CollectedEvidence, DiffError> {
     let mut image_cpu = crate::image_hashes::ImageCpuSummary::default();
     let mut images = channels.contains(&Channel::Visual).then(|| {
         let _images = crate::profile::span("image_hashes");
         let (inventory, cpu) =
-            crate::image_hashes::collect(&bytes, &page_refs, password.is_some(), limit_scale);
+            crate::image_hashes::collect(&bytes, page_refs, password_supplied, limit_scale);
         image_cpu = cpu;
         inventory
     });
@@ -1093,8 +1118,8 @@ pub(crate) fn collect(
         render_cpu = crate::render::collect(
             &mut store,
             &bytes,
-            &page_refs,
-            password.is_some(),
+            page_refs,
+            password_supplied,
             limit_scale,
             pixels,
         );
