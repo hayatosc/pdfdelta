@@ -1,5 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use rustc_hash::{FxHashMap, FxHashSet};
 use serde::{Deserialize, Serialize};
 
 use crate::{
@@ -280,13 +281,13 @@ impl DocumentGraph {
             limits.max_nodes,
             "source conflicts",
         )?;
-        let sources = store.source_pages().collect::<BTreeMap<_, _>>();
+        let sources = store.source_pages().collect::<FxHashMap<_, _>>();
         // Validated declared replacements cover their native membership at the
         // membership level. The exemption is typed by the evidence and applies
         // only to the exact verified replacement view: correct owner and basis,
         // full declared tokens, Exact normalization and the complete native
         // membership. Every other node must satisfy source conservation.
-        let declared_memberships: BTreeMap<u64, (&str, &[GlyphId])> = store
+        let declared_memberships: FxHashMap<u64, (&str, &[GlyphId])> = store
             .structured
             .iter()
             .filter_map(|element| {
@@ -307,7 +308,7 @@ impl DocumentGraph {
                 Some((element.id, (declared.text.as_str(), glyphs.as_slice())))
             })
             .collect();
-        let recognized_sources: BTreeSet<_> = store
+        let recognized_sources: FxHashSet<_> = store
             .structured
             .iter()
             .filter(|element| {
@@ -321,8 +322,8 @@ impl DocumentGraph {
             .pages
             .iter()
             .map(|page| page.page)
-            .collect::<BTreeSet<_>>();
-        let mut nodes = BTreeMap::new();
+            .collect::<FxHashSet<_>>();
+        let mut nodes = FxHashMap::default();
         let mut references = 0usize;
         let mut tokens = 0usize;
         let mut label_bytes = 0usize;
@@ -355,7 +356,7 @@ impl DocumentGraph {
                 limits.max_references,
                 "graph references",
             )?;
-            let node_pages = node.pages.iter().copied().collect::<BTreeSet<_>>();
+            let node_pages = node.pages.iter().copied().collect::<FxHashSet<_>>();
             if node_pages.len() != node.pages.len()
                 || node_pages.iter().any(|page| !pages.contains(page))
             {
@@ -423,7 +424,7 @@ impl DocumentGraph {
                             )?;
                         }
                     }
-                    let mut used = BTreeSet::new();
+                    let mut used = FxHashSet::default();
                     for origins in &view.origins {
                         let token_sources =
                             check_sources(origins, &sources, &mut references, limits)?;
@@ -626,7 +627,7 @@ impl DocumentGraph {
                 limits.max_references,
                 "graph references",
             )?;
-            let parent_sources = parent.sources.iter().copied().collect::<BTreeSet<_>>();
+            let parent_sources = parent.sources.iter().copied().collect::<FxHashSet<_>>();
             charge(
                 &mut references,
                 alternative.partitions.len(),
@@ -643,7 +644,7 @@ impl DocumentGraph {
                     limits.max_references,
                     "graph references",
                 )?;
-                let mut represented = BTreeSet::new();
+                let mut represented = FxHashSet::default();
                 for child in partition {
                     let child = nodes
                         .get(child)
@@ -708,17 +709,17 @@ fn validate_basis(basis: ViewBasis, store: &EvidenceStore) -> Result<()> {
 
 fn check_sources(
     references: &[SourceRef],
-    sources: &BTreeMap<SourceRef, Option<PageId>>,
+    sources: &FxHashMap<SourceRef, Option<PageId>>,
     used: &mut usize,
     limits: GraphLimits,
-) -> Result<BTreeSet<SourceRef>> {
+) -> Result<FxHashSet<SourceRef>> {
     charge(
         used,
         references.len(),
         limits.max_references,
         "graph references",
     )?;
-    let mut unique = BTreeSet::new();
+    let mut unique = FxHashSet::default();
     for source in references {
         if !sources.contains_key(source) || !unique.insert(*source) {
             return Err(invalid("dangling or duplicated graph source reference"));
@@ -745,7 +746,7 @@ fn is_exact_declared_replacement_view(
     view: &TextView,
     declared_text: &str,
     members: &[GlyphId],
-    source_set: &BTreeSet<SourceRef>,
+    source_set: &FxHashSet<SourceRef>,
 ) -> bool {
     if node.basis != ViewBasis::SourceStructure || view.normalization != TextNormalization::Exact {
         return false;

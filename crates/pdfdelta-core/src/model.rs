@@ -526,6 +526,12 @@ pub(crate) enum GlyphIndex<'a> {
     Sorted(Vec<(GlyphId, &'a Glyph)>),
 }
 
+impl Default for GlyphIndex<'_> {
+    fn default() -> Self {
+        Self::Sorted(Vec::new())
+    }
+}
+
 impl GlyphIndex<'_> {
     pub(crate) fn get(&self, id: GlyphId) -> Option<&Glyph> {
         match self {
