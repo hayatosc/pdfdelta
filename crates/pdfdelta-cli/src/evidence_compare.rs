@@ -234,10 +234,19 @@ pub fn compare(
         ..DocumentComparisonLimits::default()
     };
     let graph_span = crate::profile::span("evidence_graphs");
-    let mut old_graph = DocumentGraph::from_evidence(&old, pipeline, limits.evidence, limits.graph)
-        .map_err(DiffError::from)?;
-    let mut new_graph = DocumentGraph::from_evidence(&new, pipeline, limits.evidence, limits.graph)
-        .map_err(DiffError::from)?;
+    // Both graphs are built and retained for the comparison anyway, and each
+    // build spends part of its time in serial layout reconstruction. They only
+    // compute, so two OS threads overlap the serial parts without any child
+    // process or blocking wait.
+    let (mut old_graph, mut new_graph) = std::thread::scope(|scope| {
+        let old_graph = scope
+            .spawn(|| DocumentGraph::from_evidence(&old, pipeline, limits.evidence, limits.graph));
+        let new_graph = DocumentGraph::from_evidence(&new, pipeline, limits.evidence, limits.graph);
+        let old_graph = old_graph
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))?;
+        Ok::<_, DiffError>((old_graph, new_graph.map_err(DiffError::from)?))
+    })?;
     drop(graph_span);
     let table_refinements = {
         let _refine = crate::profile::span("table_refinement");
