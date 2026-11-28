@@ -36,6 +36,14 @@ mod worker_allocator;
 #[global_allocator]
 static WORKER_ALLOCATOR: worker_allocator::WorkerAllocator = worker_allocator::WorkerAllocator;
 
+/// Allocation-heavy normalization and matching run on several threads at once;
+/// mimalloc recycles those short-lived blocks across threads without per-arena
+/// contention. macOS keeps its counting allocator, which enforces the worker
+/// memory ceiling there.
+#[cfg(not(target_os = "macos"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 use crate::{
     args::{Cli, Command, CompareCommand, Engine, resolve_color},
     compare::{ExitStatus, report_fatal_error},
