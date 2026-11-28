@@ -82,20 +82,31 @@ pub(crate) fn eligible(
 ///
 /// # Errors
 ///
-/// Returns the input read or child failure. A side whose flow candidates were
-/// unavailable keeps its evidence and reports `flow: None`, so the caller can
-/// fall back to preparing the flow side itself.
+/// Returns `Ok(None)` when the private scratch directory is unavailable, so the
+/// caller prepares both sides in process. The input read or a child failure is
+/// returned as an error. A side whose flow candidates were unavailable keeps its
+/// evidence and reports `flow: None`, so the caller can fall back to preparing
+/// the flow side itself.
 pub(crate) fn prepare_pair(
     old_path: &Path,
     new_path: &Path,
     command: &CompareCommand<'_>,
     channels: &BTreeSet<Channel>,
     serial_sides: bool,
-) -> Result<(PreparedSide, PreparedSide), DiffError> {
-    let directory = Arc::new(flow_cmd::CacheDirectory::create()?);
+) -> Result<Option<(PreparedSide, PreparedSide)>, DiffError> {
+    let directory = match flow_cmd::CacheDirectory::create() {
+        Ok(directory) => Arc::new(directory),
+        Err(error) => {
+            // The private scratch directory carries the flow products between
+            // the children and this process. Without it the sides are prepared
+            // in process, exactly as before this path existed.
+            crate::profile::note("prepared_sides_unavailable", &error.to_string());
+            return Ok(None);
+        }
+    };
     let prepare = |path: &Path, name: &str| prepare_side(path, command, channels, &directory, name);
     if serial_sides {
-        return Ok((prepare(old_path, "old")?, prepare(new_path, "new")?));
+        return Ok(Some((prepare(old_path, "old")?, prepare(new_path, "new")?)));
     }
     std::thread::scope(|scope| {
         let old = scope.spawn(|| prepare(old_path, "old"));
@@ -103,7 +114,7 @@ pub(crate) fn prepare_pair(
         let old = old
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
-        Ok((old?, new?))
+        Ok(Some((old?, new?)))
     })
 }
 

@@ -398,7 +398,8 @@ fn main() -> ExitCode {
                                     serial_prepared_sides,
                                 )
                             })
-                            .transpose()?;
+                            .transpose()?
+                            .flatten();
                     let (prepared_flow, prepared_evidence) = match prepared_pair {
                         Some((mut old_side, mut new_side)) => {
                             // Order selection reads one candidate state per side, so

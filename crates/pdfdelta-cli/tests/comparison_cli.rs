@@ -181,6 +181,28 @@ fn prepared_sides_match_in_process_preparation() {
 }
 
 #[test]
+fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf(&old, &["Opening paragraph establishes context"]);
+    write_pdf(&new, &["Opening paragraph establishes relation"]);
+    let report = directory.join("report.json");
+
+    // A scratch directory that cannot be created must not fail the comparison:
+    // the sides are prepared in process instead.
+    let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env("TMPDIR", directory.join("missing").join("scratch"))
+        .arg(&old)
+        .arg(&new)
+        .args(["-j", path_text(&report), "-q"])
+        .output()
+        .expect("pdfdelta should run");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(read_json(&report)["typed_changes"], 1);
+}
+
+#[test]
 fn extraction_cache_produces_identical_reports_cold_and_warm() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");
