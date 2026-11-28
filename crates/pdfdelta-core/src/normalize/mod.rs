@@ -63,9 +63,13 @@ pub struct TextSource {
 /// Values are stored as IEEE-754 bit patterns so formatting evidence remains
 /// equality-comparable without introducing a layout threshold. A signature is
 /// sorted, deduplicated, and never empty.
+///
+/// Nearly every token is drawn with one font size, and a ligature or a merged
+/// subscript adds only a second, so the values live inline and the per-token
+/// signature needs no heap allocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontSizeSignature {
-    bits: Vec<u64>,
+    bits: SmallVec<[u64; 2]>,
 }
 
 impl FontSizeSignature {
@@ -77,7 +81,10 @@ impl FontSizeSignature {
         if sizes.is_empty() || sizes.iter().any(|size| !size.is_finite() || *size <= 0.0) {
             return None;
         }
-        let mut bits = sizes.iter().map(|size| size.to_bits()).collect::<Vec<_>>();
+        let mut bits = sizes
+            .iter()
+            .map(|size| size.to_bits())
+            .collect::<SmallVec<[u64; 2]>>();
         bits.sort_unstable();
         bits.dedup();
         Some(Self { bits })
@@ -1983,9 +1990,10 @@ fn canonical_font_size_signatures(
     glyphs: &GlyphIndex<'_>,
 ) -> Result<Option<Vec<FontSizeSignature>>> {
     let mut signatures = Vec::with_capacity(tokens.len());
+    let mut sizes = SmallVec::<[f64; 2]>::new();
 
     for (_, source) in tokens {
-        let mut sizes = Vec::new();
+        sizes.clear();
         for atom in &source.atoms {
             match atom {
                 TextSourceAtom::Glyph(glyph) => push_font_size(&mut sizes, *glyph, glyphs)?,
@@ -2043,7 +2051,11 @@ fn canonical_position_signatures(
     Ok(Some(signatures))
 }
 
-fn push_font_size(sizes: &mut Vec<f64>, glyph_id: GlyphId, glyphs: &GlyphIndex<'_>) -> Result<()> {
+fn push_font_size(
+    sizes: &mut SmallVec<[f64; 2]>,
+    glyph_id: GlyphId,
+    glyphs: &GlyphIndex<'_>,
+) -> Result<()> {
     let glyph = glyphs.get(glyph_id).ok_or_else(|| {
         Error::Unresolved(format!(
             "canonical text references unknown glyph {}",
