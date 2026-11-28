@@ -15,9 +15,10 @@
 //! original. A page without a similar counterpart (inserted or deleted) is
 //! ordered from spatial coherence alone, never from unrelated pages.
 
+use rustc_hash::FxHashSet;
 use std::{
     cmp::Ordering,
-    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     io::{Read, Write},
     ops::{Range, RangeInclusive},
 };
@@ -1915,8 +1916,8 @@ impl<'a> EvidenceView<'a> {
 struct PageEvidence<'a> {
     ids: HashMap<&'a str, u32>,
     weights: Vec<u64>,
-    bigrams: HashSet<(u32, u32)>,
-    trigrams: HashSet<(u32, u32, u32)>,
+    bigrams: FxHashSet<(u32, u32)>,
+    trigrams: FxHashSet<(u32, u32, u32)>,
 }
 
 impl<'a> PageEvidence<'a> {
@@ -1940,8 +1941,8 @@ impl<'a> PageEvidence<'a> {
             ids.insert(text, id);
             weights.push(weight);
         }
-        let mut bigrams = HashSet::new();
-        let mut trigrams = HashSet::new();
+        let mut bigrams = FxHashSet::default();
+        let mut trigrams = FxHashSet::default();
         for run in runs {
             let mapped = run
                 .iter()

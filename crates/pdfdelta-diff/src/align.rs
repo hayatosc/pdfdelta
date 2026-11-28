@@ -16,7 +16,6 @@
 //! unmatched.
 
 use rustc_hash::FxHashMap;
-use std::collections::HashMap;
 
 /// Maximum number of dynamic-programming cells spent on exact LCS per gap.
 pub const SMALL_GAP_CELL_BUDGET: usize = 4_000_000;
@@ -63,7 +62,7 @@ enum AlignmentMode {
 /// segment into new ranges; the old range is simply no longer requested, so the
 /// cache stays close to one entry per segment of the final round.
 pub(crate) struct SegmentCache {
-    entries: HashMap<SegmentKey, Vec<(usize, usize)>>,
+    entries: FxHashMap<SegmentKey, Vec<(usize, usize)>>,
 }
 
 /// Mode, absolute start pair, and old/new lengths of one aligned segment.
@@ -72,7 +71,7 @@ type SegmentKey = (u8, usize, usize, usize, usize);
 impl SegmentCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
         }
     }
 
