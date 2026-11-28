@@ -151,14 +151,15 @@ impl ContentStreamGlyphExtractor {
             }
         }
         issues.extend(extraction.issues);
-        Ok(ExtractionOutcome::new(
-            Document::with_vector_lines(extraction.glyphs, extraction.vector_lines)
+        let mut document = Document::with_vector_lines(extraction.glyphs, extraction.vector_lines)
+            .with_non_text_paint_bounds(extraction.non_text_paint_bounds);
+        if retain_layout_sidecars {
+            document = document
                 .with_marked_content(extraction.marked_content)
-                .with_displacements(extraction.displacements)
-                .with_non_text_paint_bounds(extraction.non_text_paint_bounds),
-            issues,
-        )?
-        .with_glyph_name_identity_pages(extraction.glyph_name_identity_pages))
+                .with_displacements(extraction.displacements);
+        }
+        Ok(ExtractionOutcome::new(document, issues)?
+            .with_glyph_name_identity_pages(extraction.glyph_name_identity_pages))
     }
 
     pub fn extract_outcome_with_external_font_identities(
