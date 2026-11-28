@@ -12,6 +12,7 @@ fuzzing = []
 
 [dependencies]
 pdfdelta-core = { path = "../pdfdelta-core" }
+rustc-hash = "2"
 
 [lints]
 workspace = true

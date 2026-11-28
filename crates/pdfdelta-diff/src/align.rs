@@ -15,6 +15,7 @@
 //! bounded by a step budget; when that budget is exhausted the gap stays
 //! unmatched.
 
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 /// Maximum number of dynamic-programming cells spent on exact LCS per gap.
@@ -547,12 +548,12 @@ fn unique_ngram_runs<const N: usize>(
     if old.len() < N || new.len() < N {
         return None;
     }
-    let mut old_seen: HashMap<[u32; N], (u32, usize)> = HashMap::new();
+    let mut old_seen: FxHashMap<[u32; N], (u32, usize)> = FxHashMap::default();
     for index in 0..=old.len() - N {
         let entry = old_seen.entry(ngram::<N>(old, index)).or_insert((0, index));
         entry.0 = entry.0.saturating_add(1);
     }
-    let mut new_seen: HashMap<[u32; N], u32> = HashMap::new();
+    let mut new_seen: FxHashMap<[u32; N], u32> = FxHashMap::default();
     for index in 0..=new.len() - N {
         let entry = new_seen.entry(ngram::<N>(new, index)).or_insert(0);
         *entry = entry.saturating_add(1);
