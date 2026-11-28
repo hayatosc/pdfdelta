@@ -328,6 +328,86 @@ impl OrderCandidates {
         writer.inner.flush()
     }
 
+    /// Writes one side's candidate cache directly from an extracted document.
+    ///
+    /// The bytes are identical to [`Self::write_cache`] on [`candidates`] of the
+    /// same document. One hypothesis is built and written at a time, so a
+    /// process that owns the extraction keeps its peak at one hypothesis instead
+    /// of three; the layout and paint-order hypotheses are therefore built in
+    /// sequence rather than concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns the layout or normalization error that prevented a hypothesis,
+    /// and a backend error when the cache cannot be written.
+    pub fn write_cache_from_document(
+        document: &Document<Glyph>,
+        retain_sources: bool,
+        writer: impl std::io::Write,
+    ) -> Result<()> {
+        let write_error = |error: std::io::Error| {
+            pdfdelta_core::Error::Backend(format!("cannot write the flow candidate cache: {error}"))
+        };
+        let paint_inventory = paint_inventory(document);
+        let filtered = (!document.items().iter().all(Glyph::is_comparison_visible))
+            .then(|| visible_document(document));
+        let visible = filtered.as_ref().unwrap_or(document);
+        let glyphs = crate::GlyphLookup::new(visible);
+        let conservation = crate::conservation_of(visible);
+        let lines = reconstruct_lines(visible, LineOptions::default())?;
+        let blocks = reconstruct_blocks(visible, &lines, BlockOptions::default())?;
+        let mut cache = CachedWriter {
+            inner: writer,
+            checksum: CHECKSUM_OFFSET,
+        };
+        cache.write_all(CACHE_MAGIC).map_err(write_error)?;
+        cache
+            .write_all(&CACHE_VERSION.to_le_bytes())
+            .map_err(write_error)?;
+        let layout = stream_from_layout(
+            visible,
+            &glyphs,
+            &conservation,
+            &lines,
+            &blocks,
+            false,
+            retain_sources,
+        )?;
+        write_cached_stream(&mut cache, &layout).map_err(write_error)?;
+        drop(layout);
+        let (stream_lines, stream_blocks) = stream_layout(visible);
+        let stream = stream_from_layout(
+            visible,
+            &glyphs,
+            &conservation,
+            &stream_lines,
+            &stream_blocks,
+            false,
+            retain_sources,
+        )?;
+        write_cached_stream(&mut cache, &stream).map_err(write_error)?;
+        drop(stream);
+        let (baseline_lines, baseline_blocks) = baseline_layout(visible);
+        let baseline = stream_from_layout(
+            visible,
+            &glyphs,
+            &conservation,
+            &baseline_lines,
+            &baseline_blocks,
+            false,
+            retain_sources,
+        )?;
+        write_cached_stream(&mut cache, &baseline).map_err(write_error)?;
+        drop(baseline);
+        write_cached_paint(&mut cache, paint_inventory.as_deref()).map_err(write_error)?;
+        let checksum = cache.checksum;
+        cache
+            .inner
+            .write_all(&checksum.to_le_bytes())
+            .map_err(write_error)?;
+        cache.inner.flush().map_err(write_error)
+    }
+
     /// Reads hypotheses written by [`Self::write_cache`].
     ///
     /// # Errors
@@ -2844,6 +2924,33 @@ mod tests {
             position: None,
             page_break_after: false,
             normalization: 0,
+        }
+    }
+
+    #[test]
+    fn streamed_candidate_cache_matches_the_retained_hypotheses() {
+        for mode in [TextRenderMode::Fill, TextRenderMode::Invisible] {
+            let mut hidden = glyph("hidden", 5, 60.0, 89.0, 4);
+            hidden.render_mode = mode;
+            let document = Document::new(vec![
+                glyph("alpha", 1, 0.0, 100.0, 0),
+                glyph("beta", 2, 30.0, 100.0, 1),
+                glyph("gamma", 3, 0.0, 89.0, 2),
+                glyph("delta", 4, 30.0, 89.0, 3),
+                hidden,
+            ]);
+            let retained = candidates(&document).expect("retained candidates");
+            let mut expected = Vec::new();
+            retained
+                .write_cache(&mut expected)
+                .expect("retained candidate cache");
+            let mut streamed = Vec::new();
+            OrderCandidates::write_cache_from_document(&document, false, &mut streamed)
+                .expect("streamed candidate cache");
+            assert_eq!(
+                streamed, expected,
+                "one-hypothesis-at-a-time writes must match retained hypotheses"
+            );
         }
     }
 
