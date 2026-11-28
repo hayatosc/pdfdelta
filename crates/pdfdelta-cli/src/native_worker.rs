@@ -571,6 +571,10 @@ pub fn worker() -> Result<(), u8> {
         return Err(2);
     }
     let request: Request = serde_json::from_slice(&header).map_err(|_| 2)?;
+    // Only the content job extracts the document a flow candidate build reads.
+    if request.flow.is_some() && matches!(request.job, Job::Metadata { .. }) {
+        return Err(2);
+    }
     // The job is known only after the bounded header, and the limits must be
     // installed before any untrusted body byte is read.
     install_limits(request.flow.is_some())?;
