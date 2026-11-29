@@ -1431,6 +1431,89 @@ fn stdin_supports_reading_old_pdf() {
 }
 
 #[test]
+fn stdin_input_is_shared_by_the_default_comparison() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf(&old, &["A generic paragraph remains stable"]);
+    write_pdf(&new, &["A generic paragraph remains stable"]);
+
+    let new_bytes = fs::read(&new).expect("new PDF bytes should be readable");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg(&old)
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta should spawn");
+
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .expect("stdin should be open")
+        .write_all(&new_bytes)
+        .expect("stdin write should succeed");
+
+    let output = child.wait_with_output().expect("pdfdelta should finish");
+    let from_files = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg(&old)
+        .arg(&new)
+        .output()
+        .expect("pdfdelta should run");
+    assert_eq!(
+        output.status.code(),
+        from_files.status.code(),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), stdout(&from_files));
+}
+
+#[test]
+fn missing_old_input_is_reported_without_waiting_for_stdin() {
+    let directory = TestDirectory::new();
+    let trace = directory.join("trace.json");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg("--native-text-only")
+        .arg("--trace-json")
+        .arg(&trace)
+        .arg(directory.join("missing.pdf"))
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta should spawn");
+
+    // Standard input stays open: a reader of the new side would block here.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("pdfdelta status should be readable")
+        {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("pdfdelta should be killable");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("pdfdelta should finish");
+    assert!(status.is_some(), "pdfdelta waited for standard input");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("missing.pdf"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn output_aliasing_with_input_is_rejected() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");
