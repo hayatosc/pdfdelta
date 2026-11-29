@@ -781,7 +781,13 @@ impl PreparationEstimate {
             // A large file is already known to exceed both budgets; counting
             // its pages would only read the whole input a second time.
             const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
-            if std::fs::metadata(path).is_ok_and(|meta| meta.len() > LARGE_FILE_BYTES) {
+            let metadata = std::fs::metadata(path).ok()?;
+            // A named pipe or device yields its bytes once; the comparison
+            // itself must still read them, so its size stays unknown here.
+            if !metadata.is_file() {
+                return None;
+            }
+            if metadata.len() > LARGE_FILE_BYTES {
                 return Some(u64::MAX);
             }
             let bytes = read_limited_typed(path, ParseLimits::default().max_input_bytes).ok()?;
