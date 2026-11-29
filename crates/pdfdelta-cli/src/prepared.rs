@@ -84,8 +84,8 @@ pub(crate) fn eligible(
 ///
 /// Returns `Ok(None)` when the private scratch directory is unavailable, so the
 /// caller prepares both sides in process. The input read or a child failure is
-/// returned as an error. A side whose flow candidates were unavailable keeps its
-/// evidence and reports `flow: None`, so the caller can fall back to preparing
+/// returned as an error. A side whose flow candidates were unavailable, or whose
+/// flow cache cannot be loaded, keeps its evidence and reports `flow: None`, so the caller can fall back to preparing
 /// the flow side itself.
 pub(crate) fn prepare_pair(
     old_path: &Path,
@@ -144,13 +144,22 @@ fn prepare_side(
             limit_scale: command.limit_scale,
         }),
     )?;
-    let flow = flow_cmd::load_cached_side_evidence(&evidence_path)?
-        .map(|evidence| {
-            let candidates = flow_cmd::load_cached_side(&candidates_path)?;
-            let meta = SideMeta::from_cached_side(evidence, Arc::clone(&bytes), &page_refs);
-            Ok::<_, DiffError>((candidates, meta))
+    let flow = flow_cmd::load_cached_side_evidence(&evidence_path)
+        .and_then(|evidence| {
+            evidence
+                .map(|evidence| {
+                    let candidates = flow_cmd::load_cached_side(&candidates_path)?;
+                    let meta = SideMeta::from_cached_side(evidence, Arc::clone(&bytes), &page_refs);
+                    Ok((candidates, meta))
+                })
+                .transpose()
         })
-        .transpose()?;
+        // The native store is complete either way; an unreadable flow cache
+        // only costs the caller its in-process flow preparation for this side.
+        .unwrap_or_else(|error| {
+            crate::profile::note("prepared_flow_unavailable", &error.to_string());
+            None
+        });
     Ok(PreparedSide {
         bytes,
         store,
