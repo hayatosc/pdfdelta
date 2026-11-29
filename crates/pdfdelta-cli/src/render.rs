@@ -66,11 +66,12 @@ const PAGE_WALL_SAFETY_SECONDS: u64 = 120;
 /// (with 72 documents the nearest-rank p99 is the maximum), and median about
 /// 1.35 s. One hundred twenty seconds is about a 4.5x margin over the slowest
 /// observed document and still bounds a hostile input that yields many cheap
-/// pages. The
-/// page that pushes the cumulative total over the budget is retained; the total
-/// is therefore at most this budget plus one page budget. Concurrent page
-/// launches each reserve a full page budget, so running pages in parallel keeps
-/// the child CPU actually spent within the same bound.
+/// pages. The page that pushes the cumulative total over the budget is
+/// retained; the total is therefore at most this budget plus one page budget.
+/// A parallel batch reserves one full page budget per launch from the child CPU
+/// already spent, including CPU spent by children whose page evidence the
+/// sequential replay discards, so the same bound applies to the CPU actually
+/// spent.
 pub(crate) const DOCUMENT_CPU_BUDGET_SECONDS: u64 = 120;
 const DOCUMENT_CPU_BUDGET_REASON: &str =
     "document CPU budget exhausted; this outcome is deterministic for this input";
@@ -148,13 +149,18 @@ const RESPONSE_HEADER: usize = 1 + 8;
 
 /// Cumulative child CPU used by one input document's render pages.
 ///
+/// `walk_micros` repeats the sequential walk and is charged only for pages that
+/// walk keeps, so [`Self::exhausted`] reports exactly the retained-evidence
+/// decisions of that walk. `spent_micros` is charged for every launched child,
+/// including a child whose result the walk discards, and sizes later batches.
 /// Successful pages report their own process CPU. A failed page still consumed
 /// up to [`RenderBudgets::page_cpu_seconds`], so it is charged that full
 /// budget; this keeps a stream of failed pages from bypassing the document
 /// budget.
 #[derive(Clone, Copy, Debug)]
 struct DocumentCpu {
-    used_micros: u64,
+    walk_micros: u64,
+    spent_micros: u64,
     budget_micros: u64,
     page_budget_micros: u64,
 }
@@ -162,32 +168,44 @@ struct DocumentCpu {
 impl DocumentCpu {
     const fn new(budget_micros: u64, page_budget_micros: u64) -> Self {
         Self {
-            used_micros: 0,
+            walk_micros: 0,
+            spent_micros: 0,
             budget_micros,
             page_budget_micros,
         }
     }
 
     const fn exhausted(&self) -> bool {
-        self.used_micros >= self.budget_micros
+        self.walk_micros >= self.budget_micros
     }
 
-    fn charge(&mut self, micros: u64) {
-        self.used_micros = self.used_micros.saturating_add(micros);
+    /// Charges a page the sequential walk keeps.
+    fn charge_kept(&mut self, micros: u64) {
+        self.walk_micros = self.walk_micros.saturating_add(micros);
     }
 
     fn charge_failed_page(&mut self) {
-        self.charge(self.page_budget_micros);
+        self.charge_kept(self.page_budget_micros);
+    }
+
+    /// Charges CPU spent by any launched child, kept or discarded.
+    fn charge_spent(&mut self, micros: u64) {
+        self.spent_micros = self.spent_micros.saturating_add(micros);
+    }
+
+    fn charge_outcome(&mut self, outcome: &PageRenderOutcome) {
+        self.charge_spent(outcome.consumed_micros(self.page_budget_micros));
     }
 
     /// Number of pages that may launch together, at most `concurrency`.
     ///
-    /// Every concurrent launch reserves a full page budget, so a batch never
-    /// runs more child CPU than the remaining document budget covers. When the
-    /// remainder cannot cover even one page, a single page still launches: that
-    /// is the final page the document budget allows to cross it.
+    /// The batch is sized from the child CPU already spent, including children
+    /// whose page evidence was discarded, so a batch never runs more child CPU
+    /// than the remaining document budget covers. When the remainder cannot
+    /// cover even one page, a single page still launches: that is the final
+    /// page the document budget allows to cross it.
     fn launch_batch(&self, concurrency: usize) -> usize {
-        let remaining = self.budget_micros.saturating_sub(self.used_micros);
+        let remaining = self.budget_micros.saturating_sub(self.spent_micros);
         let covered = remaining
             .checked_div(self.page_budget_micros)
             .map_or(concurrency, |pages| {
@@ -199,10 +217,12 @@ impl DocumentCpu {
 
 /// Child CPU consumed while rendering one input document.
 ///
-/// `page_micros` retains one measurement per successfully rendered page. A
-/// failed render attempt is charged the full page budget in `used_micros` and
-/// counted in `failed_pages`, but is not added to `page_micros`: the parent
-/// deliberately charges a budget rather than measuring a missing response.
+/// `used_micros` is the child CPU actually spent, including a launched child
+/// whose page evidence a document budget discarded. `page_micros` retains one
+/// measurement per retained page. A failed render attempt is charged the full
+/// page budget in `used_micros` and counted in `failed_pages`, but is not added
+/// to `page_micros`: the parent deliberately charges a budget rather than
+/// measuring a missing response.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RenderCpuSummary {
     pub(crate) pages: usize,
@@ -291,6 +311,8 @@ fn collect_with_budgets(
     // independent child process. Pages are launched a chunk at a time and the
     // document-level budgets are charged in page order afterwards, so the
     // retained evidence is exactly what a sequential walk would have kept.
+    // Every launched child also charges the CPU it spent, which sizes later
+    // batches even when the walk discards its result.
     let pages = store.pages.clone();
     if pixels == PixelConsumers::Absent {
         for page in &pages {
@@ -348,6 +370,12 @@ fn collect_with_budgets(
                     elapsed,
                     outcome,
                 } => {
+                    // A launched child spent its CPU whether or not the walk
+                    // keeps the result. Charge it before the retention checks
+                    // so the next batch is sized from what was actually spent.
+                    if let Some(outcome) = &outcome {
+                        document_cpu.charge_outcome(outcome);
+                    }
                     // The checks below repeat the pre-launch order of the
                     // sequential walk against the state the walk would have
                     // had at this page. A page the walk would have rejected is
@@ -375,7 +403,7 @@ fn collect_with_budgets(
                             PageRenderOutcome::Rendered(raster, warned, page_cpu_micros) => {
                                 summary.rendered_pages += 1;
                                 summary.page_micros.push(page_cpu_micros);
-                                document_cpu.charge(page_cpu_micros);
+                                document_cpu.charge_kept(page_cpu_micros);
                                 let id = store.rendered.len() as u64;
                                 retained_bytes += raster.rgb.len();
                                 store.rendered.push(RenderedEvidence {
@@ -443,7 +471,7 @@ fn collect_with_budgets(
         next = end;
     }
     summary.pages = store.pages.len();
-    summary.used_micros = document_cpu.used_micros;
+    summary.used_micros = document_cpu.spent_micros;
     summary
 }
 
@@ -522,6 +550,18 @@ enum PageRenderOutcome {
     /// The attempt stopped before any child ran, for example because the page
     /// reference is unavailable; it charges no child CPU.
     Unstarted((EvidenceFailure, String)),
+}
+
+impl PageRenderOutcome {
+    /// Child CPU this attempt spent; a failed child may have used its whole
+    /// page budget.
+    const fn consumed_micros(&self, page_budget_micros: u64) -> u64 {
+        match self {
+            Self::Rendered(_, _, micros) => *micros,
+            Self::ChildFailed(_) => page_budget_micros,
+            Self::Unstarted(_) => 0,
+        }
+    }
 }
 
 /// Inputs shared by every page attempt within one document.
@@ -1292,13 +1332,13 @@ mod tests {
         let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
         let mut cpu = DocumentCpu::new(2 * page_micros, page_micros);
         assert!(!cpu.exhausted());
-        cpu.charge(page_micros - 1);
+        cpu.charge_kept(page_micros - 1);
         assert!(!cpu.exhausted());
         cpu.charge_failed_page();
         assert!(!cpu.exhausted());
-        cpu.charge(1);
+        cpu.charge_kept(1);
         assert!(cpu.exhausted());
-        cpu.charge(1);
+        cpu.charge_kept(1);
         assert!(cpu.exhausted());
     }
 
@@ -1307,13 +1347,32 @@ mod tests {
         let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
         let mut cpu = DocumentCpu::new(10 * page_micros, page_micros);
         assert_eq!(cpu.launch_batch(8), 8);
-        cpu.charge(3 * page_micros);
+        cpu.charge_kept(3 * page_micros);
+        cpu.charge_spent(3 * page_micros);
         assert_eq!(cpu.launch_batch(8), 7);
-        cpu.charge(6 * page_micros + 1);
+        cpu.charge_kept(6 * page_micros + 1);
+        cpu.charge_spent(6 * page_micros + 1);
         assert_eq!(cpu.launch_batch(8), 1);
-        cpu.charge(page_micros);
+        cpu.charge_kept(page_micros);
+        cpu.charge_spent(page_micros);
         assert!(cpu.exhausted());
         assert_eq!(cpu.launch_batch(8), 1);
+    }
+
+    #[test]
+    fn document_cpu_batches_count_discarded_children() {
+        let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
+        let mut cpu = DocumentCpu::new(10 * page_micros, page_micros);
+        // One batch of eight children ran. The replay kept one page and
+        // discarded the other seven on the retained-raster budget.
+        cpu.charge_kept(page_micros);
+        cpu.charge_spent(8 * page_micros);
+        assert!(!cpu.exhausted(), "the walk kept one page");
+        assert_eq!(
+            cpu.launch_batch(8),
+            2,
+            "later batches are sized from the discarded children's CPU"
+        );
     }
 
     #[test]

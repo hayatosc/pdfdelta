@@ -570,14 +570,16 @@ native run records `channel_comparison` as `skipped` with reason `text_only`;
 a multi-channel run records it completed. Each phase carries bounded counts and
 a wall-clock `duration_us`. A multi-channel run also records
 `render_documents`: one entry per side with the page count, rendered and failed
-page counts, cumulative child CPU, and the measured child CPU of each rendered
-page in microseconds. `image_worker_calls` records one entry per successful
+page counts, cumulative child CPU including children whose page evidence a
+document budget discarded, and the measured child CPU of each rendered page in
+microseconds. `image_worker_calls` records one entry per successful
 image worker call with its side, kind (`document`, `page`, or `encoded-page`),
 call count, and child CPU. The top-level `resource_limits` object records the
 scaled render page/document CPU and wall budgets and image CPU/wall budgets.
 These CPU values are measurements, not budgets; a failed render attempt is
 charged the full page budget in the cumulative value and is not added to the
-per-page list. A failed or incomplete phase carries an `error`
+per-page list. A discarded child's measured CPU stays in the cumulative value
+but not in the per-page list. A failed or incomplete phase carries an `error`
 whose `kind` is taken from the explicit class of the error: `backend`,
 `unsupported`, `unresolved`, or `limit_exceeded`. This applies to both the flow
 text phases and the shared-evidence `channel_comparison` phase. A limit error
