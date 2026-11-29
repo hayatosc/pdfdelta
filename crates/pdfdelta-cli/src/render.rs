@@ -68,7 +68,9 @@ const PAGE_WALL_SAFETY_SECONDS: u64 = 120;
 /// observed document and still bounds a hostile input that yields many cheap
 /// pages. The
 /// page that pushes the cumulative total over the budget is retained; the total
-/// is therefore at most this budget plus one page budget.
+/// is therefore at most this budget plus one page budget. Concurrent page
+/// launches each reserve a full page budget, so running pages in parallel keeps
+/// the child CPU actually spent within the same bound.
 pub(crate) const DOCUMENT_CPU_BUDGET_SECONDS: u64 = 120;
 const DOCUMENT_CPU_BUDGET_REASON: &str =
     "document CPU budget exhausted; this outcome is deterministic for this input";
@@ -177,6 +179,22 @@ impl DocumentCpu {
     fn charge_failed_page(&mut self) {
         self.charge(self.page_budget_micros);
     }
+
+    /// Number of pages that may launch together, at most `concurrency`.
+    ///
+    /// Every concurrent launch reserves a full page budget, so a batch never
+    /// runs more child CPU than the remaining document budget covers. When the
+    /// remainder cannot cover even one page, a single page still launches: that
+    /// is the final page the document budget allows to cross it.
+    fn launch_batch(&self, concurrency: usize) -> usize {
+        let remaining = self.budget_micros.saturating_sub(self.used_micros);
+        let covered = remaining
+            .checked_div(self.page_budget_micros)
+            .map_or(concurrency, |pages| {
+                usize::try_from(pages).unwrap_or(usize::MAX)
+            });
+        covered.clamp(1, concurrency.max(1))
+    }
 }
 
 /// Child CPU consumed while rendering one input document.
@@ -284,7 +302,7 @@ fn collect_with_budgets(
     let concurrency = page_render_concurrency();
     let mut next = 0;
     while next < pages.len() {
-        let end = (next + concurrency).min(pages.len());
+        let end = (next + document_cpu.launch_batch(concurrency)).min(pages.len());
         let elapsed = started.elapsed();
         // Once the deterministic budgets are spent the remaining pages are
         // evidence-only rejections; do not start children for them.
@@ -1282,6 +1300,20 @@ mod tests {
         assert!(cpu.exhausted());
         cpu.charge(1);
         assert!(cpu.exhausted());
+    }
+
+    #[test]
+    fn document_cpu_batches_reserve_a_page_budget_per_launch() {
+        let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
+        let mut cpu = DocumentCpu::new(10 * page_micros, page_micros);
+        assert_eq!(cpu.launch_batch(8), 8);
+        cpu.charge(3 * page_micros);
+        assert_eq!(cpu.launch_batch(8), 7);
+        cpu.charge(6 * page_micros + 1);
+        assert_eq!(cpu.launch_batch(8), 1);
+        cpu.charge(page_micros);
+        assert!(cpu.exhausted());
+        assert_eq!(cpu.launch_batch(8), 1);
     }
 
     #[test]
