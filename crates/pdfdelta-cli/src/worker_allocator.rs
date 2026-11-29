@@ -22,24 +22,39 @@ use std::{
     sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 
-/// Mirrors the 2 GiB ceiling passed to `RLIMIT_AS`.
-pub(crate) const WORKER_MEMORY_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
-
 /// Exit code the parent maps to a typed resource-limit outcome.
 const LIMIT_EXIT_CODE: i32 = 3;
 
 static ENFORCED: AtomicBool = AtomicBool::new(false);
 static LIMIT: AtomicU64 = AtomicU64::new(0);
+static HARD_LIMIT: AtomicU64 = AtomicU64::new(0);
 static LIVE: AtomicU64 = AtomicU64::new(0);
 
 /// Arms the allocator for the current worker process.
 ///
 /// Must run before the worker reads untrusted input. Allocations made before
 /// arming are not counted; their later frees saturate at zero so accounting
-/// never wraps.
-pub(crate) fn enforce(limit: u64) {
+/// never wraps. `hard_limit` is the most [`raise`] may later grant, mirroring
+/// the hard `RLIMIT_AS` installed on Linux; it is never below `limit`.
+pub(crate) fn enforce(limit: u64, hard_limit: u64) {
+    HARD_LIMIT.store(hard_limit.max(limit), Ordering::Relaxed);
     LIMIT.store(limit, Ordering::Relaxed);
     ENFORCED.store(true, Ordering::Release);
+}
+
+/// Raises the armed ceiling to `limit`.
+///
+/// # Errors
+///
+/// Returns the installed hard ceiling when `limit` exceeds it or when the
+/// allocator was never armed, leaving the current ceiling unchanged.
+pub(crate) fn raise(limit: u64) -> Result<(), u64> {
+    let hard_limit = HARD_LIMIT.load(Ordering::Relaxed);
+    if !ENFORCED.load(Ordering::Acquire) || limit > hard_limit {
+        return Err(hard_limit);
+    }
+    LIMIT.store(limit, Ordering::Relaxed);
+    Ok(())
 }
 
 /// The system allocator with a live-byte ceiling while worker mode is armed.

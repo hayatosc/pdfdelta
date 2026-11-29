@@ -1077,7 +1077,7 @@ pub fn restrict_process_with(
     // macOS rejects `RLIMIT_AS` at 2 GiB, so skip it there and arm the
     // counting allocator before any input is read; Linux enforces `RLIMIT_AS`.
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::enforce(address_space);
+    crate::worker_allocator::enforce(address_space, later_address_space.unwrap_or(address_space));
     #[cfg(target_os = "linux")]
     install_limit(
         Resource::As,
@@ -1099,7 +1099,12 @@ pub fn restrict_process_with(
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn raise_address_space(address_space: u64) -> Result<(), RestrictProcessError> {
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::enforce(address_space);
+    crate::worker_allocator::raise(address_space).map_err(|hard_limit| {
+        RestrictProcessError::new(
+            "worker allocation ceiling",
+            format!("cannot raise to {address_space} bytes above the hard ceiling of {hard_limit}"),
+        )
+    })?;
     #[cfg(target_os = "linux")]
     {
         use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
