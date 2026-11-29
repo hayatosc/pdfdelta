@@ -397,6 +397,15 @@ fn prepare_side(
             crate::flow_sources::SourceCache::open(&source_path, Arc::clone(directory))
                 .map_err(DiffError::backend)?;
         (PreparedCandidates::Finished(candidates), Some(cache))
+    } else if !options.prepare_hypotheses_parallel {
+        // Deferring the baseline hypothesis keeps this side's visible document
+        // alive. Serially prepared sides build it now instead, so the document
+        // is released before the other side is extracted.
+        let candidates = pdfdelta_diff::candidates_owned_with_sources(document, retention.sources)
+            .map_err(|error| {
+                DiffError::from(error).with_context("failed to reconstruct reading order")
+            })?;
+        (PreparedCandidates::Finished(candidates), None)
     } else if retention.sources {
         let candidates =
             pdfdelta_diff::candidates_partial(document, true, options.prepare_hypotheses_parallel)
@@ -824,7 +833,8 @@ pub(crate) struct FlowSideOptions<'a> {
     pub(crate) extraction_limits: ExtractionLimits,
     /// Build the layout and paint-order hypotheses at the same time. Large
     /// inputs keep this off so one side's hypotheses and the other side's
-    /// document do not coexist.
+    /// document do not coexist; with it off, a side also builds every
+    /// hypothesis before returning, so it retains no visible document.
     pub(crate) prepare_hypotheses_parallel: bool,
     /// Validated `--limit-scale` factor for worker CPU and wall budgets.
     pub(crate) limit_scale: f64,
