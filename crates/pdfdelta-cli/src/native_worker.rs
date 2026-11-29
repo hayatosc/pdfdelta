@@ -463,13 +463,30 @@ fn invoke(
     let mut command =
         Command::new(std::env::current_exe().map_err(|error| Failure::backend(error.to_string()))?);
     command.arg("acquire-native");
-    let output = crate::render::run_bounded(&mut command, &input, MAX_RESPONSE, timeout).map_err(
-        |(kind, reason)| Failure {
-            kind,
-            reason,
-            fatal: false,
-        },
-    )?;
+    let output = match crate::render::run_bounded(&mut command, &input, MAX_RESPONSE, timeout) {
+        Ok(output) => output,
+        // A worker that also builds flow candidates can die in that optional
+        // phase after its native evidence was complete. The native evidence
+        // must not depend on the flow build, so it is acquired again alone;
+        // the flow side is then prepared by the caller.
+        Err(_) if request.flow.is_some() => {
+            let native_only = Request {
+                job: request.job,
+                password: request.password.clone(),
+                font_identities: request.font_identities.clone(),
+                cache_dir: request.cache_dir.clone(),
+                flow: None,
+            };
+            return invoke(bytes, &native_only, hash, TIMEOUT);
+        }
+        Err((kind, reason)) => {
+            return Err(Failure {
+                kind,
+                reason,
+                fatal: false,
+            });
+        }
+    };
     let acquisition: Result<wire::Acquisition, Failure> = serde_json::from_slice(&output)
         .map_err(|error| Failure::backend(format!("invalid native response: {error}")))?;
     let acquisition = acquisition?.decode()?;
