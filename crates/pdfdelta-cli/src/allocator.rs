@@ -10,11 +10,13 @@
 #[allow(unsafe_code)]
 pub(crate) fn configure() {
     // libmimalloc-sys 0.1.49 does not bind `mi_option_purge_delay` (15) but
-    // does bind its successor `mi_option_use_numa_nodes` (16) in the vendored
-    // mimalloc 3.x enum. The dependency is pinned to that exact version so
-    // this offset cannot drift silently.
-    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t =
-        libmimalloc_sys::mi_option_use_numa_nodes - 1;
+    // binds the two options that follow it. The assertion fails the build if
+    // the enum shifts, so the number cannot silently retarget another option.
+    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+    const _: () = assert!(
+        libmimalloc_sys::mi_option_use_numa_nodes == MI_OPTION_PURGE_DELAY + 1
+            && libmimalloc_sys::mi_option_limit_os_alloc == MI_OPTION_PURGE_DELAY + 2
+    );
     // SAFETY: `mi_option_set` has no pointer arguments and only writes an
     // allocator option.
     unsafe {
