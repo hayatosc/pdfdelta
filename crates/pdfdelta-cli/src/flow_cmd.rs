@@ -1104,6 +1104,8 @@ fn prepare_flow_sides(
                     (old, new)
                 })
             } else {
+                // An old-side failure returns before the new side is read, so
+                // a one-shot new input such as standard input is never waited on.
                 let old = prepare_side(
                     old_path,
                     &old_options,
@@ -1111,7 +1113,7 @@ fn prepare_flow_sides(
                     source_directory.as_ref(),
                     reborrow_trace(&mut trace),
                     TraceSide::Old,
-                );
+                )?;
                 let new = prepare_side(
                     new_path,
                     &new_options,
@@ -1120,7 +1122,7 @@ fn prepare_flow_sides(
                     reborrow_trace(&mut trace),
                     TraceSide::New,
                 );
-                (old, new)
+                (Ok(old), new)
             };
             // Old-side failures are reported first, as in the sequential path.
             let (old_prepared, old_meta, old_source_cache) = old_result?;
