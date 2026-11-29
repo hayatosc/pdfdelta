@@ -1514,6 +1514,58 @@ fn missing_old_input_is_reported_without_waiting_for_stdin() {
 }
 
 #[test]
+fn untraced_default_command_reports_missing_old_input_without_waiting_for_stdin() {
+    assert_missing_old_fails_without_stdin(&[]);
+}
+
+#[test]
+fn untraced_flow_command_reports_missing_old_input_without_waiting_for_stdin() {
+    assert_missing_old_fails_without_stdin(&["flow"]);
+}
+
+/// Runs `pdfdelta <arguments> MISSING.pdf -` with standard input held open.
+///
+/// A command that reads the new side before reporting the old read failure
+/// blocks here until the watchdog kills it.
+fn assert_missing_old_fails_without_stdin(arguments: &[&str]) {
+    let directory = TestDirectory::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(arguments)
+        .arg(directory.join("missing.pdf"))
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta should spawn");
+
+    // Standard input stays open: a reader of the new side would block here.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("pdfdelta status should be readable")
+        {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("pdfdelta should be killable");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("pdfdelta should finish");
+    assert!(status.is_some(), "pdfdelta waited for standard input");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("missing.pdf"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn output_aliasing_with_input_is_rejected() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");

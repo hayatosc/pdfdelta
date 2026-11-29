@@ -353,8 +353,38 @@ fn prepare_side(
     ),
     DiffError,
 > {
-    let extracted = extract_side(
+    let bytes = read_side_input(path, options, trace.as_deref_mut(), side_name)?;
+    prepare_side_bytes(
         path,
+        bytes,
+        options,
+        retention,
+        source_directory,
+        trace,
+        side_name,
+    )
+}
+
+/// Builds one side from bytes its caller already read.
+fn prepare_side_bytes(
+    path: &Path,
+    bytes: Arc<[u8]>,
+    options: &FlowSideOptions<'_>,
+    retention: SideRetention,
+    source_directory: Option<&Arc<CacheDirectory>>,
+    mut trace: Option<&mut FlowTrace>,
+    side_name: TraceSide,
+) -> Result<
+    (
+        PreparedCandidates,
+        SideMeta,
+        Option<crate::flow_sources::SourceCache>,
+    ),
+    DiffError,
+> {
+    let extracted = extract_side_bytes(
+        path,
+        bytes,
         options,
         retention.input,
         trace.as_deref_mut(),
@@ -1089,22 +1119,30 @@ fn prepare_flow_sides(
             // Traces record per-stage durations and stage timings write to
             // stderr, so both keep the sequential order.
             let (old_result, new_result) = if trace.is_none() && options.prepare_sides_parallel {
+                // Read both inputs before starting either side: the new side
+                // may be standard input, which must not be read after the old
+                // side has already failed.
+                let old_bytes = read_side_input(old_path, &old_options, None, TraceSide::Old)?;
+                let new_bytes = read_side_input(new_path, &new_options, None, TraceSide::New)?;
+                let source_directory = source_directory.as_ref();
                 std::thread::scope(|scope| {
-                    let old = scope.spawn(|| {
-                        prepare_side(
+                    let old = scope.spawn(move || {
+                        prepare_side_bytes(
                             old_path,
+                            old_bytes,
                             &old_options,
                             retention,
-                            source_directory.as_ref(),
+                            source_directory,
                             None,
                             TraceSide::Old,
                         )
                     });
-                    let new = prepare_side(
+                    let new = prepare_side_bytes(
                         new_path,
+                        new_bytes,
                         &new_options,
                         retention,
-                        source_directory.as_ref(),
+                        source_directory,
                         None,
                         TraceSide::New,
                     );
@@ -1579,6 +1617,21 @@ fn extract_side(
     mut trace: Option<&mut FlowTrace>,
     side: TraceSide,
 ) -> Result<ExtractedSide, DiffError> {
+    let bytes = read_side_input(path, options, trace.as_deref_mut(), side)?;
+    extract_side_bytes(path, bytes, options, retain_input, trace, side)
+}
+
+/// Reads one side's input bytes on the calling thread.
+///
+/// Reads are I/O only, so callers that prepare both sides in parallel perform
+/// them first: the old side's read failure is then returned before the new side
+/// is read, even when the new side is standard input.
+fn read_side_input(
+    path: &Path,
+    options: &FlowSideOptions<'_>,
+    mut trace: Option<&mut FlowTrace>,
+    side: TraceSide,
+) -> Result<Arc<[u8]>, DiffError> {
     let start = std::time::Instant::now();
     let read_span = crate::profile::span("extract_read").with_detail(|| format!("side={side:?}"));
     let bytes = match read_limited_typed(path, options.limits.max_input_bytes) {
@@ -1602,6 +1655,18 @@ fn extract_side(
             start.elapsed(),
         );
     }
+    Ok(bytes)
+}
+
+/// Parses and extracts bytes the caller read for one side.
+fn extract_side_bytes(
+    path: &Path,
+    bytes: Arc<[u8]>,
+    options: &FlowSideOptions<'_>,
+    retain_input: bool,
+    mut trace: Option<&mut FlowTrace>,
+    side: TraceSide,
+) -> Result<ExtractedSide, DiffError> {
     let image_bytes = bytes.clone();
     let start = std::time::Instant::now();
     let parse_span = crate::profile::span("extract_parse").with_detail(|| format!("side={side:?}"));

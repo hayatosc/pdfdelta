@@ -104,13 +104,24 @@ pub(crate) fn prepare_pair(
             return Ok(None);
         }
     };
-    let prepare = |path: &Path, name: &str| prepare_side(path, command, channels, &directory, name);
+    let prepare =
+        |bytes: Arc<[u8]>, name: &str| prepare_side(bytes, command, channels, &directory, name);
     if serial_sides {
-        return Ok(Some((prepare(old_path, "old")?, prepare(new_path, "new")?)));
+        let old_bytes = read_side_input(old_path)?;
+        let old = prepare(old_bytes, "old")?;
+        let new_bytes = read_side_input(new_path)?;
+        return Ok(Some((old, prepare(new_bytes, "new")?)));
     }
+    // Read both inputs before starting either side so a missing old input is
+    // reported before the new input is read. Reads are I/O only; the CPU-bound
+    // preparation of both sides still runs in parallel from these bytes.
+    let old_bytes = read_side_input(old_path)?;
+    let new_bytes = read_side_input(new_path)?;
+    let directory_ref = &directory;
     std::thread::scope(|scope| {
-        let old = scope.spawn(|| prepare(old_path, "old"));
-        let new = prepare(new_path, "new");
+        let old =
+            scope.spawn(move || prepare_side(old_bytes, command, channels, directory_ref, "old"));
+        let new = prepare_side(new_bytes, command, channels, directory_ref, "new");
         let old = old
             .join()
             .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
@@ -118,18 +129,23 @@ pub(crate) fn prepare_pair(
     })
 }
 
-/// Reads one input and has a bounded child extract it once for both products.
+/// Reads one input's bytes on the calling thread.
+fn read_side_input(path: &Path) -> Result<Arc<[u8]>, DiffError> {
+    let parse_limits = ParseLimits::default();
+    read_limited_typed(path, parse_limits.max_input_bytes).map_err(|error| {
+        input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
+    })
+}
+
+/// Has a bounded child extract bytes the caller already read once for both
+/// products.
 fn prepare_side(
-    path: &Path,
+    bytes: Arc<[u8]>,
     command: &CompareCommand<'_>,
     channels: &BTreeSet<Channel>,
     directory: &flow_cmd::CacheDirectory,
     name: &str,
 ) -> Result<PreparedSide, DiffError> {
-    let parse_limits = ParseLimits::default();
-    let bytes = read_limited_typed(path, parse_limits.max_input_bytes).map_err(|error| {
-        input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
-    })?;
     let candidates_path = directory.file(&format!("{name}.candidates"));
     let evidence_path = directory.file(&format!("{name}.evidence"));
     let (store, page_refs) = native_worker::collect_with_flow(
