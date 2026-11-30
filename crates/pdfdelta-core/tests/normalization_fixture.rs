@@ -36,10 +36,10 @@ fn preserves_reversible_raw_text_and_synthetic_spaces() {
     assert!(text.raw.source_map.iter().any(|entry| {
         entry.output_range == ScalarRange { start: 1, end: 2 }
             && entry.source.atoms.as_slice()
-                == [TextSourceAtom::SyntheticSpace {
-                    preceding: GlyphId(1),
-                    following: GlyphId(2),
-                }]
+                == [TextSourceAtom::SyntheticSpace(Box::new([
+                    GlyphId(1),
+                    GlyphId(2),
+                ]))]
     }));
     assert_token_source_parity(&text.canonical);
 }
@@ -266,10 +266,7 @@ fn collapses_explicit_and_synthetic_whitespace_with_all_sources() {
     );
     assert!(event.source.atoms.iter().any(|source| matches!(
         source,
-        TextSourceAtom::SyntheticSpace {
-            preceding: GlyphId(2),
-            following: GlyphId(3)
-        }
+        TextSourceAtom::SyntheticSpace(pair) if pair.as_ref() == &[GlyphId(2), GlyphId(3)]
     )));
 }
 
@@ -653,10 +650,10 @@ fn soft_line_break_inserted_space_source_mapping() {
         .project_source(ScalarRange { start: 5, end: 6 });
     assert_eq!(
         space_source.atoms.as_slice(),
-        [TextSourceAtom::LineBreak {
-            preceding: GlyphId(5),
-            following: GlyphId(6),
-        }]
+        [TextSourceAtom::LineBreak(Box::new([
+            GlyphId(5),
+            GlyphId(6)
+        ]))]
     );
 
     let space_glyphs = text
@@ -856,7 +853,7 @@ fn normalize_mapped_lines(line_texts: &[&str]) -> pdfdelta_core::normalize::Bloc
             let glyph_id = GlyphId(next_glyph_id);
             glyphs.push(glyph(
                 next_glyph_id,
-                DecodedText::Mapped(scalar.to_string()),
+                DecodedText::Mapped(scalar.to_string().into()),
                 line_index as u32,
             ));
             line_glyphs.push(glyph_id);
@@ -916,15 +913,15 @@ fn line(id: u64, page: u32, glyphs: Vec<GlyphId>, synthetic_spaces: Vec<Syntheti
 }
 
 fn mapped(text: &str) -> DecodedText {
-    DecodedText::Mapped(text.to_owned())
+    DecodedText::Mapped(text.into())
 }
 
 fn glyph(id: u64, text: DecodedText, page: u32) -> Glyph {
     Glyph {
         id: GlyphId(id),
         raw_code: match &text {
-            DecodedText::Mapped(text) => text.as_bytes().to_vec(),
-            DecodedText::Unmapped { glyph_id, .. } => glyph_id.to_be_bytes().to_vec(),
+            DecodedText::Mapped(text) => text.as_bytes().to_vec().into(),
+            DecodedText::Unmapped { glyph_id, .. } => glyph_id.to_be_bytes().to_vec().into(),
         },
         text,
         page: PageId(page),

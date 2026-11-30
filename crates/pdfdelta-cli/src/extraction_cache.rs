@@ -400,8 +400,8 @@ mod tests {
     fn glyph(id: u64) -> Glyph {
         Glyph {
             id: GlyphId(id),
-            text: DecodedText::Mapped("A".to_owned()),
-            raw_code: vec![b'A'],
+            text: DecodedText::Mapped("A".into()),
+            raw_code: vec![b'A'].into(),
             page: PageId(0),
             bbox: Rect {
                 min: Vec2 { x: 1.0, y: 2.0 },

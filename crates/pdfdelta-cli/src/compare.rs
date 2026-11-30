@@ -4,7 +4,7 @@
 //! comparison itself, including report publication, lives in
 //! [`crate::evidence_compare`].
 
-use std::{io::Write, path::Path};
+use std::{collections::BTreeSet, io::Write, path::Path};
 
 use pdfdelta_core::options::PipelineOptions;
 use pdfdelta_diff::Error as DiffError;
@@ -143,9 +143,62 @@ pub fn validate_destinations(command: CompareCommand<'_>) -> Result<(), DiffErro
     Ok(())
 }
 
+/// Collects both inputs' shared evidence without running the comparison.
+pub fn collect_evidence(
+    command: CompareCommand<'_>,
+    channels: &BTreeSet<pdfdelta_core::document::Channel>,
+) -> Result<
+    (
+        crate::evidence_compare::CollectedEvidence,
+        crate::evidence_compare::CollectedEvidence,
+    ),
+    DiffError,
+> {
+    let old_path = command
+        .old_path
+        .ok_or_else(|| DiffError::backend("cannot compare PDFs: OLD_PDF is required"))?;
+    let new_path = command
+        .new_path
+        .ok_or_else(|| DiffError::backend("cannot compare PDFs: NEW_PDF is required"))?;
+    if old_path == Path::new("-") && new_path == Path::new("-") {
+        return Err(DiffError::backend(
+            "cannot read both OLD_PDF and NEW_PDF from standard input",
+        ));
+    }
+    let retain_inputs =
+        command.options.review_dir.is_some() || command.options.agent_review_dir.is_some();
+    let old = crate::evidence_compare::collect(
+        ComparisonInput {
+            path: old_path,
+            password_file: command.old_password_file,
+            font_identities: command.old_font_identities,
+        },
+        command.extraction_cache_dir,
+        channels,
+        retain_inputs,
+        command.limit_scale,
+    )?;
+    let new = crate::evidence_compare::collect(
+        ComparisonInput {
+            path: new_path,
+            password_file: command.new_password_file,
+            font_identities: command.new_font_identities,
+        },
+        command.extraction_cache_dir,
+        channels,
+        retain_inputs,
+        command.limit_scale,
+    )?;
+    Ok((old, new))
+}
+
 pub fn compare_documents_with_evidence(
     command: CompareCommand<'_>,
     evidence: &crate::evidence_compare::EvidenceOptions<'_>,
+    collected: Option<(
+        crate::evidence_compare::CollectedEvidence,
+        crate::evidence_compare::CollectedEvidence,
+    )>,
 ) -> Result<
     (
         u8,
@@ -190,12 +243,15 @@ pub fn compare_documents_with_evidence(
         command.options,
         command.extraction_cache_dir,
         evidence,
+        collected,
     )?;
     Ok((status, render_cpu, image_cpu))
 }
 
 pub fn report_fatal_error<W: Write>(writer: &mut W, error: &str) {
-    let _ = writeln!(writer, "{}", escape_terminal_controls(error));
+    let mut line = escape_terminal_controls(error);
+    line.push('\n');
+    let _ = writer.write_all(line.as_bytes());
     let _ = writer.flush();
 }
 

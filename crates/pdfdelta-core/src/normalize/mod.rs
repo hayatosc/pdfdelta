@@ -36,14 +36,8 @@ pub enum RawBoundary {
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum TextSourceAtom {
     Glyph(GlyphId),
-    SyntheticSpace {
-        preceding: GlyphId,
-        following: GlyphId,
-    },
-    LineBreak {
-        preceding: GlyphId,
-        following: GlyphId,
-    },
+    SyntheticSpace(Box<[GlyphId; 2]>),
+    LineBreak(Box<[GlyphId; 2]>),
 }
 
 /// Source atoms of one canonical token.
@@ -53,9 +47,113 @@ pub enum TextSourceAtom {
 /// character in the hot normalization path) clone and move without a heap
 /// allocation. Iteration order and equality semantics match the previous
 /// `Vec` representation exactly.
+/// Ordered atoms of one token source.
+///
+/// Almost every source is one glyph, so that case stores the atom inline and
+/// pays no heap allocation. Multi-atom sources are the rare whitespace and
+/// line/page-break boundaries.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum TextSourceAtoms {
+    Single(TextSourceAtom),
+    Many(Box<Vec<TextSourceAtom>>),
+}
+
+impl TextSourceAtoms {
+    fn empty() -> Self {
+        Self::Many(Box::default())
+    }
+
+    #[must_use]
+    pub fn as_slice(&self) -> &[TextSourceAtom] {
+        match self {
+            Self::Single(atom) => std::slice::from_ref(atom),
+            Self::Many(atoms) => atoms.as_slice(),
+        }
+    }
+
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Single(_) => 1,
+            Self::Many(atoms) => atoms.len(),
+        }
+    }
+
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    #[must_use]
+    pub fn first(&self) -> Option<&TextSourceAtom> {
+        self.as_slice().first()
+    }
+
+    pub fn iter(&self) -> std::slice::Iter<'_, TextSourceAtom> {
+        self.as_slice().iter()
+    }
+
+    #[must_use]
+    pub fn contains(&self, atom: &TextSourceAtom) -> bool {
+        self.as_slice().contains(atom)
+    }
+
+    fn push(&mut self, atom: TextSourceAtom) {
+        match self {
+            Self::Single(existing) => {
+                *self = Self::Many(Box::new(vec![existing.clone(), atom]));
+            }
+            Self::Many(atoms) => atoms.push(atom),
+        }
+    }
+
+    fn into_vec(self) -> Vec<TextSourceAtom> {
+        match self {
+            Self::Single(atom) => vec![atom],
+            Self::Many(atoms) => *atoms,
+        }
+    }
+}
+
+impl From<Vec<TextSourceAtom>> for TextSourceAtoms {
+    fn from(mut atoms: Vec<TextSourceAtom>) -> Self {
+        if atoms.is_empty() {
+            return Self::empty();
+        }
+        if atoms.len() == 1 {
+            return Self::Single(atoms.remove(0));
+        }
+        Self::Many(Box::new(atoms))
+    }
+}
+
+impl FromIterator<TextSourceAtom> for TextSourceAtoms {
+    fn from_iter<T: IntoIterator<Item = TextSourceAtom>>(iter: T) -> Self {
+        Self::from(iter.into_iter().collect::<Vec<_>>())
+    }
+}
+
+impl<'a> IntoIterator for &'a TextSourceAtoms {
+    type Item = &'a TextSourceAtom;
+    type IntoIter = std::slice::Iter<'a, TextSourceAtom>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+impl IntoIterator for TextSourceAtoms {
+    type Item = TextSourceAtom;
+    type IntoIter = std::vec::IntoIter<TextSourceAtom>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.into_vec().into_iter()
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TextSource {
-    pub atoms: SmallVec<[TextSourceAtom; 1]>,
+    pub atoms: TextSourceAtoms,
 }
 
 /// Exact effective font sizes observed for one canonical comparable token.
@@ -63,9 +161,13 @@ pub struct TextSource {
 /// Values are stored as IEEE-754 bit patterns so formatting evidence remains
 /// equality-comparable without introducing a layout threshold. A signature is
 /// sorted, deduplicated, and never empty.
+///
+/// Nearly every token is drawn with one font size, and a ligature or a merged
+/// subscript adds only a second, so the values live inline and the per-token
+/// signature needs no heap allocation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FontSizeSignature {
-    bits: Vec<u64>,
+    bits: SmallVec<[u64; 2]>,
 }
 
 impl FontSizeSignature {
@@ -77,7 +179,10 @@ impl FontSizeSignature {
         if sizes.is_empty() || sizes.iter().any(|size| !size.is_finite() || *size <= 0.0) {
             return None;
         }
-        let mut bits = sizes.iter().map(|size| size.to_bits()).collect::<Vec<_>>();
+        let mut bits = sizes
+            .iter()
+            .map(|size| size.to_bits())
+            .collect::<SmallVec<[u64; 2]>>();
         bits.sort_unstable();
         bits.dedup();
         Some(Self { bits })
@@ -398,14 +503,8 @@ impl MappedText {
                         glyph_ids.push(glyph_id);
                     }
                 }
-                TextSourceAtom::SyntheticSpace {
-                    preceding,
-                    following,
-                }
-                | TextSourceAtom::LineBreak {
-                    preceding,
-                    following,
-                } => {
+                TextSourceAtom::SyntheticSpace(pair) | TextSourceAtom::LineBreak(pair) => {
+                    let (preceding, following) = (pair[0], pair[1]);
                     if seen.insert(preceding) {
                         glyph_ids.push(preceding);
                     }
@@ -465,16 +564,10 @@ fn visit_source_glyphs(source: &TextSource, visit: &mut impl FnMut(GlyphId)) {
     for atom in &source.atoms {
         match atom {
             TextSourceAtom::Glyph(glyph_id) => visit(*glyph_id),
-            TextSourceAtom::SyntheticSpace {
-                preceding,
-                following,
-            }
-            | TextSourceAtom::LineBreak {
-                preceding,
-                following,
-            } => {
-                visit(*preceding);
-                visit(*following);
+            TextSourceAtom::SyntheticSpace(pair) | TextSourceAtom::LineBreak(pair) => {
+                let (preceding, following) = (pair[0], pair[1]);
+                visit(preceding);
+                visit(following);
             }
         }
     }
@@ -987,7 +1080,7 @@ pub(crate) fn has_duplicate_source_atoms(source: &TextSource) -> bool {
         .atoms
         .iter()
         .enumerate()
-        .any(|(index, atom)| source.atoms[..index].contains(atom))
+        .any(|(index, atom)| source.atoms.as_slice()[..index].contains(atom))
 }
 
 pub(crate) fn scalar_range_contains_or_touches(
@@ -1135,9 +1228,12 @@ fn normalize_blocks_impl(
     retain_comparison_evidence: bool,
 ) -> Result<Vec<NormalizedBlock>> {
     let glyphs = index_glyphs(document)?;
-    let lines = index_lines(lines)?;
+    let lines = LineIndex::new(lines)?;
     let mut block_ids = HashSet::with_capacity(blocks.len());
-    let mut assigned_lines = HashSet::new();
+    let mut assigned_lines = lines.dense_len().map_or_else(
+        || LineSeen::Hashed(HashSet::new()),
+        |len| LineSeen::Dense(vec![false; len]),
+    );
     let mut assigned_glyphs = glyphs.dense_len().map_or_else(
         || GlyphSeen::Hashed(HashSet::new()),
         |len| GlyphSeen::Dense(vec![false; len]),
@@ -1145,10 +1241,13 @@ fn normalize_blocks_impl(
 
     // Raw-block building mutates shared duplicate-detection sets, so it runs
     // in block order and stops at the first build error. `normalize_block` is
-    // pure given its raw block, so the collected raws are normalized in
-    // parallel and consumed in block order: the lowest-index normalization
-    // error takes precedence over any deferred build error.
-    let mut raws = Vec::with_capacity(blocks.len());
+    // pure given its raw block, so each small batch is normalized in parallel
+    // and consumed in block order: the lowest-index normalization error takes
+    // precedence over any deferred build error. Batching bounds the raw atom
+    // and source-map buffers that would otherwise all be alive at once.
+    const NORMALIZE_CHUNK_BLOCKS: usize = 64;
+    let mut normalized_blocks = Vec::with_capacity(blocks.len());
+    let mut raw_chunk = Vec::with_capacity(NORMALIZE_CHUNK_BLOCKS);
     let mut build_error = None;
     for block in blocks {
         if !block_ids.insert(block.id) {
@@ -1173,7 +1272,25 @@ fn normalize_blocks_impl(
         ) {
             Ok(raw) => {
                 let pages = block_pages(block, &lines);
-                raws.push((block.id, block.role, raw, pages));
+                raw_chunk.push((block.id, block.role, raw, pages));
+                if raw_chunk.len() == NORMALIZE_CHUNK_BLOCKS {
+                    let normalized = std::mem::take(&mut raw_chunk)
+                        .into_par_iter()
+                        .map(|(block, role, raw, pages)| {
+                            normalize_block(
+                                block,
+                                role,
+                                raw,
+                                pages,
+                                &glyphs,
+                                retain_comparison_evidence,
+                            )
+                        })
+                        .collect::<Vec<Result<_>>>();
+                    for result in normalized {
+                        normalized_blocks.push(result?);
+                    }
+                }
             }
             Err(error) => {
                 build_error = Some(error);
@@ -1181,16 +1298,16 @@ fn normalize_blocks_impl(
             }
         }
     }
-
-    let normalized = raws
-        .into_par_iter()
-        .map(|(block, role, raw, pages)| {
-            normalize_block(block, role, raw, pages, &glyphs, retain_comparison_evidence)
-        })
-        .collect::<Vec<Result<_>>>();
-    let mut normalized_blocks = Vec::with_capacity(normalized.len());
-    for result in normalized {
-        normalized_blocks.push(result?);
+    if !raw_chunk.is_empty() {
+        let normalized = raw_chunk
+            .into_par_iter()
+            .map(|(block, role, raw, pages)| {
+                normalize_block(block, role, raw, pages, &glyphs, retain_comparison_evidence)
+            })
+            .collect::<Vec<Result<_>>>();
+        for result in normalized {
+            normalized_blocks.push(result?);
+        }
     }
     if let Some(error) = build_error {
         return Err(error);
@@ -1452,17 +1569,105 @@ struct RawBlock {
     page_break_following_glyphs: Vec<GlyphId>,
 }
 
-fn index_lines(lines: &[Line]) -> Result<HashMap<LineId, &Line>> {
-    let mut indexed = HashMap::with_capacity(lines.len());
-    for line in lines {
-        if indexed.insert(line.id, line).is_some() {
-            return Err(Error::Unresolved(format!(
-                "duplicate line id {}",
-                line.id.0
-            )));
+/// Id lookup for reconstructed lines.
+///
+/// Line ids are sequential unless an earlier stage filtered a document, so a
+/// direct table covers the common case including small holes. Only ids far
+/// beyond the line count fall back to hashing.
+enum LineIndex<'a> {
+    Direct {
+        slots: Vec<Option<&'a Line>>,
+        count: usize,
+    },
+    Hashed(HashMap<LineId, &'a Line>),
+}
+
+impl<'a> LineIndex<'a> {
+    fn new(lines: &'a [Line]) -> Result<Self> {
+        let width = lines.iter().map(|line| line.id.0).max().and_then(|max_id| {
+            let width = usize::try_from(max_id.checked_add(1)?).ok()?;
+            (width <= lines.len().saturating_mul(2).max(1024)).then_some(width)
+        });
+        if let Some(width) = width {
+            let mut slots = vec![None; width];
+            for line in lines {
+                let slot = usize::try_from(line.id.0)
+                    .expect("direct table width was derived from this id");
+                if slots[slot].replace(line).is_some() {
+                    return Err(Error::Unresolved(format!(
+                        "duplicate line id {}",
+                        line.id.0
+                    )));
+                }
+            }
+            return Ok(Self::Direct {
+                slots,
+                count: lines.len(),
+            });
+        }
+        let mut indexed = HashMap::with_capacity(lines.len());
+        for line in lines {
+            if indexed.insert(line.id, line).is_some() {
+                return Err(Error::Unresolved(format!(
+                    "duplicate line id {}",
+                    line.id.0
+                )));
+            }
+        }
+        Ok(Self::Hashed(indexed))
+    }
+
+    fn get(&self, id: LineId) -> Option<&'a Line> {
+        match self {
+            Self::Direct { slots, .. } => usize::try_from(id.0)
+                .ok()
+                .and_then(|index| slots.get(index))
+                .copied()
+                .flatten(),
+            Self::Hashed(indexed) => indexed.get(&id).copied(),
         }
     }
-    Ok(indexed)
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct { count, .. } => *count,
+            Self::Hashed(indexed) => indexed.len(),
+        }
+    }
+
+    fn dense_len(&self) -> Option<usize> {
+        match self {
+            Self::Direct { slots, .. } => Some(slots.len()),
+            Self::Hashed(_) => None,
+        }
+    }
+}
+
+/// Duplicate-detection set for line ids, with the same dense/hashed split as
+/// [`LineIndex`] and [`GlyphSeen`].
+enum LineSeen {
+    Dense(Vec<bool>),
+    Hashed(HashSet<LineId>),
+}
+
+impl LineSeen {
+    fn insert(&mut self, id: LineId) -> bool {
+        match self {
+            Self::Dense(seen) => {
+                let index = usize::try_from(id.0).expect("dense line ids fit usize");
+                seen.get_mut(index)
+                    .is_none_or(|seen| !std::mem::replace(seen, true))
+            }
+            Self::Hashed(seen) => seen.insert(id),
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Dense(seen) => seen.iter().filter(|seen| **seen).count(),
+            Self::Hashed(seen) => seen.len(),
+        }
+    }
 }
 
 /// Duplicate-detection set for glyph ids.
@@ -1500,9 +1705,9 @@ impl GlyphSeen {
 
 fn build_raw_block(
     block: &Block,
-    lines: &HashMap<LineId, &Line>,
+    lines: &LineIndex<'_>,
     glyphs: &GlyphIndex<'_>,
-    assigned_lines: &mut HashSet<LineId>,
+    assigned_lines: &mut LineSeen,
     assigned_glyphs: &mut GlyphSeen,
 ) -> Result<RawBlock> {
     let mut builder = RawBuilder::default();
@@ -1515,7 +1720,7 @@ fn build_raw_block(
                 line_id.0
             )));
         }
-        let line = lines.get(&line_id).ok_or_else(|| {
+        let line = lines.get(line_id).ok_or_else(|| {
             Error::Unresolved(format!(
                 "block {} references unknown line {}",
                 block.id.0, line_id.0
@@ -1526,10 +1731,7 @@ fn build_raw_block(
         if let Some((preceding, preceding_page)) = preceding_line {
             builder.push_scalar(
                 '\n',
-                TextSource::single(TextSourceAtom::LineBreak {
-                    preceding,
-                    following: line_start,
-                }),
+                TextSource::single(TextSourceAtom::LineBreak(Box::new([preceding, line_start]))),
             );
             builder.line_break_following_glyphs.push(line_start);
             if preceding_page != line.page {
@@ -1564,10 +1766,9 @@ fn build_raw_block(
             if synthetic_spaces.contains_key(&(glyph_id, following)) {
                 builder.push_scalar(
                     ' ',
-                    TextSource::single(TextSourceAtom::SyntheticSpace {
-                        preceding: glyph_id,
-                        following,
-                    }),
+                    TextSource::single(TextSourceAtom::SyntheticSpace(Box::new([
+                        glyph_id, following,
+                    ]))),
                 );
             }
         }
@@ -1724,7 +1925,7 @@ impl RawBuilder {
 impl Default for TextSource {
     fn default() -> Self {
         Self {
-            atoms: SmallVec::new(),
+            atoms: TextSourceAtoms::empty(),
         }
     }
 }
@@ -1732,7 +1933,7 @@ impl Default for TextSource {
 impl TextSource {
     fn single(atom: TextSourceAtom) -> Self {
         Self {
-            atoms: SmallVec::from_buf([atom]),
+            atoms: TextSourceAtoms::Single(atom),
         }
     }
 
@@ -1740,7 +1941,7 @@ impl TextSource {
         // Keep tiny merges allocation-free; whitespace runs can contain arbitrarily
         // many distinct atoms, so bound linear scans before switching to a set.
         const LINEAR_LIMIT: usize = 16;
-        let mut atoms = SmallVec::new();
+        let mut atoms = TextSourceAtoms::empty();
         let mut seen = None::<HashSet<TextSourceAtom>>;
         for source in sources {
             for atom in &source.atoms {
@@ -1760,11 +1961,17 @@ impl TextSource {
     }
 }
 
-fn block_pages(block: &Block, lines: &HashMap<LineId, &Line>) -> Vec<u32> {
+fn block_pages(block: &Block, lines: &LineIndex<'_>) -> Vec<u32> {
     let mut pages = block
         .lines
         .iter()
-        .map(|line_id| lines[line_id].page.0)
+        .map(|line_id| {
+            lines
+                .get(*line_id)
+                .expect("block lines were validated before page collection")
+                .page
+                .0
+        })
         .collect::<Vec<_>>();
     pages.sort_unstable();
     pages.dedup();
@@ -1983,22 +2190,17 @@ fn canonical_font_size_signatures(
     glyphs: &GlyphIndex<'_>,
 ) -> Result<Option<Vec<FontSizeSignature>>> {
     let mut signatures = Vec::with_capacity(tokens.len());
+    let mut sizes = SmallVec::<[f64; 2]>::new();
 
     for (_, source) in tokens {
-        let mut sizes = Vec::new();
+        sizes.clear();
         for atom in &source.atoms {
             match atom {
                 TextSourceAtom::Glyph(glyph) => push_font_size(&mut sizes, *glyph, glyphs)?,
-                TextSourceAtom::SyntheticSpace {
-                    preceding,
-                    following,
-                }
-                | TextSourceAtom::LineBreak {
-                    preceding,
-                    following,
-                } => {
-                    push_font_size(&mut sizes, *preceding, glyphs)?;
-                    push_font_size(&mut sizes, *following, glyphs)?;
+                TextSourceAtom::SyntheticSpace(pair) | TextSourceAtom::LineBreak(pair) => {
+                    let (preceding, following) = (pair[0], pair[1]);
+                    push_font_size(&mut sizes, preceding, glyphs)?;
+                    push_font_size(&mut sizes, following, glyphs)?;
                 }
             }
         }
@@ -2020,8 +2222,7 @@ fn canonical_position_signatures(
     for (_, source) in tokens {
         let Some(glyph_id) = source.atoms.first().map(|atom| match atom {
             TextSourceAtom::Glyph(glyph) => *glyph,
-            TextSourceAtom::SyntheticSpace { preceding, .. }
-            | TextSourceAtom::LineBreak { preceding, .. } => *preceding,
+            TextSourceAtom::SyntheticSpace(pair) | TextSourceAtom::LineBreak(pair) => pair[0],
         }) else {
             return Ok(None);
         };
@@ -2043,7 +2244,11 @@ fn canonical_position_signatures(
     Ok(Some(signatures))
 }
 
-fn push_font_size(sizes: &mut Vec<f64>, glyph_id: GlyphId, glyphs: &GlyphIndex<'_>) -> Result<()> {
+fn push_font_size(
+    sizes: &mut SmallVec<[f64; 2]>,
+    glyph_id: GlyphId,
+    glyphs: &GlyphIndex<'_>,
+) -> Result<()> {
     let glyph = glyphs.get(glyph_id).ok_or_else(|| {
         Error::Unresolved(format!(
             "canonical text references unknown glyph {}",

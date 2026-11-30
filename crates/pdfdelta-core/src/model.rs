@@ -1,3 +1,6 @@
+use compact_str::CompactString;
+use smallvec::SmallVec;
+
 use crate::pdf::ObjectRef;
 use crate::{Error, Result};
 
@@ -105,7 +108,7 @@ impl FontProgramHash {
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum DecodedText {
-    Mapped(String),
+    Mapped(CompactString),
     Unmapped {
         font_hash: FontProgramHash,
         glyph_id: u16,
@@ -157,7 +160,7 @@ pub struct GlyphProvenance {
 pub struct Glyph {
     pub id: GlyphId,
     pub text: DecodedText,
-    pub raw_code: Vec<u8>,
+    pub raw_code: SmallVec<[u8; 4]>,
     pub page: PageId,
     pub bbox: Rect,
     pub baseline: Vec2,
@@ -235,7 +238,7 @@ impl From<&Glyph> for GlyphEvidence {
 pub struct GlyphDisplacement {
     pub glyph: GlyphId,
     pub page: PageId,
-    pub raw_code: Vec<u8>,
+    pub raw_code: SmallVec<[u8; 4]>,
     pub width_1000_em: f64,
     pub font_size: f64,
     pub character_spacing: f64,
@@ -514,21 +517,30 @@ impl Document<Glyph> {
 ///
 /// Extraction assigns every glyph the sequential id equal to its position,
 /// so the common case uses a direct-index vector with O(1) lookups and no
-/// hashing. Programmatic `Document` fixtures may use sparse or out-of-range
-/// ids; those fall back to an id-sorted vector with binary search. Both
-/// representations contain every document glyph exactly once, so `len` is
-/// the document's glyph count.
+/// hashing. Filtering a document to comparison-visible glyphs keeps those ids
+/// but leaves holes; a bounded hole count still fits a direct table. Only
+/// ids far beyond the item count, which programmatic `Document` fixtures may
+/// use, fall back to an id-sorted vector with binary search.
 pub(crate) enum GlyphIndex<'a> {
-    Direct(Vec<Option<&'a Glyph>>),
+    Direct {
+        slots: Vec<Option<&'a Glyph>>,
+        count: usize,
+    },
     Sorted(Vec<(GlyphId, &'a Glyph)>),
+}
+
+impl Default for GlyphIndex<'_> {
+    fn default() -> Self {
+        Self::Sorted(Vec::new())
+    }
 }
 
 impl GlyphIndex<'_> {
     pub(crate) fn get(&self, id: GlyphId) -> Option<&Glyph> {
         match self {
-            Self::Direct(glyphs) => usize::try_from(id.0)
+            Self::Direct { slots, .. } => usize::try_from(id.0)
                 .ok()
-                .and_then(|index| glyphs.get(index))
+                .and_then(|index| slots.get(index))
                 .copied()
                 .flatten(),
             Self::Sorted(entries) => entries
@@ -540,21 +552,32 @@ impl GlyphIndex<'_> {
 
     pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Direct(glyphs) => glyphs.len(),
+            Self::Direct { count, .. } => *count,
             Self::Sorted(entries) => entries.len(),
         }
     }
 
-    /// Returns the slot count when ids are dense and directly indexable.
+    /// Returns the slot count when ids are directly indexable.
     ///
     /// Duplicate detection can then use a `Vec<bool>` indexed by id instead
     /// of a hash set; a sorted index has no such slots.
     pub(crate) fn dense_len(&self) -> Option<usize> {
         match self {
-            Self::Direct(glyphs) => Some(glyphs.len()),
+            Self::Direct { slots, .. } => Some(slots.len()),
             Self::Sorted(_) => None,
         }
     }
+}
+
+/// Upper bound on direct-table slots for a sparse id set.
+///
+/// The table wastes at most one pointer per unused slot. Limiting it to twice
+/// the glyph count (plus a small floor) keeps the allocation proportional to
+/// the document while still covering the holes left by comparison visibility
+/// filtering.
+fn direct_table_width(max_id: u64, count: usize) -> Option<usize> {
+    let width = usize::try_from(max_id.checked_add(1)?).ok()?;
+    (width <= count.saturating_mul(2).max(1024)).then_some(width)
 }
 
 /// Indexes glyphs by id, rejecting documents with duplicate glyph ids so
@@ -564,23 +587,28 @@ impl GlyphIndex<'_> {
 /// index.
 pub(crate) fn index_glyphs(document: &Document<Glyph>) -> Result<GlyphIndex<'_>> {
     let items = document.items();
-    let len = items.len() as u64;
-    // Ids below the item count with pairwise distinct slots leave no holes,
-    // so duplicates must still be rejected here in document order.
-    if items.iter().all(|glyph| glyph.id.0 < len) {
-        let mut direct = Vec::with_capacity(items.len());
-        direct.resize(items.len(), None);
+    let width = items
+        .iter()
+        .map(|glyph| glyph.id.0)
+        .max()
+        .and_then(|max_id| direct_table_width(max_id, items.len()));
+    if let Some(width) = width {
+        let mut slots = vec![None; width];
         for glyph in items {
-            let slot = usize::try_from(glyph.id.0).expect("validated against len above");
-            if direct[slot].is_some() {
+            let slot =
+                usize::try_from(glyph.id.0).expect("direct table width was derived from this id");
+            if slots[slot].is_some() {
                 return Err(Error::Unresolved(format!(
                     "duplicate glyph id {}",
                     glyph.id.0
                 )));
             }
-            direct[slot] = Some(glyph);
+            slots[slot] = Some(glyph);
         }
-        return Ok(GlyphIndex::Direct(direct));
+        return Ok(GlyphIndex::Direct {
+            slots,
+            count: items.len(),
+        });
     }
 
     let mut entries = items

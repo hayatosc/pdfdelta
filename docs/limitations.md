@@ -282,6 +282,8 @@ output space, bounded independently of existing comparisons.
   342 MB bundle. Both peak at about 2.89 GB, and a diagnostic 4x plan of
   80,888 cases also peaks at about 2.89 GB. The remaining cost is the
   comparison's retained evidence and page rasters, not the packets. A case
+  bundle therefore asks the comparison for page pixels, which a plain report
+  does not.
   budget stop is still an explicit `cases_not_exported` omission. Candidate enumeration
   is `unknown` for every flow case because the engine enumerates no competing
   correspondence universe. Retained text and source lists carry explicit
@@ -335,8 +337,10 @@ output space, bounded independently of existing comparisons.
   detection; only `mhlw-care-skills` stays exit `3` because its flow text
   extraction itself is broken.
 - Exit `0` is not reachable with the default channel set for a document with
-  pages yet. Rendered page rasters are retained for review but not compared,
-  so each rendered page leaves the visual inventory incomplete, and native
+  pages yet. Page rasters are review context and are not produced unless a
+  requested output reads their pixels, so each page leaves the visual inventory
+  incomplete (with an explicit "not rendered" reason for a plain comparison),
+  and native
   relation endpoints and semantic relationships are not established for a
   tagged document, so relations stays unexamined; a pair where both inputs
   prove no relation source has a complete empty inventory. An identical or

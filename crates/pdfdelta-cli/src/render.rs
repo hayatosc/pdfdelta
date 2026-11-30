@@ -19,9 +19,9 @@ use hayro::hayro_syntax::{
 use pdfdelta_core::{
     document::{
         BackendIdentity, BackendKind, Channel, ChannelInventory, EvidenceFailure, EvidenceIssue,
-        EvidenceLimits, EvidenceStore, Raster, RenderedEvidence, SourceRef,
+        EvidenceLimits, EvidenceStore, PageEvidence, Raster, RenderedEvidence, SourceRef,
     },
-    model::Vec2,
+    model::{Rect, Vec2},
     pdf::{ObjectRef, PageRef, ParseLimits},
 };
 
@@ -66,9 +66,12 @@ const PAGE_WALL_SAFETY_SECONDS: u64 = 120;
 /// (with 72 documents the nearest-rank p99 is the maximum), and median about
 /// 1.35 s. One hundred twenty seconds is about a 4.5x margin over the slowest
 /// observed document and still bounds a hostile input that yields many cheap
-/// pages. The
-/// page that pushes the cumulative total over the budget is retained; the total
-/// is therefore at most this budget plus one page budget.
+/// pages. The page that pushes the cumulative total over the budget is
+/// retained; the total is therefore at most this budget plus one page budget.
+/// A parallel batch reserves one full page budget per launch from the child CPU
+/// already spent, including CPU spent by children whose page evidence the
+/// sequential replay discards, so the same bound applies to the CPU actually
+/// spent.
 pub(crate) const DOCUMENT_CPU_BUDGET_SECONDS: u64 = 120;
 const DOCUMENT_CPU_BUDGET_REASON: &str =
     "document CPU budget exhausted; this outcome is deterministic for this input";
@@ -82,6 +85,15 @@ const DOCUMENT_CPU_BUDGET_REASON: &str =
 /// distribution. Its expiry is reported as a distinct resource-limit reason
 /// that depends on machine load.
 const DOCUMENT_WALL_SAFETY_SECONDS: u64 = 600;
+
+/// Upper bound on page render children that run at once.
+///
+/// Each child is an independent process with its own address-space ceiling and
+/// page CPU budget, so concurrency changes only how long a document takes, not
+/// what any page reports: document-level accounting is replayed in page order
+/// after a chunk finishes. The bound keeps concurrent child responses small
+/// (one maximum-size raster is 24 MiB) and leaves the machine usable.
+const MAX_PARALLEL_PAGE_RENDERS: usize = 8;
 
 /// Child CPU and wall-clock budgets for channel rendering.
 ///
@@ -137,13 +149,18 @@ const RESPONSE_HEADER: usize = 1 + 8;
 
 /// Cumulative child CPU used by one input document's render pages.
 ///
+/// `walk_micros` repeats the sequential walk and is charged only for pages that
+/// walk keeps, so [`Self::exhausted`] reports exactly the retained-evidence
+/// decisions of that walk. `spent_micros` is charged for every launched child,
+/// including a child whose result the walk discards, and sizes later batches.
 /// Successful pages report their own process CPU. A failed page still consumed
 /// up to [`RenderBudgets::page_cpu_seconds`], so it is charged that full
 /// budget; this keeps a stream of failed pages from bypassing the document
 /// budget.
 #[derive(Clone, Copy, Debug)]
 struct DocumentCpu {
-    used_micros: u64,
+    walk_micros: u64,
+    spent_micros: u64,
     budget_micros: u64,
     page_budget_micros: u64,
 }
@@ -151,31 +168,61 @@ struct DocumentCpu {
 impl DocumentCpu {
     const fn new(budget_micros: u64, page_budget_micros: u64) -> Self {
         Self {
-            used_micros: 0,
+            walk_micros: 0,
+            spent_micros: 0,
             budget_micros,
             page_budget_micros,
         }
     }
 
     const fn exhausted(&self) -> bool {
-        self.used_micros >= self.budget_micros
+        self.walk_micros >= self.budget_micros
     }
 
-    fn charge(&mut self, micros: u64) {
-        self.used_micros = self.used_micros.saturating_add(micros);
+    /// Charges a page the sequential walk keeps.
+    fn charge_kept(&mut self, micros: u64) {
+        self.walk_micros = self.walk_micros.saturating_add(micros);
     }
 
     fn charge_failed_page(&mut self) {
-        self.charge(self.page_budget_micros);
+        self.charge_kept(self.page_budget_micros);
+    }
+
+    /// Charges CPU spent by any launched child, kept or discarded.
+    fn charge_spent(&mut self, micros: u64) {
+        self.spent_micros = self.spent_micros.saturating_add(micros);
+    }
+
+    fn charge_outcome(&mut self, outcome: &PageRenderOutcome) {
+        self.charge_spent(outcome.consumed_micros(self.page_budget_micros));
+    }
+
+    /// Number of pages that may launch together, at most `concurrency`.
+    ///
+    /// The batch is sized from the child CPU already spent, including children
+    /// whose page evidence was discarded, so a batch never runs more child CPU
+    /// than the remaining document budget covers. When the remainder cannot
+    /// cover even one page, a single page still launches: that is the final
+    /// page the document budget allows to cross it.
+    fn launch_batch(&self, concurrency: usize) -> usize {
+        let remaining = self.budget_micros.saturating_sub(self.spent_micros);
+        let covered = remaining
+            .checked_div(self.page_budget_micros)
+            .map_or(concurrency, |pages| {
+                usize::try_from(pages).unwrap_or(usize::MAX)
+            });
+        covered.clamp(1, concurrency.max(1))
     }
 }
 
 /// Child CPU consumed while rendering one input document.
 ///
-/// `page_micros` retains one measurement per successfully rendered page. A
-/// failed render attempt is charged the full page budget in `used_micros` and
-/// counted in `failed_pages`, but is not added to `page_micros`: the parent
-/// deliberately charges a budget rather than measuring a missing response.
+/// `used_micros` is the child CPU actually spent, including a launched child
+/// whose page evidence a document budget discarded. `page_micros` retains one
+/// measurement per retained page. A failed render attempt is charged the full
+/// page budget in `used_micros` and counted in `failed_pages`, but is not added
+/// to `page_micros`: the parent deliberately charges a budget rather than
+/// measuring a missing response.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct RenderCpuSummary {
     pub(crate) pages: usize,
@@ -198,6 +245,22 @@ pub(crate) struct RenderCpuReport {
     pub(crate) new: RenderCpuSummary,
 }
 
+/// Whether any requested output consumes page pixel content.
+///
+/// Page rasters are review context: nothing compares their pixels. The only
+/// consumers are the review bundles that publish them and the form-widget crop
+/// analysis, which samples them for field appearance evidence.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PixelConsumers {
+    /// At least one requested output publishes or samples pixel content.
+    Present,
+    /// No requested output reads page pixels, so no raster is produced.
+    Absent,
+}
+
+/// Reason recorded for every page when page pixels were not produced.
+pub(crate) const PAGE_PIXELS_NOT_REQUESTED_REASON: &str = "page pixels were not rendered because no requested output compares page rasters; page content is unexamined";
+
 /// Retains partial page evidence without claiming renderer or annotation coverage.
 ///
 /// `limit_scale` is the validated `--limit-scale` factor; it scales both the
@@ -208,6 +271,7 @@ pub fn collect(
     page_refs: &[PageRef],
     password_supplied: bool,
     limit_scale: f64,
+    pixels: PixelConsumers,
 ) -> RenderCpuSummary {
     collect_with_budgets(
         store,
@@ -215,6 +279,7 @@ pub fn collect(
         page_refs,
         password_supplied,
         RenderBudgets::for_limit_scale(limit_scale),
+        pixels,
     )
 }
 
@@ -225,6 +290,7 @@ fn collect_with_budgets(
     page_refs: &[PageRef],
     password_supplied: bool,
     budgets: RenderBudgets,
+    pixels: PixelConsumers,
 ) -> RenderCpuSummary {
     let backend = store.backends.len();
     store.backends.push(BackendIdentity {
@@ -241,152 +307,374 @@ fn collect_with_budgets(
         budgets.page_cpu_seconds.saturating_mul(1_000_000),
     );
     let mut summary = RenderCpuSummary::default();
-    for page in &store.pages {
-        let mut attempted = false;
-        let result = (|| {
-            if password_supplied {
-                return Err((
-                    EvidenceFailure::Unsupported,
-                    "password-assisted rendering is not implemented".into(),
-                ));
-            }
-            let bounds = page.bounds.ok_or_else(|| {
-                (
-                    EvidenceFailure::Unresolved,
-                    "native page geometry is unavailable".into(),
-                )
-            })?;
-            let width = bounds.max.x - bounds.min.x;
-            let height = bounds.max.y - bounds.min.y;
-            if !width.is_finite()
-                || !height.is_finite()
-                || width <= 0.0
-                || height <= 0.0
-                || width.ceil() > f64::from(u16::MAX)
-                || height.ceil() > f64::from(u16::MAX)
-            {
-                return Err((
-                    EvidenceFailure::ResourceLimit,
-                    "page dimensions exceed the raster limit".into(),
-                ));
-            }
-            let (width, height) = (width.ceil() as u16, height.ceil() as u16);
-            let pixels = usize::from(width) * usize::from(height);
-            if pixels > MAX_PIXELS
-                || retained_bytes.saturating_add(pixels * 3)
-                    > EvidenceLimits::default().max_raster_bytes
-            {
-                return Err((
-                    EvidenceFailure::ResourceLimit,
-                    "retained raster budget exhausted".into(),
-                ));
-            }
-            if document_cpu.exhausted() {
-                return Err((
-                    EvidenceFailure::ResourceLimit,
-                    DOCUMENT_CPU_BUDGET_REASON.into(),
-                ));
-            }
-            let remaining = budgets
-                .document_wall
-                .checked_sub(started.elapsed())
-                .ok_or_else(|| {
-                    (
-                        EvidenceFailure::ResourceLimit,
-                        "document wall-clock safety stop expired; this outcome depends on machine load".into(),
-                    )
-                })?;
-            attempted = true;
-            let rendered = render_page(
+    // Page rendering dominates a multi-page comparison, and every page is an
+    // independent child process. Pages are launched a chunk at a time and the
+    // document-level budgets are charged in page order afterwards, so the
+    // retained evidence is exactly what a sequential walk would have kept.
+    // Every launched child also charges the CPU it spent, which sizes later
+    // batches even when the walk discards its result.
+    let pages = store.pages.clone();
+    if pixels == PixelConsumers::Absent {
+        for page in &pages {
+            record_unrendered_page(store, page, backend, password_supplied);
+        }
+        summary.pages = store.pages.len();
+        return summary;
+    }
+    let concurrency = page_render_concurrency();
+    let mut next = 0;
+    while next < pages.len() {
+        let end = (next + document_cpu.launch_batch(concurrency)).min(pages.len());
+        let elapsed = started.elapsed();
+        // Once the deterministic budgets are spent the remaining pages are
+        // evidence-only rejections; do not start children for them.
+        let launchable =
+            !password_supplied && !document_cpu.exhausted() && elapsed < budgets.document_wall;
+        // Page attempts block on child processes, so they run on dedicated OS
+        // threads rather than rayon workers: a rayon worker parked on a pipe
+        // would hold stolen jobs and stall the pool.
+        let attempts: Vec<PageAttempt> = std::thread::scope(|scope| {
+            let handles = pages[next..end]
+                .iter()
+                .map(|page| {
+                    let launch = PageLaunch {
+                        total_pages: pages.len(),
+                        page_refs,
+                        bytes,
+                        password_supplied,
+                        budgets,
+                        elapsed,
+                        launchable,
+                        retained_bytes,
+                    };
+                    scope.spawn(move || prepare_page(page, &launch))
+                })
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .map(|handle| {
+                    handle
+                        .join()
+                        .unwrap_or_else(|payload| std::panic::resume_unwind(payload))
+                })
+                .collect()
+        });
+        for (index, attempt) in (next..end).zip(attempts) {
+            let page = pages[index].page;
+            let mut sources = Vec::new();
+            let (kind, reason) = match attempt {
+                PageAttempt::Unrenderable(error) => error,
+                PageAttempt::Launched {
+                    bounds,
+                    pixels,
+                    elapsed,
+                    outcome,
+                } => {
+                    // A launched child spent its CPU whether or not the walk
+                    // keeps the result. Charge it before the retention checks
+                    // so the next batch is sized from what was actually spent.
+                    if let Some(outcome) = &outcome {
+                        document_cpu.charge_outcome(outcome);
+                    }
+                    // The checks below repeat the pre-launch order of the
+                    // sequential walk against the state the walk would have
+                    // had at this page. A page the walk would have rejected is
+                    // reported as that rejection and its result is discarded,
+                    // so launching it early changes no evidence.
+                    let retained = retained_bytes.saturating_add(pixels * 3)
+                        <= EvidenceLimits::default().max_raster_bytes;
+                    if !retained {
+                        (
+                            EvidenceFailure::ResourceLimit,
+                            "retained raster budget exhausted".into(),
+                        )
+                    } else if document_cpu.exhausted() {
+                        (
+                            EvidenceFailure::ResourceLimit,
+                            DOCUMENT_CPU_BUDGET_REASON.into(),
+                        )
+                    } else if budgets.document_wall <= elapsed {
+                        (
+                            EvidenceFailure::ResourceLimit,
+                            "document wall-clock safety stop expired; this outcome depends on machine load".into(),
+                        )
+                    } else {
+                        match outcome.expect("a page the walk keeps was launched") {
+                            PageRenderOutcome::Rendered(raster, warned, page_cpu_micros) => {
+                                summary.rendered_pages += 1;
+                                summary.page_micros.push(page_cpu_micros);
+                                document_cpu.charge_kept(page_cpu_micros);
+                                let id = store.rendered.len() as u64;
+                                retained_bytes += raster.rgb.len();
+                                store.rendered.push(RenderedEvidence {
+                                    id,
+                                    page,
+                                    backend,
+                                    raster,
+                                    composited_page: true,
+                                    polygon: vec![
+                                        Vec2 {
+                                            x: bounds.min.x,
+                                            y: bounds.max.y,
+                                        },
+                                        bounds.max,
+                                        Vec2 {
+                                            x: bounds.max.x,
+                                            y: bounds.min.y,
+                                        },
+                                        bounds.min,
+                                    ],
+                                });
+                                sources.push(SourceRef::Rendered { region: id });
+                                (EvidenceFailure::Unresolved, if warned {
+                                    "renderer reported interpretation warnings; retained pixels do not establish complete visible content"
+                                } else {
+                                    "page pixels retained; renderer feature coverage, annotation completeness, and content-region interpretation remain unverified"
+                                }.into())
+                            }
+                            PageRenderOutcome::ChildFailed(error) => {
+                                // A failed render attempt can consume up to the
+                                // per-page CPU budget without returning a
+                                // complete response, so charge the full page
+                                // budget.
+                                summary.failed_pages += 1;
+                                document_cpu.charge_failed_page();
+                                error
+                            }
+                            PageRenderOutcome::Unstarted(error) => {
+                                // The attempt stopped before a child existed, so
+                                // no child CPU is charged, but the page still
+                                // counts as an attempted render.
+                                summary.failed_pages += 1;
+                                error
+                            }
+                        }
+                    }
+                }
+            };
+            store.inventories.push(ChannelInventory {
+                page: Some(page),
+                channel: Channel::Visual,
+                backend,
+                sources: sources.clone(),
+                complete: false,
+            });
+            store.issues.push(EvidenceIssue {
+                boundary: None,
+                page: Some(page),
+                channel: Channel::Visual,
+                sources,
+                kind,
+                reason,
+            });
+        }
+        next = end;
+    }
+    summary.pages = store.pages.len();
+    summary.used_micros = document_cpu.spent_micros;
+    summary
+}
+
+/// Records that one page's pixels were not produced.
+///
+/// The stateless pre-launch checks still run so a page that could never be
+/// rendered keeps its exact rejection; every other page states that its content
+/// was not examined because nothing compares page rasters.
+fn record_unrendered_page(
+    store: &mut EvidenceStore,
+    page: &PageEvidence,
+    backend: usize,
+    password_supplied: bool,
+) {
+    let kind_reason = if password_supplied {
+        (
+            EvidenceFailure::Unsupported,
+            "password-assisted rendering is not implemented".to_string(),
+        )
+    } else if page.bounds.is_none() {
+        (
+            EvidenceFailure::Unresolved,
+            "native page geometry is unavailable".to_string(),
+        )
+    } else {
+        (
+            EvidenceFailure::Unresolved,
+            PAGE_PIXELS_NOT_REQUESTED_REASON.to_string(),
+        )
+    };
+    store.inventories.push(ChannelInventory {
+        page: Some(page.page),
+        channel: Channel::Visual,
+        backend,
+        sources: Vec::new(),
+        complete: false,
+    });
+    store.issues.push(EvidenceIssue {
+        boundary: None,
+        page: Some(page.page),
+        channel: Channel::Visual,
+        sources: Vec::new(),
+        kind: kind_reason.0,
+        reason: kind_reason.1,
+    });
+}
+
+/// Number of page render children allowed to run at once.
+fn page_render_concurrency() -> usize {
+    std::thread::available_parallelism()
+        .map_or(1, std::num::NonZero::get)
+        .clamp(1, MAX_PARALLEL_PAGE_RENDERS)
+}
+
+/// One page's render attempt, before document-level budgets are charged.
+enum PageAttempt {
+    /// The page cannot be rendered for a reason document state cannot change.
+    Unrenderable((EvidenceFailure, String)),
+    /// The page passed the stateless checks. `outcome` is `None` when the
+    /// document budgets were already spent at chunk start, so no child ran; the
+    /// replay then rejects the page with the budget reason it would have used.
+    Launched {
+        bounds: Rect,
+        pixels: usize,
+        elapsed: Duration,
+        outcome: Option<PageRenderOutcome>,
+    },
+}
+
+/// What one launched page attempt produced.
+enum PageRenderOutcome {
+    /// The child returned pixels, its interpretation-warning flag, and its CPU.
+    Rendered(Raster, bool, u64),
+    /// The child ran and failed, so the attempt charges the page CPU budget.
+    ChildFailed((EvidenceFailure, String)),
+    /// The attempt stopped before any child ran, for example because the page
+    /// reference is unavailable; it charges no child CPU.
+    Unstarted((EvidenceFailure, String)),
+}
+
+impl PageRenderOutcome {
+    /// Child CPU this attempt spent; a failed child may have used its whole
+    /// page budget.
+    const fn consumed_micros(&self, page_budget_micros: u64) -> u64 {
+        match self {
+            Self::Rendered(_, _, micros) => *micros,
+            Self::ChildFailed(_) => page_budget_micros,
+            Self::Unstarted(_) => 0,
+        }
+    }
+}
+
+/// Inputs shared by every page attempt within one document.
+#[derive(Clone, Copy)]
+struct PageLaunch<'a> {
+    total_pages: usize,
+    page_refs: &'a [PageRef],
+    bytes: &'a [u8],
+    password_supplied: bool,
+    budgets: RenderBudgets,
+    /// Document elapsed time when the chunk started. The wall safety stop is
+    /// evaluated against it so the replay reaches the same decision after the
+    /// chunk finishes.
+    elapsed: Duration,
+    launchable: bool,
+    /// Raster bytes retained before this chunk started. Once a page cannot fit
+    /// the remaining retained-raster budget, no later page can add to it, so
+    /// the page is rejected without starting a child.
+    retained_bytes: usize,
+}
+
+/// Runs the stateless part of one page's render attempt.
+fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
+    let PageLaunch {
+        total_pages,
+        page_refs,
+        bytes,
+        password_supplied,
+        budgets,
+        elapsed,
+        launchable,
+        retained_bytes,
+    } = *launch;
+    if password_supplied {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::Unsupported,
+            "password-assisted rendering is not implemented".into(),
+        ));
+    }
+    let Some(bounds) = page.bounds else {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::Unresolved,
+            "native page geometry is unavailable".into(),
+        ));
+    };
+    let width = bounds.max.x - bounds.min.x;
+    let height = bounds.max.y - bounds.min.y;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || width.ceil() > f64::from(u16::MAX)
+        || height.ceil() > f64::from(u16::MAX)
+    {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::ResourceLimit,
+            "page dimensions exceed the raster limit".into(),
+        ));
+    }
+    let (width, height) = (width.ceil() as u16, height.ceil() as u16);
+    let pixels = usize::from(width) * usize::from(height);
+    if pixels > MAX_PIXELS {
+        return PageAttempt::Unrenderable((
+            EvidenceFailure::ResourceLimit,
+            "retained raster budget exhausted".into(),
+        ));
+    }
+    // A missing page reference stops the attempt after the budget checks but
+    // before a child exists, so it is reported as an unstarted attempt rather
+    // than a child failure.
+    // The retained-raster budget only grows, so a page that cannot fit the
+    // budget at chunk start could never fit later in the walk either; the
+    // replay reports the same resource-limit outcome without a child.
+    let fits_retained =
+        retained_bytes.saturating_add(pixels * 3) <= EvidenceLimits::default().max_raster_bytes;
+    let reference = page_refs
+        .get(page.page.0 as usize)
+        .map(|reference| reference.0);
+    let outcome = if !launchable || !fits_retained {
+        None
+    } else if let Some(reference) = reference {
+        let remaining = budgets.document_wall.saturating_sub(elapsed);
+        Some(
+            match render_page(
                 bytes,
                 PageRender {
                     page: page.page.0 as usize,
-                    pages: store.pages.len(),
-                    reference: page_refs
-                        .get(page.page.0 as usize)
-                        .ok_or_else(|| {
-                            (
-                                EvidenceFailure::Unresolved,
-                                "native page reference is unavailable".into(),
-                            )
-                        })?
-                        .0,
+                    pages: total_pages,
+                    reference,
                 },
                 width,
                 height,
                 remaining.min(budgets.page_wall),
                 budgets,
-            );
-            if rendered.is_err() {
-                // A failed render attempt can consume up to the per-page CPU
-                // budget without returning a complete response, so charge the
-                // full page budget. A page rejected before the attempt (for
-                // example by the raster budget) consumes no child CPU.
-                document_cpu.charge_failed_page();
-            }
-            let (raster, warned, page_cpu_micros) = rendered?;
-            document_cpu.charge(page_cpu_micros);
-            Ok((bounds, raster, warned, page_cpu_micros))
-        })();
-        let mut sources = Vec::new();
-        let (kind, reason) = match result {
-            Ok((bounds, raster, warned, page_cpu_micros)) => {
-                summary.rendered_pages += 1;
-                summary.page_micros.push(page_cpu_micros);
-                let id = store.rendered.len() as u64;
-                retained_bytes += raster.rgb.len();
-                store.rendered.push(RenderedEvidence {
-                    id,
-                    page: page.page,
-                    backend,
-                    raster,
-                    composited_page: true,
-                    polygon: vec![
-                        Vec2 {
-                            x: bounds.min.x,
-                            y: bounds.max.y,
-                        },
-                        bounds.max,
-                        Vec2 {
-                            x: bounds.max.x,
-                            y: bounds.min.y,
-                        },
-                        bounds.min,
-                    ],
-                });
-                sources.push(SourceRef::Rendered { region: id });
-                (EvidenceFailure::Unresolved, if warned {
-                    "renderer reported interpretation warnings; retained pixels do not establish complete visible content"
-                } else {
-                    "page pixels retained; renderer feature coverage, annotation completeness, and content-region interpretation remain unverified"
-                }.into())
-            }
-            Err(error) => {
-                if attempted {
-                    summary.failed_pages += 1;
+            ) {
+                Ok((raster, warned, page_cpu_micros)) => {
+                    PageRenderOutcome::Rendered(raster, warned, page_cpu_micros)
                 }
-                error
-            }
-        };
-        store.inventories.push(ChannelInventory {
-            page: Some(page.page),
-            channel: Channel::Visual,
-            backend,
-            sources: sources.clone(),
-            complete: false,
-        });
-        store.issues.push(EvidenceIssue {
-            boundary: None,
-            page: Some(page.page),
-            channel: Channel::Visual,
-            sources,
-            kind,
-            reason,
-        });
+                Err(error) => PageRenderOutcome::ChildFailed(error),
+            },
+        )
+    } else {
+        Some(PageRenderOutcome::Unstarted((
+            EvidenceFailure::Unresolved,
+            "native page reference is unavailable".into(),
+        )))
+    };
+    PageAttempt::Launched {
+        bounds,
+        pixels,
+        elapsed,
+        outcome,
     }
-    summary.pages = store.pages.len();
-    summary.used_micros = document_cpu.used_micros;
-    summary
 }
 
 /// One page identity passed to the bounded render child.
@@ -446,6 +734,20 @@ fn render_page(
         cpu_micros,
     ))
 }
+
+/// Bytes of address space one bounded worker may use.
+///
+/// A worker that also builds flow candidates installs this as its initial soft
+/// limit and raises it to the sum with the flow ceiling before that phase.
+pub(crate) const WORKER_ADDRESS_SPACE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+/// Reason reported when a worker exceeds the deterministic CPU budget.
+///
+/// A worker that trips `RLIMIT_CPU` is terminated by the kernel; a worker that
+/// enforces the same budget at its own checkpoint reports this same text, so
+/// both enforcement points produce one outcome.
+pub(crate) const WORKER_CPU_LIMIT_REASON: &str =
+    "evidence process exceeded its CPU budget; no complete response was retained";
 
 /// Drains bounded output concurrently with input, then kills and reaps on timeout.
 pub fn run_bounded(
@@ -531,8 +833,7 @@ pub fn run_bounded(
             if status.code().is_none() && cpu_limit_termination(status) {
                 return Err((
                     EvidenceFailure::ResourceLimit,
-                    "evidence process exceeded its CPU budget; no complete response was retained"
-                        .into(),
+                    WORKER_CPU_LIMIT_REASON.into(),
                 ));
             }
             let kind = match status.code() {
@@ -785,15 +1086,16 @@ impl From<RestrictProcessError> for u8 {
 fn install_limit(
     resource: rustix::process::Resource,
     name: &'static str,
-    limit: u64,
+    soft: u64,
+    hard: u64,
 ) -> Result<(), RestrictProcessError> {
     use rustix::process::{Rlimit, setrlimit};
 
     setrlimit(
         resource,
         Rlimit {
-            current: Some(limit),
-            maximum: Some(limit),
+            current: Some(soft),
+            maximum: Some(hard),
         },
     )
     .map_err(|error| RestrictProcessError::new(name, error.to_string()))
@@ -806,16 +1108,76 @@ fn install_limit(
 /// system's error when any limit cannot be installed.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 pub fn restrict_process(cpu_seconds: u64) -> Result<(), RestrictProcessError> {
+    restrict_process_with(cpu_seconds, WORKER_ADDRESS_SPACE_BYTES, None)
+}
+
+/// Installs the worker's limits with an address-space ceiling that may be
+/// raised once.
+///
+/// `address_space` bounds the worker while it processes untrusted input with
+/// the limits of its acquisition role. `later_address_space` is the ceiling a
+/// worker may raise that bound to after finishing that role, for a phase that
+/// needs more memory; it is also installed as the hard limit, so nothing can
+/// exceed it. `None` keeps the initial ceiling for the whole process.
+///
+/// # Errors
+///
+/// Returns [`RestrictProcessError`] naming the limit and the operating
+/// system's error when any limit cannot be installed.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn restrict_process_with(
+    cpu_seconds: u64,
+    address_space: u64,
+    later_address_space: Option<u64>,
+) -> Result<(), RestrictProcessError> {
     use rustix::process::Resource;
 
     // macOS rejects `RLIMIT_AS` at 2 GiB, so skip it there and arm the
     // counting allocator before any input is read; Linux enforces `RLIMIT_AS`.
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::enforce(crate::worker_allocator::WORKER_MEMORY_BUDGET_BYTES);
+    crate::worker_allocator::enforce(address_space, later_address_space.unwrap_or(address_space));
     #[cfg(target_os = "linux")]
-    install_limit(Resource::As, "RLIMIT_AS", 2 * 1024 * 1024 * 1024)?;
-    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds)?;
-    install_limit(Resource::Core, "RLIMIT_CORE", 0)?;
+    install_limit(
+        Resource::As,
+        "RLIMIT_AS",
+        address_space,
+        later_address_space.unwrap_or(address_space),
+    )?;
+    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds, cpu_seconds)?;
+    install_limit(Resource::Core, "RLIMIT_CORE", 0, 0)?;
+    Ok(())
+}
+
+/// Raises the worker's address-space ceiling to the installed hard limit.
+///
+/// # Errors
+///
+/// Returns [`RestrictProcessError`] when the ceiling cannot be raised, for
+/// example because it was not installed as a raisable limit.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+pub fn raise_address_space(address_space: u64) -> Result<(), RestrictProcessError> {
+    #[cfg(target_os = "macos")]
+    crate::worker_allocator::raise(address_space).map_err(|hard_limit| {
+        RestrictProcessError::new(
+            "worker allocation ceiling",
+            format!("cannot raise to {address_space} bytes above the hard ceiling of {hard_limit}"),
+        )
+    })?;
+    #[cfg(target_os = "linux")]
+    {
+        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+        // `Rlimit`'s `None` means unlimited, so the installed hard limit must be
+        // read back and passed explicitly instead of left unset.
+        let hard = getrlimit(Resource::As).maximum;
+        setrlimit(
+            Resource::As,
+            Rlimit {
+                current: Some(address_space),
+                maximum: hard,
+            },
+        )
+        .map_err(|error| RestrictProcessError::new("RLIMIT_AS", error.to_string()))?;
+    }
     Ok(())
 }
 
@@ -830,6 +1192,30 @@ pub fn restrict_process(_cpu_seconds: u64) -> Result<(), RestrictProcessError> {
         "worker resource limits",
         "unsupported platform",
     ))
+}
+
+/// Non-Unix platforms cannot install a raisable ceiling either.
+///
+/// # Errors
+///
+/// Always returns [`RestrictProcessError`].
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn restrict_process_with(
+    _cpu_seconds: u64,
+    _address_space: u64,
+    _later_address_space: Option<u64>,
+) -> Result<(), RestrictProcessError> {
+    restrict_process(0)
+}
+
+/// Non-Unix platforms cannot raise an address-space ceiling.
+///
+/// # Errors
+///
+/// Always returns [`RestrictProcessError`].
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+pub fn raise_address_space(_address_space: u64) -> Result<(), RestrictProcessError> {
+    restrict_process(0)
 }
 
 #[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
@@ -933,6 +1319,7 @@ mod tests {
                 page_wall: Duration::from_secs(1),
                 document_wall: Duration::from_secs(1),
             },
+            PixelConsumers::Present,
         );
         assert!(store.rendered.is_empty(), "an exhausted page has no raster");
         assert_eq!(store.issues.len(), 1);
@@ -945,14 +1332,47 @@ mod tests {
         let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
         let mut cpu = DocumentCpu::new(2 * page_micros, page_micros);
         assert!(!cpu.exhausted());
-        cpu.charge(page_micros - 1);
+        cpu.charge_kept(page_micros - 1);
         assert!(!cpu.exhausted());
         cpu.charge_failed_page();
         assert!(!cpu.exhausted());
-        cpu.charge(1);
+        cpu.charge_kept(1);
         assert!(cpu.exhausted());
-        cpu.charge(1);
+        cpu.charge_kept(1);
         assert!(cpu.exhausted());
+    }
+
+    #[test]
+    fn document_cpu_batches_reserve_a_page_budget_per_launch() {
+        let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
+        let mut cpu = DocumentCpu::new(10 * page_micros, page_micros);
+        assert_eq!(cpu.launch_batch(8), 8);
+        cpu.charge_kept(3 * page_micros);
+        cpu.charge_spent(3 * page_micros);
+        assert_eq!(cpu.launch_batch(8), 7);
+        cpu.charge_kept(6 * page_micros + 1);
+        cpu.charge_spent(6 * page_micros + 1);
+        assert_eq!(cpu.launch_batch(8), 1);
+        cpu.charge_kept(page_micros);
+        cpu.charge_spent(page_micros);
+        assert!(cpu.exhausted());
+        assert_eq!(cpu.launch_batch(8), 1);
+    }
+
+    #[test]
+    fn document_cpu_batches_count_discarded_children() {
+        let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
+        let mut cpu = DocumentCpu::new(10 * page_micros, page_micros);
+        // One batch of eight children ran. The replay kept one page and
+        // discarded the other seven on the retained-raster budget.
+        cpu.charge_kept(page_micros);
+        cpu.charge_spent(8 * page_micros);
+        assert!(!cpu.exhausted(), "the walk kept one page");
+        assert_eq!(
+            cpu.launch_batch(8),
+            2,
+            "later batches are sized from the discarded children's CPU"
+        );
     }
 
     #[test]

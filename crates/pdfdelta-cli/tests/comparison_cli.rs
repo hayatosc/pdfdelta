@@ -115,6 +115,94 @@ fn scaled_limit_scale_reaches_the_render_and_image_budgets() {
 }
 
 #[test]
+fn prepared_sides_match_in_process_preparation() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf_pages_with_font(
+        &old,
+        &[
+            &[
+                "Opening paragraph establishes context",
+                "Release 10 remains available",
+            ],
+            &["Closing paragraph confirms context"],
+        ],
+        30,
+        "Type1",
+        TextEncoding::Literal,
+    );
+    write_pdf_pages_with_font(
+        &new,
+        &[
+            &[
+                "Opening paragraph establishes context",
+                "Release 20 remains available",
+            ],
+            &["Closing paragraph confirms context, revised"],
+        ],
+        30,
+        "Type1",
+        TextEncoding::Literal,
+    );
+    let prepared_report = directory.join("prepared.json");
+    let in_process_report = directory.join("in-process.json");
+
+    // One extraction per side runs the flow candidates and the native evidence
+    // in one bounded child; the in-process path extracts each side twice.
+    let prepared = run_default_engine(&old, &new, &["-j", path_text(&prepared_report), "-q"]);
+    let in_process = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env("PDFDELTA_PREPARED_SIDES", "0")
+        .arg(&old)
+        .arg(&new)
+        .args(["-j", path_text(&in_process_report), "-q"])
+        .output()
+        .expect("pdfdelta should run");
+
+    assert_eq!(prepared.status.code(), Some(1), "{}", stderr(&prepared));
+    assert_eq!(
+        prepared.status.code(),
+        in_process.status.code(),
+        "{}",
+        stderr(&in_process)
+    );
+    let strip = |value: &Value| {
+        let mut value = value.clone();
+        if let Some(object) = value.as_object_mut() {
+            object.remove("comparison_wall_time_ms");
+        }
+        value
+    };
+    assert_eq!(
+        strip(&read_json(&prepared_report)),
+        strip(&read_json(&in_process_report)),
+        "prepared sides must produce the same report as in-process preparation"
+    );
+}
+
+#[test]
+fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf(&old, &["Opening paragraph establishes context"]);
+    write_pdf(&new, &["Opening paragraph establishes relation"]);
+    let report = directory.join("report.json");
+
+    // A scratch directory that cannot be created must not fail the comparison:
+    // the sides are prepared in process instead.
+    let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env("TMPDIR", directory.join("missing").join("scratch"))
+        .arg(&old)
+        .arg(&new)
+        .args(["-j", path_text(&report), "-q"])
+        .output()
+        .expect("pdfdelta should run");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(read_json(&report)["typed_changes"], 1);
+}
+
+#[test]
 fn extraction_cache_produces_identical_reports_cold_and_warm() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");
@@ -1343,6 +1431,141 @@ fn stdin_supports_reading_old_pdf() {
 }
 
 #[test]
+fn stdin_input_is_shared_by_the_default_comparison() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf(&old, &["A generic paragraph remains stable"]);
+    write_pdf(&new, &["A generic paragraph remains stable"]);
+
+    let new_bytes = fs::read(&new).expect("new PDF bytes should be readable");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg(&old)
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta should spawn");
+
+    use std::io::Write as _;
+    child
+        .stdin
+        .take()
+        .expect("stdin should be open")
+        .write_all(&new_bytes)
+        .expect("stdin write should succeed");
+
+    let output = child.wait_with_output().expect("pdfdelta should finish");
+    let from_files = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg(&old)
+        .arg(&new)
+        .output()
+        .expect("pdfdelta should run");
+    assert_eq!(
+        output.status.code(),
+        from_files.status.code(),
+        "{}",
+        stderr(&output)
+    );
+    assert_eq!(stdout(&output), stdout(&from_files));
+}
+
+#[test]
+fn missing_old_input_is_reported_without_waiting_for_stdin() {
+    let directory = TestDirectory::new();
+    let trace = directory.join("trace.json");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg("--native-text-only")
+        .arg("--trace-json")
+        .arg(&trace)
+        .arg(directory.join("missing.pdf"))
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta should spawn");
+
+    // Standard input stays open: a reader of the new side would block here.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("pdfdelta status should be readable")
+        {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("pdfdelta should be killable");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("pdfdelta should finish");
+    assert!(status.is_some(), "pdfdelta waited for standard input");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("missing.pdf"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
+fn untraced_default_command_reports_missing_old_input_without_waiting_for_stdin() {
+    assert_missing_old_fails_without_stdin(&[]);
+}
+
+#[test]
+fn untraced_flow_command_reports_missing_old_input_without_waiting_for_stdin() {
+    assert_missing_old_fails_without_stdin(&["flow"]);
+}
+
+/// Runs `pdfdelta <arguments> MISSING.pdf -` with standard input held open.
+///
+/// A command that reads the new side before reporting the old read failure
+/// blocks here until the watchdog kills it.
+fn assert_missing_old_fails_without_stdin(arguments: &[&str]) {
+    let directory = TestDirectory::new();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(arguments)
+        .arg(directory.join("missing.pdf"))
+        .arg("-")
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta should spawn");
+
+    // Standard input stays open: a reader of the new side would block here.
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .expect("pdfdelta status should be readable")
+        {
+            break Some(status);
+        }
+        if std::time::Instant::now() >= deadline {
+            child.kill().expect("pdfdelta should be killable");
+            break None;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    drop(child.stdin.take());
+    let output = child.wait_with_output().expect("pdfdelta should finish");
+    assert!(status.is_some(), "pdfdelta waited for standard input");
+    assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("missing.pdf"),
+        "{}",
+        stderr(&output)
+    );
+}
+
+#[test]
 fn output_aliasing_with_input_is_rejected() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");
@@ -1700,11 +1923,26 @@ fn default_contract_retains_image_evidence_without_claiming_complete_coverage() 
             .expect("issues")
             .is_empty()
     );
-    // Rendering is available on every platform with a worker, not only Linux.
+    // Page rasters are review context: a plain report does not ask for page
+    // pixels, so no raster is retained even where a renderer worker exists. The
+    // visual channel stays unexamined with an explicit reason.
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     {
-        assert_eq!(report["old"]["rendered_regions"], 1);
-        assert_eq!(report["old"]["issues"][0]["kind"], "unresolved");
+        assert_eq!(report["old"]["rendered_regions"], 0);
+        assert_eq!(report["old"]["rendered_sources"], serde_json::json!([]));
+        let visual = report["old"]["issues"]
+            .as_array()
+            .expect("issues")
+            .iter()
+            .find(|issue| issue["channel"] == "visual")
+            .expect("page visual issue");
+        assert_eq!(visual["kind"], "unresolved");
+        assert!(
+            visual["reason"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("not rendered")),
+            "{visual}"
+        );
         assert_eq!(report["inferred_changes"], 0);
 
         let changed = directory.join("changed-image.pdf");
@@ -4569,11 +4807,14 @@ fn huge_inline_image_page_is_a_resource_limit_not_a_renderer_abort() {
     write_inline_image_pdf(&old);
     write_inline_image_pdf(&new);
 
+    let review = directory.join("review");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
         .arg(&old)
         .arg(&new)
         .arg("--json")
         .arg(&report)
+        .arg("--review")
+        .arg(&review)
         .output()
         .expect("inline-image comparison CLI");
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
@@ -4595,7 +4836,18 @@ fn huge_image_page_is_a_resource_limit_not_a_renderer_abort() {
     let input = directory.join("huge-image.pdf");
     write_huge_image_pdf(&input);
     let report = directory.join("huge-image.json");
-    let output = run_default_engine(&input, &input, &["-q", "-j", path_text(&report)]);
+    let review = directory.join("review");
+    let output = run_default_engine(
+        &input,
+        &input,
+        &[
+            "-q",
+            "-j",
+            path_text(&report),
+            "--review",
+            path_text(&review),
+        ],
+    );
     // The renderer would request a multi-gigabyte buffer for this 1-bit mask.
     // The page must be a typed resource limit, not a SIGABRT/backend failure.
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
@@ -4897,8 +5149,23 @@ fn flow_review_links_changes_formatting_and_verdicts_to_its_json() {
         serde_json::from_slice(&fs::read(&plain).expect("plain report")).expect("JSON");
     let mut reviewed_json: Value =
         serde_json::from_slice(&fs::read(&report).expect("report")).expect("JSON");
-    plain_json["comparison_wall_time_ms"] = Value::Null;
-    reviewed_json["comparison_wall_time_ms"] = Value::Null;
+    // A review bundle publishes page rasters, so it asks for page pixels while a
+    // plain report does not; that page-raster evidence is the only difference.
+    for report in [&mut plain_json, &mut reviewed_json] {
+        report["comparison_wall_time_ms"] = Value::Null;
+        for side in ["old", "new"] {
+            report[side]["rendered_regions"] = Value::Null;
+            report[side]["rendered_sources"] = Value::Null;
+            let issues = report[side]["issues"]
+                .as_array_mut()
+                .expect("report issues are an array");
+            issues.retain(|issue| issue["channel"] != "visual");
+            let inventories = report[side]["inventories"]
+                .as_array_mut()
+                .expect("report inventories are an array");
+            inventories.retain(|inventory| inventory["channel"] != "visual");
+        }
+    }
     assert_eq!(
         plain_json, reviewed_json,
         "export must not alter the report"

@@ -44,14 +44,8 @@ pub(super) fn block_text_view(
                     refs.insert(SourceRef::Native { glyph });
                     backed = true;
                 }
-                TextSourceAtom::SyntheticSpace {
-                    preceding,
-                    following,
-                }
-                | TextSourceAtom::LineBreak {
-                    preceding,
-                    following,
-                } => {
+                TextSourceAtom::SyntheticSpace(pair) | TextSourceAtom::LineBreak(pair) => {
+                    let (preceding, following) = (pair[0], pair[1]);
                     refs.insert(SourceRef::Native { glyph: preceding });
                     refs.insert(SourceRef::Native { glyph: following });
                 }
@@ -206,7 +200,19 @@ impl DocumentGraph {
         evidence_limits: EvidenceLimits,
         graph_limits: GraphLimits,
     ) -> Result<Self> {
-        store.validate(evidence_limits)?;
+        Self::from_native_impl(store, options, evidence_limits, graph_limits, true)
+    }
+
+    pub(super) fn from_native_impl(
+        store: &EvidenceStore,
+        options: PipelineOptions,
+        evidence_limits: EvidenceLimits,
+        graph_limits: GraphLimits,
+        validate_store: bool,
+    ) -> Result<Self> {
+        if validate_store {
+            store.validate(evidence_limits)?;
+        }
         let lines = reconstruct_lines(&store.native, options.line)?;
         let reconstructed = reconstruct_blocks_with_issues(&store.native, &lines, options.block)?;
         let blocks = normalize_blocks(&store.native, &lines, &reconstructed.blocks)?;

@@ -47,7 +47,7 @@ fn table(
             Glyph {
                 id: GlyphId(index as u64),
                 text: DecodedText::Mapped(text.into()),
-                raw_code: vec![index as u8],
+                raw_code: vec![index as u8].into(),
                 page: PageId(0),
                 bbox: Rect {
                     min: Vec2 { x, y },
@@ -319,7 +319,7 @@ fn structural_search_limit_preserves_independent_native_text() {
         let mut glyphs = store.native.items().to_vec();
         let mut independent = glyphs[0].clone();
         independent.id = GlyphId(6);
-        independent.raw_code = vec![6];
+        independent.raw_code = vec![6].into();
         independent.render_order = 100;
         independent.text = DecodedText::Mapped("independent".into());
         independent.bbox.min.y = 150.0;

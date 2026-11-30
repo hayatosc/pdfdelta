@@ -5,9 +5,9 @@ use pdfdelta_core::{
     document::{
         BackendIdentity, Channel, ChannelCoverage, ComparisonContract, CorrespondenceScope,
         DocumentComparisonLimits, DocumentGraph, DocumentView, DocumentViewComparison,
-        EvidenceFailure, EvidenceIssue, EvidenceLimits, EvidenceStore, HierarchyLimits,
-        InterpretationStatus, KeyDomain, MatchingChannels, MatchingLimits, NodeContent, NodeId,
-        TableRefinements, compare_document_views, document_coverage, refine_table_views,
+        EvidenceFailure, EvidenceIssue, EvidenceStore, HierarchyLimits, InterpretationStatus,
+        KeyDomain, MatchingChannels, MatchingLimits, NodeContent, NodeId, TableRefinements,
+        compare_document_views, compare_validated_documents, document_coverage, refine_table_views,
     },
     model::PageId,
     options::PipelineOptions,
@@ -160,51 +160,14 @@ pub(super) struct ImageReport {
     pub comparison: ImageDiff,
 }
 
-pub fn compare(
-    old_input: ComparisonInput<'_>,
-    new_input: ComparisonInput<'_>,
-    pipeline: PipelineOptions,
-    output: ComparisonOptions<'_>,
-    cache_dir: Option<&Path>,
-    options: &EvidenceOptions<'_>,
-) -> Result<
-    (
-        u8,
-        bool,
-        crate::render::RenderCpuReport,
-        crate::image_hashes::ImageCpuReport,
-    ),
-    DiffError,
-> {
-    let started = std::time::Instant::now();
-    let retain_inputs = output.review_dir.is_some() || output.agent_review_dir.is_some();
-    let (old, old_bytes, old_images, old_image_cpu, old_render_cpu) = collect(
-        old_input,
-        cache_dir,
-        options,
-        retain_inputs,
-        output.limit_scale,
-    )?;
-    let (new, new_bytes, new_images, new_image_cpu, new_render_cpu) = collect(
-        new_input,
-        cache_dir,
-        options,
-        retain_inputs,
-        output.limit_scale,
-    )?;
-    let image_diff = match (old_images, new_images) {
-        (Some(old), Some(new)) => {
-            let comparison = compare_images(&old, &new).map_err(DiffError::from)?;
-            Some(ImageReport {
-                old,
-                new,
-                comparison,
-            })
-        }
-        _ => None,
-    };
-    let mut matching_channels = MatchingChannels::from(&options.channels);
-    if options.flow_text.is_some() {
+/// Comparison limits derived only from the selected channels and whether flow
+/// owns the text channel.
+pub(crate) fn comparison_limits(
+    channels: &BTreeSet<Channel>,
+    flow_owns_text: bool,
+) -> DocumentComparisonLimits {
+    let mut matching_channels = MatchingChannels::from(channels);
+    if flow_owns_text {
         matching_channels.text = false;
     }
     // The flow engine owns text whenever it is selected. When text is not a
@@ -213,8 +176,8 @@ pub fn compare(
     // evidence: they are superseded as they are when flow owns the text
     // channel. Without this, a forms- or relations-only run could exit 1 on a
     // text difference the caller did not select.
-    let text_superseded = options.flow_text.is_some() || !options.channels.contains(&Channel::Text);
-    let limits = DocumentComparisonLimits {
+    let text_superseded = flow_owns_text || !channels.contains(&Channel::Text);
+    DocumentComparisonLimits {
         matching: MatchingLimits {
             channels: matching_channels,
             ..MatchingLimits::default()
@@ -228,38 +191,161 @@ pub fn compare(
             ..Default::default()
         },
         ..DocumentComparisonLimits::default()
+    }
+}
+
+pub fn compare(
+    old_input: ComparisonInput<'_>,
+    new_input: ComparisonInput<'_>,
+    pipeline: PipelineOptions,
+    output: ComparisonOptions<'_>,
+    cache_dir: Option<&Path>,
+    options: &EvidenceOptions<'_>,
+    collected: Option<(CollectedEvidence, CollectedEvidence)>,
+) -> Result<
+    (
+        u8,
+        bool,
+        crate::render::RenderCpuReport,
+        crate::image_hashes::ImageCpuReport,
+    ),
+    DiffError,
+> {
+    let started = std::time::Instant::now();
+    let retain_inputs = output.review_dir.is_some() || output.agent_review_dir.is_some();
+    let (old_collected, new_collected) = match collected {
+        Some(pair) => pair,
+        None => (
+            collect(
+                old_input,
+                cache_dir,
+                &options.channels,
+                retain_inputs,
+                output.limit_scale,
+            )?,
+            collect(
+                new_input,
+                cache_dir,
+                &options.channels,
+                retain_inputs,
+                output.limit_scale,
+            )?,
+        ),
     };
-    let mut old_graph = DocumentGraph::from_evidence(&old, pipeline, limits.evidence, limits.graph)
-        .map_err(DiffError::from)?;
-    let mut new_graph = DocumentGraph::from_evidence(&new, pipeline, limits.evidence, limits.graph)
-        .map_err(DiffError::from)?;
-    let table_refinements = if limits.matching.channels.text {
-        refine_table_views(&mut old_graph, &mut new_graph, &old, &new, pipeline, limits)
-            .map_err(DiffError::from)?
-    } else {
-        TableRefinements {
-            old: Vec::new(),
-            new: Vec::new(),
-            exhaustive: true,
+    let (old_store, old_bytes, old_images, old_image_cpu, old_render_cpu) = old_collected;
+    let (new_store, new_bytes, new_images, new_image_cpu, new_render_cpu) = new_collected;
+    let image_diff = match (old_images, new_images) {
+        (Some(old), Some(new)) => {
+            let comparison = compare_images(&old, &new).map_err(DiffError::from)?;
+            Some(ImageReport {
+                old,
+                new,
+                comparison,
+            })
         }
+        _ => None,
     };
-    let mut comparison = compare_document_views(
-        DocumentView {
-            evidence: &old,
-            graph: &old_graph,
-        },
-        DocumentView {
-            evidence: &new,
-            graph: &new_graph,
-        },
-        CorrespondenceScope {
-            old: NodeId(0),
-            new: NodeId(0),
-        },
-        limits,
-        HierarchyLimits::default(),
-    )
-    .map_err(DiffError::from)?;
+    let limits = comparison_limits(&options.channels, options.flow_text.is_some());
+    let graph_span = crate::profile::span("evidence_graphs");
+    // Both graphs are built and retained for the comparison anyway, and each
+    // build spends part of its time in serial layout reconstruction. They only
+    // compute, so two OS threads overlap the serial parts without any child
+    // process or blocking wait.
+    let (old_validated_graph, new_validated_graph) = std::thread::scope(|scope| {
+        let old_graph = scope.spawn(|| {
+            DocumentGraph::from_evidence_owned(old_store, pipeline, limits.evidence, limits.graph)
+        });
+        let new_graph =
+            DocumentGraph::from_evidence_owned(new_store, pipeline, limits.evidence, limits.graph);
+        let old_graph = old_graph
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload))?;
+        Ok::<_, DiffError>((old_graph, new_graph.map_err(DiffError::from)?))
+    })?;
+    drop(graph_span);
+    let compare_span = crate::profile::span("shared_evidence_compare");
+    let (old, old_graph, new, new_graph, table_refinements, mut comparison) =
+        if limits.matching.channels.text {
+            // Refinement mutates both graphs, which drops their proof. It
+            // validates the graphs before and after the mutation, so the
+            // ordinary comparison entry point revalidates once more.
+            let (mut old_graph, old) = old_validated_graph.into_parts();
+            let (mut new_graph, new) = new_validated_graph.into_parts();
+            let refine = crate::profile::span("table_refinement");
+            let table_refinements =
+                refine_table_views(&mut old_graph, &mut new_graph, &old, &new, pipeline, limits)
+                    .map_err(DiffError::from)?;
+            let comparison = compare_document_views(
+                DocumentView {
+                    evidence: &old,
+                    graph: &old_graph,
+                },
+                DocumentView {
+                    evidence: &new,
+                    graph: &new_graph,
+                },
+                CorrespondenceScope {
+                    old: NodeId(0),
+                    new: NodeId(0),
+                },
+                limits,
+                HierarchyLimits::default(),
+            )
+            .map_err(DiffError::from)?;
+            drop(refine);
+            (
+                old,
+                old_graph,
+                new,
+                new_graph,
+                table_refinements,
+                comparison,
+            )
+        } else {
+            let comparison = compare_validated_documents(
+                &old_validated_graph,
+                &new_validated_graph,
+                CorrespondenceScope {
+                    old: NodeId(0),
+                    new: NodeId(0),
+                },
+                limits,
+                HierarchyLimits::default(),
+            )
+            .map_err(DiffError::from)?;
+            let (old_graph, old) = old_validated_graph.into_parts();
+            let (new_graph, new) = new_validated_graph.into_parts();
+            (
+                old,
+                old_graph,
+                new,
+                new_graph,
+                TableRefinements {
+                    old: Vec::new(),
+                    new: Vec::new(),
+                    exhaustive: true,
+                },
+                comparison,
+            )
+        };
+    drop(compare_span);
+    // When no page raster was produced, composited-page visual candidates were
+    // never enumerated. Record that gap instead of leaving the visual search
+    // looking complete just because it saw no visual nodes.
+    if options.channels.contains(&Channel::Visual)
+        && !(store_has_pixel_consumers(retain_inputs, &old)
+            && store_has_pixel_consumers(retain_inputs, &new))
+    {
+        for scope in &mut comparison.scopes {
+            scope.result.visual_search.exhaustive = false;
+            scope.result.retain_unresolved(
+                pdfdelta_core::document::UnresolvedObligation::new(
+                    pdfdelta_core::document::UnresolvedReason::VisualCandidateEnumerationIncomplete,
+                ),
+                "page rasters were not rendered because no requested output compares them; composited-page visual candidates were not enumerated",
+            );
+        }
+    }
     if !table_refinements.exhaustive {
         comparison.retain_relation_unresolved(
             pdfdelta_core::document::UnresolvedObligation::new(
@@ -286,6 +372,7 @@ pub fn compare(
     if options.flow_text.is_some() {
         coverage_channels.remove(&Channel::Text);
     }
+    let coverage_span = crate::profile::span("coverage");
     let mut coverage = document_coverage(
         DocumentView {
             evidence: &old,
@@ -298,6 +385,7 @@ pub fn compare(
         &comparison,
         &coverage_channels,
     );
+    drop(coverage_span);
     if let Some(flow) = options.flow_text {
         let text_complete = flow.text_complete();
         let old_tokens = flow.old_side.stream.tokens.len();
@@ -469,6 +557,7 @@ pub fn compare(
         comparison,
     };
     if let Some(path) = output.json_path {
+        let _json = crate::profile::span("json_report");
         write_output_atomically(path, "document JSON report", |writer| {
             serde_json::to_writer_pretty(writer, &report)
                 .map_err(|error| format!("cannot write document report: {error}"))
@@ -574,6 +663,7 @@ pub fn compare(
         "Document comparison: {}\nTyped changes: {changes}\nInferred changes: {inferred_changes}\nScope content changes (B; non-owning): {scope_content_changes}\nInferred scope changes (C; non-owning): {inferred_scope_changes}\n",
         if complete { "complete" } else { "incomplete" }
     );
+    let _text_report = crate::profile::span("text_report");
     for coverage in &report.coverage {
         use std::fmt::Write as _;
         let _ = writeln!(
@@ -905,7 +995,27 @@ fn bundle_identity(
     }
 }
 
-type CollectedEvidence = (
+/// Decides whether page pixel content has a consumer in this run.
+fn pixel_consumers(retain_input: bool, widgets_sampled: bool) -> crate::render::PixelConsumers {
+    if retain_input || widgets_sampled {
+        crate::render::PixelConsumers::Present
+    } else {
+        crate::render::PixelConsumers::Absent
+    }
+}
+
+/// Whether one store's pages keep page rasters for this run's outputs.
+fn store_has_pixel_consumers(retain_input: bool, store: &EvidenceStore) -> bool {
+    let widgets = store.structured.iter().any(|field| {
+        matches!(
+            &field.value,
+            pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()
+        )
+    });
+    pixel_consumers(retain_input, widgets) == crate::render::PixelConsumers::Present
+}
+
+pub(crate) type CollectedEvidence = (
     EvidenceStore,
     Option<Arc<[u8]>>,
     Option<ImageInventory>,
@@ -913,18 +1023,20 @@ type CollectedEvidence = (
     crate::render::RenderCpuSummary,
 );
 
-fn collect(
+/// Collects one input's shared evidence.
+pub(crate) fn collect(
     input: ComparisonInput<'_>,
     cache_dir: Option<&Path>,
-    options: &EvidenceOptions,
+    channels: &BTreeSet<Channel>,
     retain_input: bool,
     limit_scale: f64,
 ) -> Result<CollectedEvidence, DiffError> {
     let parse_limits = ParseLimits::default();
-    let limits = EvidenceLimits::default();
+    let read_span = crate::profile::span("evidence_read");
     let bytes = read_limited_typed(input.path, parse_limits.max_input_bytes).map_err(|error| {
         input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
     })?;
+    drop(read_span);
     let password = input
         .password_file
         .map(read_password_file_typed)
@@ -932,17 +1044,46 @@ fn collect(
         .map_err(|error| {
             input_read_diff_error(error, "password file bytes", MAX_PASSWORD_FILE_BYTES)
         })?;
-    let (mut store, page_refs) = crate::native_worker::collect(
-        &bytes,
-        password.as_deref(),
-        input.font_identities,
-        cache_dir,
-        &options.channels,
-    )?;
+    let (store, page_refs) = {
+        let _native = crate::profile::span("native_worker_collect");
+        crate::native_worker::collect(
+            &bytes,
+            password.as_deref(),
+            input.font_identities,
+            cache_dir,
+            channels,
+        )?
+    };
+    finish_collected(
+        bytes,
+        store,
+        &page_refs,
+        password.is_some(),
+        channels,
+        retain_input,
+        limit_scale,
+    )
+}
+
+/// Collects the evidence that needs the acquired bytes after native acquisition.
+///
+/// Native acquisition may run in the parent (through its bounded child) or be
+/// produced by a child that prepared the side's flow candidates at the same
+/// time; both paths finish the remaining channels here.
+pub(crate) fn finish_collected(
+    bytes: Arc<[u8]>,
+    mut store: EvidenceStore,
+    page_refs: &[pdfdelta_core::pdf::PageRef],
+    password_supplied: bool,
+    channels: &BTreeSet<Channel>,
+    retain_input: bool,
+    limit_scale: f64,
+) -> Result<CollectedEvidence, DiffError> {
     let mut image_cpu = crate::image_hashes::ImageCpuSummary::default();
-    let mut images = options.channels.contains(&Channel::Visual).then(|| {
+    let mut images = channels.contains(&Channel::Visual).then(|| {
+        let _images = crate::profile::span("image_hashes");
         let (inventory, cpu) =
-            crate::image_hashes::collect(&bytes, &page_refs, password.is_some(), limit_scale);
+            crate::image_hashes::collect(&bytes, page_refs, password_supplied, limit_scale);
         image_cpu = cpu;
         inventory
     });
@@ -958,22 +1099,34 @@ fn collect(
         );
     }
     let mut render_cpu = crate::render::RenderCpuSummary::default();
-    if options.channels.contains(&Channel::Text)
-        || options.channels.contains(&Channel::Visual)
-        || options.channels.contains(&Channel::Presentation)
-        || store.structured.iter().any(|field| matches!(&field.value, pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()))
+    // Page rasters are review context, not compared evidence: nothing in the
+    // report reads their pixels. Only the review bundles that publish them and
+    // the form-widget crop analysis that samples them need pixel content.
+    let widgets_sampled = store.structured.iter().any(|field| {
+        matches!(
+            &field.value,
+            pdfdelta_core::document::StructuredValue::FormField { widgets, .. } if !widgets.is_empty()
+        )
+    });
+    let pixels = pixel_consumers(retain_input, widgets_sampled);
+    if channels.contains(&Channel::Text)
+        || channels.contains(&Channel::Visual)
+        || channels.contains(&Channel::Presentation)
+        || widgets_sampled
     {
+        let _render = crate::profile::span("render_pages");
         render_cpu = crate::render::collect(
             &mut store,
             &bytes,
-            &page_refs,
-            password.is_some(),
+            page_refs,
+            password_supplied,
             limit_scale,
+            pixels,
         );
     }
     crate::widgets::collect(&mut store);
     for channel in [Channel::Presentation] {
-        if options.channels.contains(&channel) {
+        if channels.contains(&channel) {
             for page in &store.pages {
                 store.issues.push(EvidenceIssue {
                     boundary: None,
@@ -987,7 +1140,6 @@ fn collect(
             }
         }
     }
-    store.validate(limits).map_err(DiffError::from)?;
     Ok((
         store,
         retain_input.then_some(bytes),

@@ -513,8 +513,8 @@ mod tests {
     fn formats_glyph_evidence_stably() {
         let glyph = Glyph {
             id: GlyphId(7),
-            text: DecodedText::Mapped("English\nA".to_owned()),
-            raw_code: vec![0x41, 0x0a, 0xff],
+            text: DecodedText::Mapped("English\nA".into()),
+            raw_code: vec![0x41, 0x0a, 0xff].into(),
             page: PageId(2),
             bbox: Rect {
                 min: Vec2 { x: 10.25, y: 20.5 },

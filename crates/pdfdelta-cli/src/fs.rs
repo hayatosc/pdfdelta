@@ -4,7 +4,7 @@ use std::{
     io::{self, BufWriter, Read, Write},
     path::{Path, PathBuf},
     sync::{
-        Arc,
+        Arc, OnceLock,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -19,6 +19,16 @@ use pdfdelta_diff::Error as DiffError;
 pub static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) const MAX_PASSWORD_FILE_BYTES: usize = 4_096;
+
+/// Standard input as the first reader read it, with the read bound it used.
+///
+/// Standard input can be consumed only once, yet one comparison reads each
+/// input from both evidence collection and the flow engine, possibly at the
+/// same time. Every reader shares this one read instead of racing for the
+/// stream or finding it already drained.
+static STDIN_INPUT: OnceLock<(u64, StdinRead)> = OnceLock::new();
+
+type StdinRead = Result<Arc<[u8]>, String>;
 
 #[derive(Debug)]
 pub enum InputReadError {
@@ -81,14 +91,23 @@ pub fn read_limited_typed(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, In
             )
         })?
         .saturating_add(1);
-    let bytes = if path == Path::new("-") {
-        let stdin = io::stdin();
-        let mut reader = stdin.lock().take(read_limit);
-        let mut bytes = Vec::new();
-        reader
-            .read_to_end(&mut bytes)
-            .map_err(|error| InputReadError::Io(format!("cannot read standard input: {error}")))?;
-        bytes
+    let bytes: Arc<[u8]> = if path == Path::new("-") {
+        let (stdin_limit, stdin_bytes) = STDIN_INPUT.get_or_init(|| {
+            let mut bytes = Vec::new();
+            let read = io::stdin()
+                .lock()
+                .take(read_limit)
+                .read_to_end(&mut bytes)
+                .map(|_| Arc::from(bytes))
+                .map_err(|error| format!("cannot read standard input: {error}"));
+            (read_limit, read)
+        });
+        if *stdin_limit != read_limit {
+            return Err(InputReadError::InvalidConfiguration(
+                "standard input was already read under a different size limit".to_owned(),
+            ));
+        }
+        stdin_bytes.clone().map_err(InputReadError::Io)?
     } else {
         let file = File::open(path).map_err(|error| {
             InputReadError::Io(format!("cannot open {}: {error}", path.display()))
@@ -98,7 +117,7 @@ pub fn read_limited_typed(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, In
         reader.read_to_end(&mut bytes).map_err(|error| {
             InputReadError::Io(format!("cannot read {}: {error}", path.display()))
         })?;
-        bytes
+        Arc::from(bytes)
     };
     if bytes.len() > max_bytes {
         let target = if path == Path::new("-") {
@@ -110,7 +129,7 @@ pub fn read_limited_typed(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, In
             message: format!("cannot read {target}: PDF input exceeds the {max_bytes}-byte limit"),
         });
     }
-    Ok(Arc::from(bytes))
+    Ok(bytes)
 }
 
 pub fn read_password_file(path: &Path) -> Result<String, String> {

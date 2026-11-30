@@ -57,7 +57,7 @@ fn tokens(input: &[u8]) -> Vec<Token> {
         .iter()
         .take(MAX_TOKENS)
         .map(|byte| Token {
-            text: char::from(*byte).to_string(),
+            text: char::from(*byte).to_string().into(),
             page: PageId(0),
             bounds: None,
             block: 0,

@@ -15,8 +15,8 @@ fn svg_render_creates_valid_overlay_with_provenance_and_geometry() -> Result<()>
     let glyphs = vec![
         Glyph {
             id: GlyphId(1),
-            text: DecodedText::Mapped("Hello".to_owned()),
-            raw_code: vec![0x48, 0x65, 0x6c, 0x6c, 0x6f],
+            text: DecodedText::Mapped("Hello".into()),
+            raw_code: vec![0x48, 0x65, 0x6c, 0x6c, 0x6f].into(),
             page: PageId(0),
             bbox: Rect {
                 min: Vec2 { x: 72.0, y: 700.0 },
@@ -44,7 +44,7 @@ fn svg_render_creates_valid_overlay_with_provenance_and_geometry() -> Result<()>
                 font_hash: FontProgramHash(vec![0xab, 0xcd, 0xef, 0x01]),
                 glyph_id: 42,
             },
-            raw_code: vec![0x00, 0x2a],
+            raw_code: vec![0x00, 0x2a].into(),
             page: PageId(0),
             bbox: Rect {
                 min: Vec2 { x: 125.0, y: 700.0 },
@@ -99,8 +99,8 @@ fn svg_render_handles_empty_document_and_multipage() -> Result<()> {
     let multipage_glyphs = vec![
         Glyph {
             id: GlyphId(1),
-            text: DecodedText::Mapped("Page 1 text".to_owned()),
-            raw_code: vec![1],
+            text: DecodedText::Mapped("Page 1 text".into()),
+            raw_code: vec![1].into(),
             page: PageId(0),
             bbox: Rect {
                 min: Vec2 { x: 50.0, y: 500.0 },
@@ -124,8 +124,8 @@ fn svg_render_handles_empty_document_and_multipage() -> Result<()> {
         },
         Glyph {
             id: GlyphId(2),
-            text: DecodedText::Mapped("Page 2 rotated".to_owned()),
-            raw_code: vec![2],
+            text: DecodedText::Mapped("Page 2 rotated".into()),
+            raw_code: vec![2].into(),
             page: PageId(1),
             bbox: Rect {
                 min: Vec2 { x: 50.0, y: 500.0 },
@@ -160,8 +160,8 @@ fn svg_render_handles_empty_document_and_multipage() -> Result<()> {
 fn sample_svg_glyph(id: u64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Glyph {
     Glyph {
         id: GlyphId(id),
-        text: DecodedText::Mapped("A".to_owned()),
-        raw_code: vec![65],
+        text: DecodedText::Mapped("A".into()),
+        raw_code: vec![65].into(),
         page: PageId(0),
         bbox: Rect {
             min: Vec2 { x: min_x, y: min_y },
@@ -405,8 +405,8 @@ fn svg_render_escapes_xml_10_forbidden_controls_and_preserves_whitespace() -> Re
     let glyph = Glyph {
         id: GlyphId(1),
         page: PageId(0),
-        text: DecodedText::Mapped(forbidden_and_special_text.to_owned()),
-        raw_code: vec![0x41],
+        text: DecodedText::Mapped(forbidden_and_special_text.into()),
+        raw_code: vec![0x41].into(),
         font_id: FontId(1),
         font_size: 12.0,
         bbox: Rect {

@@ -686,7 +686,7 @@ mod tests {
 
     fn token(page: u32, text: &str, y: f64, line_break: bool) -> Token {
         Token {
-            text: text.to_owned(),
+            text: text.into(),
             page: PageId(page),
             bounds: Some(Rect {
                 min: Vec2 { x: 0.0, y },

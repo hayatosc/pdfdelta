@@ -307,7 +307,7 @@ fn oracle_snapshot(glyphs: Vec<OracleGlyph>) -> Result<PrimitiveExtractionSnapsh
                         limits.max_total_decoded_bytes
                     )));
                 }
-                DecodedText::Mapped(value)
+                DecodedText::Mapped(value.into())
             }
             OracleText::Unmapped {
                 font_identity_sha256,

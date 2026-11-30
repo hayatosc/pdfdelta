@@ -244,8 +244,8 @@ fn positioned_line(id: u64, glyphs: Vec<GlyphId>, width: f64, baseline_y: f64) -
 fn positioned_glyph(id: u64, text: &str, x: f64, baseline_y: f64) -> Glyph {
     Glyph {
         id: GlyphId(id),
-        raw_code: text.as_bytes().to_vec(),
-        text: DecodedText::Mapped(text.to_owned()),
+        raw_code: text.as_bytes().to_vec().into(),
+        text: DecodedText::Mapped(text.into()),
         page: PageId(0),
         bbox: Rect {
             min: Vec2 { x, y: baseline_y },

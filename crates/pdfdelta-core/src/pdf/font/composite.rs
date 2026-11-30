@@ -980,7 +980,7 @@ mod tests {
         );
         assert_eq!(glyphs[0].mapping, mapped("A"));
         assert_eq!(glyphs[1].mapping, mapped("富"));
-        assert_eq!(glyphs[2].raw_code, [0xd8, 0x84, 0xdf, 0x50]);
+        assert_eq!(glyphs[2].raw_code.as_slice(), [0xd8, 0x84, 0xdf, 0x50]);
         assert_eq!(glyphs[2].mapping, mapped("\u{31350}"));
         Ok(())
     }
@@ -994,7 +994,7 @@ mod tests {
             .decode(&[0x82, 0xa6, 0, 0, 0, 0x5c], 3, 100)?;
         assert_eq!(glyphs[0].mapping, mapped("芦\u{e0100}"));
         assert_eq!(glyphs[0].glyph_id, 1142);
-        assert_eq!(glyphs[1].raw_code, [0, 0]);
+        assert_eq!(glyphs[1].raw_code.as_slice(), [0, 0]);
         assert_eq!(glyphs[1].glyph_id, 1);
         assert_eq!(glyphs[1].mapping, UnicodeMapping::Unmapped);
         assert_eq!(glyphs[2].glyph_id, 97);
@@ -1372,7 +1372,7 @@ mod tests {
 
         assert_eq!(loaded.decoded_font_bytes, ENCODING.len() + TO_UNICODE.len());
         assert_eq!(loaded.decoder.writing_mode(), WritingMode::Horizontal);
-        assert_eq!(glyphs[0].raw_code, [1]);
+        assert_eq!(glyphs[0].raw_code.as_slice(), [1]);
         assert_eq!(glyphs[0].glyph_id, 1);
         assert_eq!(glyphs[0].mapping, mapped("A"));
         assert_eq!(glyphs[1].mapping, mapped("B"));
@@ -1427,12 +1427,12 @@ mod tests {
                     .decoder
                     .decode(&[0x00, 0x01, 0x00, 0x02, 0x00, 0x03], 3, usize::MAX)?;
 
-            assert_eq!(glyphs[0].raw_code, [0x00, 0x01]);
+            assert_eq!(glyphs[0].raw_code.as_slice(), [0x00, 0x01]);
             assert_eq!(glyphs[0].mapping, mapped("A"));
-            assert_eq!(glyphs[1].raw_code, [0x00, 0x02]);
+            assert_eq!(glyphs[1].raw_code.as_slice(), [0x00, 0x02]);
             assert_eq!(glyphs[1].glyph_id, 2);
             assert_eq!(glyphs[1].mapping, UnicodeMapping::Unmapped);
-            assert_eq!(glyphs[2].raw_code, [0x00, 0x03]);
+            assert_eq!(glyphs[2].raw_code.as_slice(), [0x00, 0x03]);
             assert_eq!(glyphs[2].glyph_id, 3);
             assert_eq!(glyphs[2].mapping, UnicodeMapping::Unmapped);
         }
@@ -1479,7 +1479,7 @@ mod tests {
         assert!(loaded.identity_source.is_none());
         assert_eq!(loaded.decoded_font_bytes, 0);
         assert_eq!(loaded.decoder.cmap_entry_count(), 0);
-        assert_eq!(glyph.raw_code, [0x12, 0x34]);
+        assert_eq!(glyph.raw_code.as_slice(), [0x12, 0x34]);
         assert_eq!(glyph.glyph_id, 0x1234);
         assert_eq!(glyph.mapping, UnicodeMapping::Unmapped);
         Ok(())
@@ -1515,10 +1515,10 @@ mod tests {
         assert!(loaded.identity_source.is_some());
         assert_eq!(loaded.decoded_font_bytes, 0);
         assert_eq!(loaded.decoder.cmap_entry_count(), 0);
-        assert_eq!(glyphs[0].raw_code, [0x12, 0x34]);
+        assert_eq!(glyphs[0].raw_code.as_slice(), [0x12, 0x34]);
         assert_eq!(glyphs[0].glyph_id, 0x1234);
         assert_eq!(glyphs[0].mapping, UnicodeMapping::Unmapped);
-        assert_eq!(glyphs[1].raw_code, [0xAB, 0xCD]);
+        assert_eq!(glyphs[1].raw_code.as_slice(), [0xAB, 0xCD]);
         assert_eq!(glyphs[1].glyph_id, 0xABCD);
         assert_eq!(glyphs[1].mapping, UnicodeMapping::Unmapped);
         Ok(())

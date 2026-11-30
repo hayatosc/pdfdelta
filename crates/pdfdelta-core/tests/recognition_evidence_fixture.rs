@@ -474,7 +474,7 @@ fn overlapping_recognition_creates_pairwise_conflicts_without_merging_native_own
                 Glyph {
                     id: GlyphId(u64::from(index)),
                     text: DecodedText::Mapped("A".into()),
-                    raw_code: vec![65],
+                    raw_code: vec![65].into(),
                     page: PageId(0),
                     bbox: Rect {
                         min: Vec2 { x, y: 12.0 },

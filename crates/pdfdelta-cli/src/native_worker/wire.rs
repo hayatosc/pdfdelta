@@ -28,7 +28,7 @@ use serde::{Deserialize, Serialize};
 
 // A version change is required when reordering positional fields. This format
 // is internal to one executable; public reports retain their named fields.
-const VERSION: u8 = 10;
+const VERSION: u8 = 11;
 const MAX_ATOMS: usize = 4096;
 
 type GlyphAtom = (DecodedText, Vec<u8>);
@@ -68,6 +68,8 @@ pub(super) struct Acquisition {
     version: u8,
     store: Store,
     page_refs: Vec<ObjectRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    flow_note: Option<String>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -408,7 +410,7 @@ impl CompactGlyph {
         };
         Self(
             id,
-            atoms.encode((text, raw_code)),
+            atoms.encode((text, raw_code.to_vec())),
             [bbox.min.x, bbox.max.x],
             (baseline.x.to_bits() != bbox.min.x.to_bits()).then_some(baseline.x),
             render_order,
@@ -446,7 +448,7 @@ impl CompactGlyph {
         Glyph {
             id,
             text,
-            raw_code,
+            raw_code: raw_code.into(),
             page,
             bbox: Rect {
                 min: Vec2 {
@@ -517,6 +519,7 @@ impl Acquisition {
                 issues,
             },
             page_refs: value.page_refs,
+            flow_note: value.flow_note,
         })
     }
 }
@@ -556,6 +559,7 @@ impl Acquisition {
                 issues,
             },
             page_refs: self.page_refs,
+            flow_note: self.flow_note,
         })
     }
 }
@@ -753,7 +757,7 @@ mod tests {
         let mut atoms = Atoms::default();
         for index in 0..MAX_ATOMS {
             assert!(matches!(
-                atoms.encode((DecodedText::Mapped(index.to_string()), vec![255])),
+                atoms.encode((DecodedText::Mapped(index.to_string().into()), vec![255])),
                 Atom::Shared(value) if usize::from(value) == index
             ));
         }
@@ -769,7 +773,10 @@ mod tests {
         let table = atoms.finish();
         assert_eq!(table.len(), MAX_ATOMS);
         for (index, atom) in table.iter().enumerate() {
-            assert_eq!(*atom, (DecodedText::Mapped(index.to_string()), vec![255]));
+            assert_eq!(
+                *atom,
+                (DecodedText::Mapped(index.to_string().into()), vec![255])
+            );
         }
     }
 

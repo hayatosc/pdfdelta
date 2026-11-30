@@ -268,7 +268,7 @@ fn render_glyph_svg<W: Write>(
     let class_attr = class_names.join(" ");
 
     let text_display = match &glyph.text {
-        DecodedText::Mapped(text) => text.clone(),
+        DecodedText::Mapped(text) => text.to_string(),
         DecodedText::Unmapped {
             font_hash,
             glyph_id,

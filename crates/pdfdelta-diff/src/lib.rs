@@ -35,7 +35,7 @@ pub mod verify;
 
 use std::{
     collections::{HashMap, HashSet},
-    rc::Rc,
+    sync::Arc,
 };
 
 mod furniture;
@@ -58,8 +58,9 @@ pub use assess::{
 pub use error::{Error, ErrorClass, Limit};
 pub use order::{
     ORDER_AGREEMENT_MIN, ORDER_COHERENCE_MIN, OrderCandidates, OrderKind, OrderPair,
-    PageOrderEvidence, PaintIdentity, candidates, candidates_owned, candidates_owned_with_sources,
-    candidates_with_sources, order_from_candidates, order_pair,
+    PageOrderEvidence, PaintIdentity, SideCandidates, candidates, candidates_owned,
+    candidates_owned_with_sources, candidates_partial, candidates_with_sources,
+    order_from_candidates, order_pair, order_pair_partial,
 };
 pub use script::{Change, build_script};
 pub use verify::{VerifyError, verify};
@@ -72,7 +73,7 @@ pub struct Token {
     /// For mapped text this is the exact canonical scalar sequence. For an
     /// unmapped glyph it is an encoded identity (see [`tokens`]) so that
     /// identity equality is text equality.
-    pub text: String,
+    pub text: compact_str::CompactString,
     /// Page the token's first source glyph was painted on.
     pub page: PageId,
     /// Union of the source glyph bounding boxes, when any source glyph is known.
@@ -533,7 +534,7 @@ fn emit_fallback_tokens(glyph: &Glyph, block: usize, out: &mut Vec<(Token, Glyph
     let mut push = |text: String, uncertain: bool| {
         out.push((
             Token {
-                text,
+                text: text.into(),
                 page: glyph.page,
                 bounds: Some(glyph.bbox),
                 block,
@@ -606,7 +607,7 @@ pub fn intern_tokens(old: &[Token], new: &[Token]) -> (Vec<u32>, Vec<u32>) {
 }
 
 /// Equal pairs of one alignment, strictly increasing on both sides.
-type Spine = Rc<Vec<(usize, usize)>>;
+type Spine = Arc<Vec<(usize, usize)>>;
 
 /// One promoted-pair set used as an alignment key.
 type PromotedSet = Vec<(usize, usize)>;
@@ -652,7 +653,7 @@ const CONTENTS_RULE: script::MoveRule = script::MoveRule {
 /// promoted pairs, so one result serves every later request with that key.
 struct AlignmentCache {
     entries: HashMap<(AlignmentStrategy, PromotedSet), Spine>,
-    refined: HashMap<(AlignmentStrategy, PromotedSet), Rc<RefinedScript>>,
+    refined: HashMap<(AlignmentStrategy, PromotedSet), Arc<RefinedScript>>,
     segments: align::SegmentCache,
 }
 
@@ -682,7 +683,7 @@ impl AlignmentCache {
     ) -> Spine {
         let key = (strategy, promoted.to_vec());
         if let Some(cached) = self.entries.get(&key) {
-            return Rc::clone(cached);
+            return Arc::clone(cached);
         }
         let DiffStreams {
             old_ids,
@@ -708,8 +709,8 @@ impl AlignmentCache {
                 &mut self.segments,
             ),
         };
-        let aligned = Rc::new(aligned);
-        self.entries.insert(key, Rc::clone(&aligned));
+        let aligned = Arc::new(aligned);
+        self.entries.insert(key, Arc::clone(&aligned));
         aligned
     }
 
@@ -723,7 +724,7 @@ impl AlignmentCache {
         promoted: &[(usize, usize)],
         spine: &Spine,
         streams: &DiffStreams<'_>,
-    ) -> Rc<RefinedScript> {
+    ) -> Arc<RefinedScript> {
         let DiffStreams {
             old,
             new,
@@ -733,12 +734,12 @@ impl AlignmentCache {
         } = *streams;
         let key = (strategy, promoted.to_vec());
         if let Some(cached) = self.refined.get(&key) {
-            return Rc::clone(cached);
+            return Arc::clone(cached);
         }
-        let spine = Rc::new(refine_residual_gaps(spine, old_ids, new_ids));
+        let spine = Arc::new(refine_residual_gaps(spine, old_ids, new_ids));
         let base = script::build_script_base(old, new, &spine);
-        let refined = Rc::new(RefinedScript { spine, base });
-        self.refined.insert(key, Rc::clone(&refined));
+        let refined = Arc::new(RefinedScript { spine, base });
+        self.refined.insert(key, Arc::clone(&refined));
         refined
     }
 
@@ -770,12 +771,12 @@ impl Selection {
         changes: Vec<Change>,
     ) {
         if let Some((previous_spine, previous_changes)) = &self.considered
-            && Rc::ptr_eq(previous_spine, &spine)
+            && Arc::ptr_eq(previous_spine, &spine)
             && *previous_changes == changes
         {
             return;
         }
-        self.considered = Some((Rc::clone(&spine), changes.clone()));
+        self.considered = Some((Arc::clone(&spine), changes.clone()));
         self.consider(streams, strategy, rule_rank, spine, changes);
     }
 
@@ -805,7 +806,7 @@ impl Selection {
                 count,
                 rule_rank,
                 strategy,
-                spine: Rc::new(spine),
+                spine: Arc::new(spine),
                 changes,
             });
         }
@@ -856,9 +857,13 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
     // highest rule rank, because that is the variant the full evaluation would
     // have preferred at equal changed-token counts.
     let dot_leaders = script::DotLeaderCache::new(old, new);
-    let mut cache = AlignmentCache::new();
-    let mut selection = Selection::default();
-    for strategy in [AlignmentStrategy::Information, AlignmentStrategy::Runs] {
+    // Each strategy keeps its own alignment cache and is independent of the
+    // other, so the two run on separate OS threads. Their recorded variants are
+    // merged in the original strategy order, which keeps the tie-breaking
+    // identical to a sequential evaluation.
+    let evaluate = |strategy: AlignmentStrategy| {
+        let mut cache = AlignmentCache::new();
+        let mut records = Vec::new();
         let (baseline_spine, baseline_changes, baseline_candidates) = diff_once(
             &streams,
             strategy,
@@ -869,9 +874,9 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
             &dot_leaders,
         );
         if !baseline_candidates {
-            selection.record(&streams, strategy, 2, baseline_spine, baseline_changes);
+            records.push((2, baseline_spine, baseline_changes));
             cache.release(strategy);
-            continue;
+            return records;
         }
         let (information_spine, information_changes, _) = diff_once(
             &streams,
@@ -894,26 +899,36 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
             );
             (spine, changes)
         } else {
-            (Rc::clone(&information_spine), information_changes.clone())
+            (Arc::clone(&information_spine), information_changes.clone())
         };
         // Record every rule with its own rank. When two rules produce the same
         // script the higher rank already dominates the lower one, so the extra
         // entry changes neither the selected script nor the tie-breaking.
-        selection.record(&streams, strategy, 2, richer_spine, richer_changes);
-        selection.record(
-            &streams,
-            strategy,
-            1,
-            information_spine,
-            information_changes,
-        );
-        selection.record(&streams, strategy, 0, baseline_spine, baseline_changes);
+        records.push((2, richer_spine, richer_changes));
+        records.push((1, information_spine, information_changes));
+        records.push((0, baseline_spine, baseline_changes));
         cache.release(strategy);
+        records
+    };
+    let strategies = [AlignmentStrategy::Information, AlignmentStrategy::Runs];
+    let evaluated = std::thread::scope(|scope| {
+        let first = scope.spawn(|| evaluate(AlignmentStrategy::Information));
+        let second = evaluate(AlignmentStrategy::Runs);
+        let first = first
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        [first, second]
+    });
+    let mut selection = Selection::default();
+    for (strategy, records) in strategies.into_iter().zip(evaluated) {
+        for (rank, spine, changes) in records {
+            selection.record(&streams, strategy, rank, spine, changes);
+        }
     }
     let best = selection
         .best
         .expect("at least one diff variant was evaluated");
-    let spine = Rc::try_unwrap(best.spine).unwrap_or_else(|shared| (*shared).clone());
+    let spine = Arc::try_unwrap(best.spine).unwrap_or_else(|shared| (*shared).clone());
     let mut changes = best.changes;
     reclassify_reading_order(&streams, &mut changes);
     verify(old, new, &changes)?;
@@ -1043,7 +1058,7 @@ fn diff_once(
                 script::script_from_base(&context, &refined.base, rule).0
             };
             return (
-                Rc::clone(&refined.spine),
+                Arc::clone(&refined.spine),
                 changes,
                 first_round_candidates.unwrap_or(false),
             );
@@ -1055,7 +1070,7 @@ fn diff_once(
             let refined = cache.refine(strategy, &promoted, &spine, streams);
             let changes = script::script_from_base(&context, &refined.base, rule).0;
             return (
-                Rc::clone(&refined.spine),
+                Arc::clone(&refined.spine),
                 changes,
                 first_round_candidates.unwrap_or(false),
             );
@@ -2039,12 +2054,20 @@ impl<'a> GlyphLookup<'a> {
     /// such documents before any token lookup happens.
     pub(crate) fn new(document: &'a Document<Glyph>) -> Self {
         let items = document.items();
-        let len = items.len() as u64;
-        if items.iter().all(|glyph| glyph.id.0 < len) {
-            let mut direct = vec![None; items.len()];
+        let width = items
+            .iter()
+            .map(|glyph| glyph.id.0)
+            .max()
+            .and_then(|max_id| {
+                let width = usize::try_from(max_id.checked_add(1)?).ok()?;
+                (width <= items.len().saturating_mul(2).max(1024)).then_some(width)
+            });
+        if let Some(width) = width {
+            let mut direct = vec![None; width];
             let mut unique = true;
             for glyph in items {
-                let slot = usize::try_from(glyph.id.0).expect("validated against len above");
+                let slot = usize::try_from(glyph.id.0)
+                    .expect("direct table width was derived from this id");
                 if direct[slot].replace(glyph).is_some() {
                     unique = false;
                     break;
@@ -2180,7 +2203,7 @@ pub(crate) fn block_tokens(
                     collect_source_glyphs(source, &mut glyph_sources);
                 }
                 out.push(Token {
-                    text: unmapped_token_text(font_hash, *glyph_id),
+                    text: unmapped_token_text(font_hash, *glyph_id).into(),
                     page: source_page(source, glyphs).unwrap_or(fallback_page),
                     bounds: source_bounds(source, glyphs),
                     block: block_index,
@@ -2237,7 +2260,7 @@ pub(crate) fn block_tokens(
                     }
                 }
                 out.push(Token {
-                    text: token_text,
+                    text: token_text.into(),
                     page: page.unwrap_or(fallback_page),
                     bounds,
                     block: block_index,
@@ -2297,8 +2320,8 @@ fn token_raw_text(
 fn source_position(source: &TextSource, glyphs: &GlyphLookup<'_>) -> Option<PositionSignature> {
     let glyph_id = source.atoms.first().map(|atom| match atom {
         pdfdelta_core::normalize::TextSourceAtom::Glyph(glyph) => *glyph,
-        pdfdelta_core::normalize::TextSourceAtom::SyntheticSpace { preceding, .. }
-        | pdfdelta_core::normalize::TextSourceAtom::LineBreak { preceding, .. } => *preceding,
+        pdfdelta_core::normalize::TextSourceAtom::SyntheticSpace(pair)
+        | pdfdelta_core::normalize::TextSourceAtom::LineBreak(pair) => pair[0],
     })?;
     let glyph = glyphs.get(glyph_id)?;
     PositionSignature::new(glyph.baseline, glyph.direction)
@@ -2450,8 +2473,8 @@ pub(crate) mod tests {
         Glyph {
             id: GlyphId(id),
             raw_code: match &text {
-                DecodedText::Mapped(mapped) => mapped.as_bytes().to_vec(),
-                DecodedText::Unmapped { glyph_id, .. } => glyph_id.to_be_bytes().to_vec(),
+                DecodedText::Mapped(mapped) => mapped.as_bytes().to_vec().into(),
+                DecodedText::Unmapped { glyph_id, .. } => glyph_id.to_be_bytes().to_vec().into(),
             },
             text,
             page: PageId(page),
@@ -2494,7 +2517,7 @@ pub(crate) mod tests {
                 if character != ' ' {
                     glyphs.push(glyph(
                         id,
-                        DecodedText::Mapped(character.to_string()),
+                        DecodedText::Mapped(character.to_string().into()),
                         page,
                         x,
                         y,
@@ -2519,7 +2542,7 @@ pub(crate) mod tests {
             for character in text.chars() {
                 glyphs.push(glyph(
                     id,
-                    DecodedText::Mapped(character.to_string()),
+                    DecodedText::Mapped(character.to_string().into()),
                     page,
                     x,
                     y,
@@ -2547,7 +2570,7 @@ pub(crate) mod tests {
                 if character != ' ' {
                     glyphs.push(glyph(
                         id,
-                        DecodedText::Mapped(character.to_string()),
+                        DecodedText::Mapped(character.to_string().into()),
                         page,
                         x,
                         y,
@@ -2957,7 +2980,7 @@ pub(crate) mod tests {
 
     fn line_token(text: &str, page: u32, y: f64) -> Token {
         Token {
-            text: text.to_owned(),
+            text: text.into(),
             page: PageId(page),
             bounds: Some(Rect {
                 min: Vec2 { x: 0.0, y },
@@ -3153,7 +3176,7 @@ pub(crate) mod tests {
             .iter()
             .enumerate()
             .map(|(index, word)| Token {
-                text: word.clone(),
+                text: word.clone().into(),
                 page: PageId(0),
                 bounds: None,
                 block: index / 8,
@@ -3493,7 +3516,7 @@ pub(crate) mod tests {
     #[test]
     fn fallback_tokens_are_appended_to_their_page_in_content_order() {
         let token = |text: &str, page: u32| Token {
-            text: text.to_owned(),
+            text: text.into(),
             page: PageId(page),
             bounds: None,
             block: 0,
@@ -3534,7 +3557,7 @@ pub(crate) mod tests {
         let old = token_stream(&words);
         let mut new = old.clone();
         for index in (0..count).step_by(97) {
-            new[index].text = format!("edit{index}");
+            new[index].text = format!("edit{index}").into();
         }
         let started = Instant::now();
         let diff = diff(&old, &new).expect("verified diff");

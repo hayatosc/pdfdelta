@@ -8,6 +8,7 @@ use clap::{CommandFactory, Parser};
 use pdfdelta_diff::Error as DiffError;
 
 mod agent_review;
+mod allocator;
 mod args;
 mod compare;
 mod evidence_compare;
@@ -24,6 +25,8 @@ mod fs;
 mod image_hashes;
 mod inspect;
 mod native_worker;
+mod prepared;
+mod profile;
 mod render;
 mod review;
 mod text_envelope;
@@ -34,6 +37,14 @@ mod worker_allocator;
 #[cfg(target_os = "macos")]
 #[global_allocator]
 static WORKER_ALLOCATOR: worker_allocator::WorkerAllocator = worker_allocator::WorkerAllocator;
+
+/// Allocation-heavy normalization and matching run on several threads at once;
+/// mimalloc recycles those short-lived blocks across threads without per-arena
+/// contention. macOS keeps its counting allocator, which enforces the worker
+/// memory ceiling there.
+#[cfg(not(target_os = "macos"))]
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use crate::{
     args::{Cli, Command, CompareCommand, Engine, resolve_color},
@@ -98,58 +109,22 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
     }
 }
 
-/// Restarts the comparison with a single glibc malloc arena.
-///
-/// A multi-million-glyph flow comparison keeps both sides' reading-order
-/// candidates alive while the second side is extracted. glibc retains the
-/// first side's freed extraction buffers in per-thread arenas, so with several
-/// arenas the second extraction can exceed a bounded process memory budget
-/// even though the buffers are no longer in use. A single arena lets the
-/// allocator reuse those pages.
-///
-/// The restart happens after argument parsing but before any comparison work,
-/// keeps the same arguments and standard streams, and only sets an
-/// environment variable for this invocation. The default engine and an
-/// explicit `--engine flow` both qualify; a removed proof selection and other
-/// subcommands are never restarted. An explicit `MALLOC_ARENA_MAX` is never
-/// overridden, and platforms without the glibc arena setting run unchanged.
-#[cfg(unix)]
-fn restart_flow_with_bounded_allocator_arenas(cli: &Cli) {
-    use std::os::unix::process::CommandExt;
-
-    if std::env::var_os("MALLOC_ARENA_MAX").is_some() {
-        return;
-    }
-    let uses_flow = match &cli.command {
-        Some(Command::Flow { .. }) => true,
-        Some(_) => false,
-        None => cli.engine != Some(Engine::Proof),
-    };
-    if !uses_flow {
-        return;
-    }
-    let Ok(executable) = std::env::current_exe() else {
-        return;
-    };
-    let error = std::process::Command::new(executable)
-        .args(std::env::args_os().skip(1))
-        .env("MALLOC_ARENA_MAX", "1")
-        .exec();
-    eprintln!("pdfdelta: could not restart flow with bounded allocator arenas: {error}");
-}
-
-/// Leaves the allocator configuration unchanged on non-Unix platforms.
-#[cfg(not(unix))]
-fn restart_flow_with_bounded_allocator_arenas(_cli: &Cli) {}
-
 /// Explains that the proof engine was removed and names its replacements.
 const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
 
 fn main() -> ExitCode {
+    allocator::configure();
     let cli = Cli::parse();
-    restart_flow_with_bounded_allocator_arenas(&cli);
-    let stderr = io::stderr();
-    let mut stderr = stderr.lock();
+    // Hidden worker modes exist only to serve one bounded request; their
+    // stderr is usually discarded, so timing them would add noise (or, for a
+    // worker whose stderr is inherited, unrelated lines) without a reader.
+    let _total = (!cli.command.as_ref().is_some_and(Command::is_worker))
+        .then(|| profile::span("process_total"));
+    // Each diagnostic takes the stderr lock for its own write and releases
+    // it. Holding the guard for the lifetime of the command would block every
+    // worker thread that writes a diagnostic while this thread waits to join
+    // it, which deadlocks: the lock is only re-entrant for this thread.
+    let mut stderr = io::stderr();
     if cli.engine == Some(Engine::Proof) {
         report_fatal_error(&mut stderr, PROOF_ENGINE_REMOVED);
         return ExitCode::from(ExitStatus::ExecutionError.code());
@@ -373,49 +348,170 @@ fn main() -> ExitCode {
                         .trace_json
                         .as_deref()
                         .map(|_| crate::flow_trace::FlowTrace::new(old, new, cli.limit_scale));
-                    let flow = if channels.contains(&pdfdelta_core::document::Channel::Text) {
-                        match flow_cmd::compare_flow(
-                            old,
-                            new,
-                            &flow_cmd::FlowComparisonOptions {
-                                limit_scale: cli.limit_scale,
-                                // The agent bundle cites exact glyph sources
-                                // and publishes the input bytes; the HTML
-                                // bundle publishes the bytes but reads
-                                // geometry from tokens. A full report needs
-                                // the glyph records themselves.
-                                retain_sources: cli.agent_review.is_some(),
-                                retain_source_glyphs: false,
-                                retain_input: cli.review.is_some() || cli.agent_review.is_some(),
-                                old_password: old_password.as_deref(),
-                                new_password: new_password.as_deref(),
-                                old_font_identities: &old_fonts,
-                                new_font_identities: &new_fonts,
-                                cache: cache.as_ref(),
-                            },
-                            flow_trace.as_mut(),
-                        ) {
-                            Ok(flow) => Some(flow),
-                            Err(error) => {
-                                if let Some(trace) = flow_trace.as_mut() {
-                                    trace.finish(2, false, true);
-                                    crate::flow_trace::write_atomically(
-                                        cli.trace_json.as_deref().expect("trace exists"),
-                                        trace,
-                                    )?;
+                    let flow_span = profile::span("main_flow_comparison");
+                    // Shared-evidence collection and the flow text engine are
+                    // independent, and the collection spends most of its time
+                    // waiting for bounded child processes while the flow engine
+                    // is CPU-bound in this process. Both run on separate OS
+                    // threads; only the collection thread starts children, so
+                    // process creation stays single-source.
+                    // The flow peak and the evidence-collection peak have
+                    // separate budgets: large inputs may still prepare both
+                    // flow sides at once, but collect evidence afterwards so
+                    // the stores and worker child do not overlap the flow
+                    // documents.
+                    let preparation = channels
+                        .contains(&pdfdelta_core::document::Channel::Text)
+                        .then(|| {
+                            flow_cmd::PreparationEstimate::measure(
+                                std::path::Path::new(old),
+                                std::path::Path::new(new),
+                            )
+                        });
+                    let serial_sides = preparation
+                        .as_ref()
+                        .is_some_and(flow_cmd::PreparationEstimate::needs_serial_sides);
+                    // A per-side child holds its own extraction, candidates, and
+                    // evidence, so the pair budget differs from the in-process
+                    // flow budget.
+                    let serial_prepared_sides = preparation
+                        .as_ref()
+                        .is_some_and(flow_cmd::PreparationEstimate::needs_serial_prepared_sides);
+                    let collect_together = channels
+                        .contains(&pdfdelta_core::document::Channel::Text)
+                        && !preparation
+                            .as_ref()
+                            .is_some_and(flow_cmd::PreparationEstimate::needs_serial_collection);
+                    // One bounded child per side extracts once for both products:
+                    // the reading-order candidates the text channel needs and the
+                    // native evidence every channel reads. The parent then holds
+                    // only the compact candidates and the evidence stores, never a
+                    // raw extraction.
+                    let prepared_pair =
+                        prepared::eligible(&command, &channels, flow_trace.is_some())
+                            .then(|| {
+                                prepared::prepare_pair(
+                                    std::path::Path::new(old),
+                                    std::path::Path::new(new),
+                                    &command,
+                                    &channels,
+                                    serial_prepared_sides,
+                                )
+                            })
+                            .transpose()?
+                            .flatten();
+                    let (prepared_flow, prepared_evidence) = match prepared_pair {
+                        Some((mut old_side, mut new_side)) => {
+                            // Order selection reads one candidate state per side, so
+                            // a side whose child could not build candidates prepares
+                            // both flow sides in process instead.
+                            let flow = match (old_side.flow.take(), new_side.flow.take()) {
+                                (Some(old_flow), Some(new_flow)) => {
+                                    Some(flow_cmd::FlowSides::cached(old_flow, new_flow))
                                 }
-                                return Err(error);
-                            }
+                                _ => None,
+                            };
+                            (flow, Some((old_side, new_side)))
                         }
-                    } else {
-                        None
+                        None => (None, None),
                     };
+                    // Prepared evidence no longer waits for a native worker child,
+                    // so the image and render channels can always overlap the flow
+                    // phase; the in-process path keeps its memory gate.
+                    let overlap_collection = prepared_evidence.is_some() || collect_together;
+                    let (flow, collected) = std::thread::scope(|scope| {
+                        let collection = overlap_collection.then(|| {
+                            let channels = &channels;
+                            scope.spawn(move || match prepared_evidence {
+                                Some((old_side, new_side)) => {
+                                    prepared::finish_evidence(old_side, new_side, channels)
+                                }
+                                None => compare::collect_evidence(command, channels),
+                            })
+                        });
+                        let flow = if channels.contains(&pdfdelta_core::document::Channel::Text) {
+                            let prepared_flow = prepared_flow.map(|sides| {
+                                flow_cmd::compare_prepared(
+                                    sides,
+                                    &flow_cmd::FlowComparisonOptions {
+                                        limit_scale: cli.limit_scale,
+                                        prepare_sides_parallel: !serial_sides,
+                                        retain_sources: false,
+                                        retain_source_glyphs: false,
+                                        retain_input: false,
+                                        old_password: None,
+                                        new_password: None,
+                                        old_font_identities: &old_fonts,
+                                        new_font_identities: &new_fonts,
+                                        cache: None,
+                                    },
+                                    flow_trace.as_mut(),
+                                )
+                            });
+                            let result = match prepared_flow {
+                                Some(result) => result,
+                                None => flow_cmd::compare_flow(
+                                    old,
+                                    new,
+                                    &flow_cmd::FlowComparisonOptions {
+                                        limit_scale: cli.limit_scale,
+                                        prepare_sides_parallel: !serial_sides,
+                                        // The agent bundle cites exact glyph sources
+                                        // and publishes the input bytes; the HTML
+                                        // bundle publishes the bytes but reads
+                                        // geometry from tokens. A full report needs
+                                        // the glyph records themselves.
+                                        retain_sources: cli.agent_review.is_some(),
+                                        retain_source_glyphs: false,
+                                        retain_input: cli.review.is_some()
+                                            || cli.agent_review.is_some(),
+                                        old_password: old_password.as_deref(),
+                                        new_password: new_password.as_deref(),
+                                        old_font_identities: &old_fonts,
+                                        new_font_identities: &new_fonts,
+                                        cache: cache.as_ref(),
+                                    },
+                                    flow_trace.as_mut(),
+                                ),
+                            };
+                            match result {
+                                Ok(flow) => Some(flow),
+                                Err(error) => {
+                                    if let Some(trace) = flow_trace.as_mut() {
+                                        trace.finish(2, false, true);
+                                        crate::flow_trace::write_atomically(
+                                            cli.trace_json.as_deref().expect("trace exists"),
+                                            trace,
+                                        )?;
+                                    }
+                                    return Err(error);
+                                }
+                            }
+                        } else {
+                            None
+                        };
+                        let collected =
+                            match collection {
+                                Some(handle) => Some(handle.join().unwrap_or_else(|payload| {
+                                    std::panic::resume_unwind(payload)
+                                })?),
+                                None => None,
+                            };
+                        Ok::<_, DiffError>((flow, collected))
+                    })?;
+                    drop(flow_span);
                     let channel_start = std::time::Instant::now();
                     let channel_count = channels.len();
                     // The flow trace is written here; the shared evidence
                     // path must not also emit a trace for the same path.
                     let mut flow_command = command;
                     flow_command.trace_path = None;
+                    if preparation
+                        .as_ref()
+                        .is_some_and(flow_cmd::PreparationEstimate::needs_serial_collection)
+                    {
+                        allocator::release_free_memory();
+                    }
                     let result = compare::compare_documents_with_evidence(
                         flow_command,
                         &evidence_compare::EvidenceOptions {
@@ -423,6 +519,7 @@ fn main() -> ExitCode {
                             flow_text: flow.as_ref(),
                             agent_case_budget: cli.agent_case_budget,
                         },
+                        collected,
                     );
                     if let Some(trace) = flow_trace.as_mut() {
                         match &result {

@@ -2207,8 +2207,8 @@ mod tests {
     #[test]
     fn signature_token_and_decoded_text_ordering_satisfies_total_order_laws() {
         let tokens = vec![
-            SignatureToken::Text(DecodedText::Mapped("Alpha".to_owned())),
-            SignatureToken::Text(DecodedText::Mapped("Beta".to_owned())),
+            SignatureToken::Text(DecodedText::Mapped("Alpha".into())),
+            SignatureToken::Text(DecodedText::Mapped("Beta".into())),
             SignatureToken::Text(DecodedText::Unmapped {
                 font_hash: FontProgramHash(vec![0x01, 0x02]),
                 glyph_id: 10,

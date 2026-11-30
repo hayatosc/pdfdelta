@@ -34,6 +34,12 @@ sha2.workspace = true
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 rustix = { version = "1", features = ["process", "time"] }
 
+# macOS enforces the worker memory ceiling through the counting allocator in
+# `worker_allocator`, so the global allocator stays platform-specific there.
+[target.'cfg(not(target_os = "macos"))'.dependencies]
+mimalloc = { version = "0.1", default-features = false }
+libmimalloc-sys = { version = "=0.1.49", features = ["extended"] }
+
 [dev-dependencies]
 lopdf.workspace = true
 pdfdelta-bench = { path = "../pdfdelta-bench" }

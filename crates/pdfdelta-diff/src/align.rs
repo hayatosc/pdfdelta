@@ -15,6 +15,7 @@
 //! bounded by a step budget; when that budget is exhausted the gap stays
 //! unmatched.
 
+use rustc_hash::FxHashMap;
 use std::collections::HashMap;
 
 /// Maximum number of dynamic-programming cells spent on exact LCS per gap.
@@ -62,7 +63,7 @@ enum AlignmentMode {
 /// segment into new ranges; the old range is simply no longer requested, so the
 /// cache stays close to one entry per segment of the final round.
 pub(crate) struct SegmentCache {
-    entries: HashMap<SegmentKey, Vec<(usize, usize)>>,
+    entries: FxHashMap<SegmentKey, Vec<(usize, usize)>>,
 }
 
 /// Mode, absolute start pair, and old/new lengths of one aligned segment.
@@ -71,7 +72,7 @@ type SegmentKey = (u8, usize, usize, usize, usize);
 impl SegmentCache {
     pub(crate) fn new() -> Self {
         Self {
-            entries: HashMap::new(),
+            entries: FxHashMap::default(),
         }
     }
 
@@ -547,6 +548,9 @@ fn unique_ngram_runs<const N: usize>(
     if old.len() < N || new.len() < N {
         return None;
     }
+    // A gap can span a whole document and the n-grams follow the token order
+    // of untrusted PDF text, so these maps keep the randomized std hasher:
+    // a fixed-seed hasher would let a crafted sequence force bucket collisions.
     let mut old_seen: HashMap<[u32; N], (u32, usize)> = HashMap::new();
     for index in 0..=old.len() - N {
         let entry = old_seen.entry(ngram::<N>(old, index)).or_insert((0, index));

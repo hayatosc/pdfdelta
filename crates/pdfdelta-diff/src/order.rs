@@ -191,9 +191,9 @@ pub fn order_pair(
     old_document: &Document<Glyph>,
     new_document: &Document<Glyph>,
 ) -> Result<OrderPair> {
-    let old = candidates(old_document)?;
-    let new = candidates(new_document)?;
-    order_from_candidates(old, new)
+    let old = candidates_partial(visible_document(old_document), false, true)?;
+    let new = candidates_partial(visible_document(new_document), false, true)?;
+    order_pair_partial(old, new)
 }
 
 /// One non-text paint item retained for the text-completeness check.
@@ -325,6 +325,86 @@ impl OrderCandidates {
         let checksum = writer.checksum;
         writer.inner.write_all(&checksum.to_le_bytes())?;
         writer.inner.flush()
+    }
+
+    /// Writes one side's candidate cache directly from an extracted document.
+    ///
+    /// The bytes are identical to [`Self::write_cache`] on [`candidates`] of the
+    /// same document. One hypothesis is built and written at a time, so a
+    /// process that owns the extraction keeps its peak at one hypothesis instead
+    /// of three; the layout and paint-order hypotheses are therefore built in
+    /// sequence rather than concurrently.
+    ///
+    /// # Errors
+    ///
+    /// Returns the layout or normalization error that prevented a hypothesis,
+    /// and a backend error when the cache cannot be written.
+    pub fn write_cache_from_document(
+        document: &Document<Glyph>,
+        retain_sources: bool,
+        writer: impl std::io::Write,
+    ) -> Result<()> {
+        let write_error = |error: std::io::Error| {
+            pdfdelta_core::Error::Backend(format!("cannot write the flow candidate cache: {error}"))
+        };
+        let paint_inventory = paint_inventory(document);
+        let filtered = (!document.items().iter().all(Glyph::is_comparison_visible))
+            .then(|| visible_document(document));
+        let visible = filtered.as_ref().unwrap_or(document);
+        let glyphs = crate::GlyphLookup::new(visible);
+        let conservation = crate::conservation_of(visible);
+        let lines = reconstruct_lines(visible, LineOptions::default())?;
+        let blocks = reconstruct_blocks(visible, &lines, BlockOptions::default())?;
+        let mut cache = CachedWriter {
+            inner: writer,
+            checksum: CHECKSUM_OFFSET,
+        };
+        cache.write_all(CACHE_MAGIC).map_err(write_error)?;
+        cache
+            .write_all(&CACHE_VERSION.to_le_bytes())
+            .map_err(write_error)?;
+        let layout = stream_from_layout(
+            visible,
+            &glyphs,
+            &conservation,
+            &lines,
+            &blocks,
+            false,
+            retain_sources,
+        )?;
+        write_cached_stream(&mut cache, &layout).map_err(write_error)?;
+        drop(layout);
+        let (stream_lines, stream_blocks) = stream_layout(visible);
+        let stream = stream_from_layout(
+            visible,
+            &glyphs,
+            &conservation,
+            &stream_lines,
+            &stream_blocks,
+            false,
+            retain_sources,
+        )?;
+        write_cached_stream(&mut cache, &stream).map_err(write_error)?;
+        drop(stream);
+        let (baseline_lines, baseline_blocks) = baseline_layout(visible);
+        let baseline = stream_from_layout(
+            visible,
+            &glyphs,
+            &conservation,
+            &baseline_lines,
+            &baseline_blocks,
+            false,
+            retain_sources,
+        )?;
+        write_cached_stream(&mut cache, &baseline).map_err(write_error)?;
+        drop(baseline);
+        write_cached_paint(&mut cache, paint_inventory.as_deref()).map_err(write_error)?;
+        let checksum = cache.checksum;
+        cache
+            .inner
+            .write_all(&checksum.to_le_bytes())
+            .map_err(write_error)?;
+        cache.inner.flush().map_err(write_error)
     }
 
     /// Reads hypotheses written by [`Self::write_cache`].
@@ -768,7 +848,7 @@ fn read_cached_stream(reader: &mut impl std::io::Read) -> std::io::Result<TokenS
         let text = String::from_utf8(text)
             .map_err(|_| cache_invalid("flow candidate cache has invalid text"))?;
         tokens.push(Token {
-            text,
+            text: text.into(),
             page,
             bounds,
             block,
@@ -879,6 +959,338 @@ pub fn candidates_owned_with_sources(
     })
 }
 
+/// One side after its layout and paint-order hypotheses, before the baseline-row
+/// hypothesis has been built.
+///
+/// The baseline-row hypothesis is only consulted for a few pages: pages whose
+/// layout and paint order disagree, the counterpart pages that supply their
+/// evidence, and the pages that later adopt or mix a baseline order. Building it
+/// for the whole document is the most expensive of the three hypotheses, so the
+/// visible document is kept until the caller knows which pages need it.
+pub struct SideCandidates {
+    candidates: Candidates,
+    visible: Document<Glyph>,
+    retain_sources: bool,
+    paint_inventory: Option<Vec<PaintIdentity>>,
+    /// Pages whose baseline-row tokens are already built.
+    built: BTreeSet<u32>,
+}
+
+impl SideCandidates {
+    /// Number of tokens in the layout-order hypothesis.
+    #[must_use]
+    pub fn token_count(&self) -> usize {
+        self.candidates.layout.tokens.len()
+    }
+
+    /// Whether every visible glyph is accounted for on this side.
+    #[must_use]
+    pub fn conservation_complete(&self) -> bool {
+        self.candidates.layout.conservation.is_complete()
+    }
+
+    /// Returns the extracted non-text paint inventory.
+    #[must_use]
+    pub fn paint_inventory(&self) -> Option<&[PaintIdentity]> {
+        self.paint_inventory.as_deref()
+    }
+}
+
+/// Builds the layout-order and paint-order hypotheses for one document side.
+///
+/// The baseline-row hypothesis is deferred to [`order_pair_partial`], which
+/// builds it only for the pages whose order selection reads it.
+///
+/// # Errors
+///
+/// Returns an error when line or block reconstruction fails or when resource
+/// limits are exceeded.
+pub fn candidates_partial(
+    document: Document<Glyph>,
+    retain_sources: bool,
+    parallel_hypotheses: bool,
+) -> Result<SideCandidates> {
+    let paint_inventory = paint_inventory(&document);
+    let visible = visible_document_owned(document);
+    let glyphs = crate::GlyphLookup::new(&visible);
+    let conservation = crate::conservation_of(&visible);
+    let lines = reconstruct_lines(&visible, LineOptions::default())?;
+    let blocks = reconstruct_blocks(&visible, &lines, BlockOptions::default())?;
+    let (layout, stream) = build_layout_and_stream(
+        &visible,
+        &glyphs,
+        &conservation,
+        &lines,
+        &blocks,
+        retain_sources,
+        parallel_hypotheses,
+    )?;
+    let baseline = TokenStream {
+        tokens: Vec::new(),
+        source_glyphs: Vec::new(),
+        furniture: Vec::new(),
+        conservation: conservation.clone(),
+    };
+    Ok(SideCandidates {
+        candidates: Candidates {
+            layout,
+            stream,
+            baseline,
+        },
+        visible,
+        retain_sources,
+        paint_inventory,
+        built: BTreeSet::new(),
+    })
+}
+
+/// Builds the layout-order and paint-order streams of one side concurrently.
+///
+/// Reconstruction and normalization stay deterministic per hypothesis; only
+/// independent token streams are built on two threads. The lower-index error
+/// still takes precedence because both results are consumed in order.
+fn build_layout_and_stream(
+    visible: &Document<Glyph>,
+    glyphs: &crate::GlyphLookup<'_>,
+    conservation: &Conservation,
+    lines: &[Line],
+    blocks: &[Block],
+    retain_sources: bool,
+    parallel: bool,
+) -> Result<(TokenStream, TokenStream)> {
+    let (stream_lines, stream_blocks) = stream_layout(visible);
+    if !parallel {
+        let layout = stream_from_layout(
+            visible,
+            glyphs,
+            conservation,
+            lines,
+            blocks,
+            false,
+            retain_sources,
+        )?;
+        let stream = stream_from_layout(
+            visible,
+            glyphs,
+            conservation,
+            &stream_lines,
+            &stream_blocks,
+            false,
+            retain_sources,
+        )?;
+        return Ok((layout, stream));
+    }
+    let (layout, stream) = std::thread::scope(|scope| {
+        let layout = scope.spawn(|| {
+            stream_from_layout(
+                visible,
+                glyphs,
+                conservation,
+                lines,
+                blocks,
+                false,
+                retain_sources,
+            )
+        });
+        let stream = stream_from_layout(
+            visible,
+            glyphs,
+            conservation,
+            &stream_lines,
+            &stream_blocks,
+            false,
+            retain_sources,
+        );
+        let layout = layout
+            .join()
+            .unwrap_or_else(|payload| std::panic::resume_unwind(payload));
+        (layout, stream)
+    });
+    Ok((layout?, stream?))
+}
+
+/// Selects page orders from two sides whose baseline-row hypotheses are deferred.
+///
+/// The baseline-row hypothesis is built in two steps: first for pages whose own
+/// layout/paint disagreement or whose role as counterpart evidence reads it, then
+/// for pages that adopt a baseline order or mix baseline bands. Every other page
+/// keeps an empty baseline run, which no selection path reads.
+///
+/// # Errors
+///
+/// Returns an error when baseline reconstruction or normalization fails.
+pub fn order_pair_partial(mut old: SideCandidates, mut new: SideCandidates) -> Result<OrderPair> {
+    let (old_needed, new_needed) = needed_baseline_pages(&old, &new);
+    old.add_baseline(&old_needed)?;
+    new.add_baseline(&new_needed)?;
+
+    let (old_pages, new_pages) = {
+        let old_side = SidePages::of(&old.candidates);
+        let new_side = SidePages::of(&new.candidates);
+        let old_evidence = EvidenceView::of(&new.candidates, &new_side);
+        let new_evidence = EvidenceView::of(&old.candidates, &old_side);
+        let index = CounterpartIndex::of(&old.candidates, &new.candidates, &old_side, &new_side);
+        let old_initial = choose_pages(&old.candidates, &old_side, &old_evidence, index.for_old());
+        let new_initial = choose_pages(&new.candidates, &new_side, &new_evidence, index.for_new());
+        let old_stacked = stacked_pages(&old.candidates, &old_side);
+        let new_stacked = stacked_pages(&new.candidates, &new_side);
+        let mut old_pages = old_initial.clone();
+        let mut new_pages = new_initial.clone();
+        adopt_stacked_orders(
+            &old.candidates,
+            &old_side,
+            &old_stacked,
+            &RegionContext {
+                vocabulary: &index.vocabulary,
+                other_bags: &index.new_bags,
+                other_choices: &new_initial
+                    .iter()
+                    .map(|page| (page.page.0, page.order))
+                    .collect(),
+                other_stacked: &new_stacked,
+            },
+            &mut old_pages,
+        );
+        adopt_stacked_orders(
+            &new.candidates,
+            &new_side,
+            &new_stacked,
+            &RegionContext {
+                vocabulary: &index.vocabulary,
+                other_bags: &index.old_bags,
+                other_choices: &old_initial
+                    .iter()
+                    .map(|page| (page.page.0, page.order))
+                    .collect(),
+                other_stacked: &old_stacked,
+            },
+            &mut new_pages,
+        );
+        (old_pages, new_pages)
+    };
+
+    // Adoption and band mixing can require a baseline order the first step did
+    // not predict. Adding those runs now cannot change the choices, which are
+    // already final, so assembly sees every run it can select.
+    old.add_baseline(&selected_baseline_pages(&old_pages))?;
+    new.add_baseline(&selected_baseline_pages(&new_pages))?;
+
+    let (old_stream, old_pages) = assemble_stream(old.into_candidates().candidates, old_pages);
+    let (new_stream, new_pages) = assemble_stream(new.into_candidates().candidates, new_pages);
+    let old_bands = band_positions(&old_pages);
+    let new_bands = band_positions(&new_pages);
+    let (old_stream, new_stream) =
+        furniture::split_pair(old_stream, new_stream, &old_bands, &new_bands);
+    Ok(OrderPair {
+        old: old_stream,
+        new: new_stream,
+        old_pages,
+        new_pages,
+    })
+}
+
+/// Pages whose order selection reads this side's baseline-row hypothesis.
+fn needed_baseline_pages(
+    old: &SideCandidates,
+    new: &SideCandidates,
+) -> (BTreeSet<u32>, BTreeSet<u32>) {
+    let old_side = SidePages::of(&old.candidates);
+    let new_side = SidePages::of(&new.candidates);
+    let old_uncertain = uncertain_pages(&old.candidates, &old_side);
+    let new_uncertain = uncertain_pages(&new.candidates, &new_side);
+    let mut old_pages = old_uncertain.clone();
+    let mut new_pages = new_uncertain.clone();
+    let index = CounterpartIndex::of(&old.candidates, &new.candidates, &old_side, &new_side);
+    for page in &new_uncertain {
+        for &(counterpart, _) in index.for_new().get(page).map_or(&[][..], Vec::as_slice) {
+            old_pages.insert(counterpart);
+        }
+    }
+    for page in &old_uncertain {
+        for &(counterpart, _) in index.for_old().get(page).map_or(&[][..], Vec::as_slice) {
+            new_pages.insert(counterpart);
+        }
+    }
+    (old_pages, new_pages)
+}
+
+/// Pages whose page-level or band order can select baseline-row tokens.
+fn selected_baseline_pages(pages: &[PageOrderEvidence]) -> BTreeSet<u32> {
+    pages
+        .iter()
+        .filter(|page| page.order == OrderKind::Baseline || !page.bands.is_empty())
+        .map(|page| page.page.0)
+        .collect()
+}
+
+/// Pages whose layout and paint orders disagree, which is when page evidence is
+/// consulted at all.
+fn uncertain_pages(candidates: &Candidates, side: &SidePages) -> BTreeSet<u32> {
+    let mut uncertain = BTreeSet::new();
+    for &page in &side.pages {
+        let layout_range = side.layout.get(&page).unwrap_or(&EMPTY_RANGE);
+        let stream_range = side.stream.get(&page).unwrap_or(&EMPTY_RANGE);
+        let agreement = order_agreement(
+            &candidates.layout.tokens[layout_range.clone()],
+            &candidates.stream.tokens[stream_range.clone()],
+        );
+        if agreement < ORDER_AGREEMENT_MIN {
+            uncertain.insert(page);
+        }
+    }
+    uncertain
+}
+
+impl SideCandidates {
+    /// Builds baseline-row tokens for the requested pages that are not built yet.
+    fn add_baseline(&mut self, pages: &BTreeSet<u32>) -> Result<()> {
+        if pages.is_subset(&self.built) {
+            return Ok(());
+        }
+        let mut wanted = self.built.clone();
+        wanted.extend(pages.iter().copied());
+        let filtered = filter_visible_pages(&self.visible, &wanted);
+        let glyphs = crate::GlyphLookup::new(&filtered);
+        let conservation = self.candidates.layout.conservation.clone();
+        let (lines, blocks) = baseline_layout(&filtered);
+        self.candidates.baseline = stream_from_layout(
+            &filtered,
+            &glyphs,
+            &conservation,
+            &lines,
+            &blocks,
+            false,
+            self.retain_sources,
+        )?;
+        self.built = wanted;
+        Ok(())
+    }
+
+    fn into_candidates(self) -> OrderCandidates {
+        OrderCandidates {
+            candidates: self.candidates,
+            paint_inventory: self.paint_inventory,
+        }
+    }
+}
+
+/// Keeps only the visible glyphs and vector lines of the requested pages.
+fn filter_visible_pages(visible: &Document<Glyph>, pages: &BTreeSet<u32>) -> Document<Glyph> {
+    let items = visible
+        .items()
+        .iter()
+        .filter(|glyph| pages.contains(&glyph.page.0))
+        .cloned()
+        .collect();
+    let vector_lines = visible
+        .vector_lines()
+        .iter()
+        .filter(|line| pages.contains(&line.page.0))
+        .copied()
+        .collect();
+    Document::with_vector_lines(items, vector_lines)
+}
+
 /// Maps the extracted paint census into the compact paint inventory.
 fn paint_inventory(document: &Document<Glyph>) -> Option<Vec<PaintIdentity>> {
     document.non_text_paint_bounds().map(|paints| {
@@ -905,9 +1317,9 @@ pub fn order_from_candidates(old: OrderCandidates, new: OrderCandidates) -> Resu
     let new = new.candidates;
     let old_side = SidePages::of(&old);
     let new_side = SidePages::of(&new);
+    let index = CounterpartIndex::of(&old, &new, &old_side, &new_side);
     let old_evidence = EvidenceView::of(&new, &new_side);
     let new_evidence = EvidenceView::of(&old, &old_side);
-    let index = CounterpartIndex::of(&old, &new, &old_side, &new_side);
     let old_initial = choose_pages(&old, &old_side, &old_evidence, index.for_old());
     let new_initial = choose_pages(&new, &new_side, &new_evidence, index.for_new());
     // A page split into stacked bands has no single page-level reading order.
@@ -978,24 +1390,14 @@ fn candidates_from_visible(visible: Document<Glyph>, retain_sources: bool) -> Re
     let conservation = crate::conservation_of(&visible);
     let lines = reconstruct_lines(&visible, LineOptions::default())?;
     let blocks = reconstruct_blocks(&visible, &lines, BlockOptions::default())?;
-    let layout = stream_from_layout(
+    let (layout, stream) = build_layout_and_stream(
         &visible,
         &glyphs,
         &conservation,
         &lines,
         &blocks,
-        false,
         retain_sources,
-    )?;
-    let (stream_lines, stream_blocks) = stream_layout(&visible);
-    let stream = stream_from_layout(
-        &visible,
-        &glyphs,
-        &conservation,
-        &stream_lines,
-        &stream_blocks,
-        false,
-        retain_sources,
+        true,
     )?;
     let (baseline_lines, baseline_blocks) = baseline_layout(&visible);
     let baseline = stream_from_layout(
@@ -1618,6 +2020,8 @@ impl<'a> EvidenceView<'a> {
 struct PageEvidence<'a> {
     ids: HashMap<&'a str, u32>,
     weights: Vec<u64>,
+    // N-grams follow the token order of untrusted PDF text; the randomized
+    // std hasher keeps crafted sequences from forcing bucket collisions.
     bigrams: HashSet<(u32, u32)>,
     trigrams: HashSet<(u32, u32, u32)>,
 }
@@ -2420,8 +2824,8 @@ mod tests {
     fn glyph(text: &str, id: u64, x: f64, baseline_y: f64, render_order: u32) -> Glyph {
         Glyph {
             id: GlyphId(id),
-            raw_code: text.as_bytes().to_vec(),
-            text: DecodedText::Mapped(text.to_owned()),
+            raw_code: text.as_bytes().to_vec().into(),
+            text: DecodedText::Mapped(text.into()),
             page: PageId(0),
             bbox: Rect {
                 min: Vec2 {
@@ -2488,7 +2892,7 @@ mod tests {
 
     fn token(page: u32) -> Token {
         Token {
-            text: "t".to_owned(),
+            text: "t".into(),
             page: PageId(page),
             bounds: None,
             block: 0,
@@ -2504,7 +2908,7 @@ mod tests {
 
     fn row_token(y: f64) -> Token {
         Token {
-            text: "t".to_owned(),
+            text: "t".into(),
             page: PageId(0),
             bounds: Some(Rect {
                 min: Vec2 { x: 0.0, y },
@@ -2521,6 +2925,33 @@ mod tests {
             position: None,
             page_break_after: false,
             normalization: 0,
+        }
+    }
+
+    #[test]
+    fn streamed_candidate_cache_matches_the_retained_hypotheses() {
+        for mode in [TextRenderMode::Fill, TextRenderMode::Invisible] {
+            let mut hidden = glyph("hidden", 5, 60.0, 89.0, 4);
+            hidden.render_mode = mode;
+            let document = Document::new(vec![
+                glyph("alpha", 1, 0.0, 100.0, 0),
+                glyph("beta", 2, 30.0, 100.0, 1),
+                glyph("gamma", 3, 0.0, 89.0, 2),
+                glyph("delta", 4, 30.0, 89.0, 3),
+                hidden,
+            ]);
+            let retained = candidates(&document).expect("retained candidates");
+            let mut expected = Vec::new();
+            retained
+                .write_cache(&mut expected)
+                .expect("retained candidate cache");
+            let mut streamed = Vec::new();
+            OrderCandidates::write_cache_from_document(&document, false, &mut streamed)
+                .expect("streamed candidate cache");
+            assert_eq!(
+                streamed, expected,
+                "one-hypothesis-at-a-time writes must match retained hypotheses"
+            );
         }
     }
 
@@ -2626,7 +3057,7 @@ mod tests {
         for (page, texts) in pages.iter().enumerate() {
             for text in *texts {
                 tokens.push(Token {
-                    text: (*text).to_owned(),
+                    text: (*text).into(),
                     page: PageId(u32::try_from(page).expect("test page fits u32")),
                     bounds: None,
                     block: 0,

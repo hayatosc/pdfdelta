@@ -1,11 +1,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 
+use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::{
     Error, Result,
     model::{
-        DecodedText, Document, Glyph, GlyphId, NonTextPaint, PageId, Rect, Vec2, VectorLineId,
+        DecodedText, Document, Glyph, GlyphId, GlyphIndex, PageId, Rect, Vec2, VectorLineId,
+        index_glyphs,
     },
     pdf::ObjectRef,
 };
@@ -503,15 +505,12 @@ impl Default for EvidenceLimits {
     }
 }
 
-/// Native lookups retained from bounded evidence validation. Page slices retain
-/// all glyphs, including noncontiguous spans and sources absent from graph nodes.
-/// Paint lists retain every operation on each page, including unknown bounds.
+/// Native lookups retained from bounded evidence validation. Only identities
+/// that later validation reads are kept; page spans, paint lists, and baseline
+/// orders are checked in place and not retained.
 #[derive(Default)]
 pub(super) struct NativeIndex<'a> {
-    pub glyphs: BTreeMap<GlyphId, &'a Glyph>,
-    pub pages: BTreeMap<PageId, Vec<&'a [Glyph]>>,
-    pub baselines: BTreeMap<PageId, Vec<&'a Glyph>>,
-    pub paint_pages: BTreeMap<PageId, Vec<&'a NonTextPaint>>,
+    pub glyphs: GlyphIndex<'a>,
     /// Sources whose text interpretation a declared replacement covers. The
     /// graph fills this from the provider marking; projection must not clear
     /// that uncertainty for these sources.
@@ -521,14 +520,14 @@ pub(super) struct NativeIndex<'a> {
 #[derive(Default)]
 struct ValidatedSources<'a> {
     native: NativeIndex<'a>,
-    other: BTreeMap<SourceRef, Option<PageId>>,
+    other: FxHashMap<SourceRef, Option<PageId>>,
 }
 
 impl ValidatedSources<'_> {
     fn get(&self, source: &SourceRef) -> Option<Option<PageId>> {
         match source {
             SourceRef::Native { glyph } => {
-                self.native.glyphs.get(glyph).map(|glyph| Some(glyph.page))
+                self.native.glyphs.get(*glyph).map(|glyph| Some(glyph.page))
             }
             _ => self.other.get(source).copied(),
         }
@@ -625,12 +624,6 @@ impl EvidenceStore {
                 if let Some(bounds) = paint.bounds {
                     valid_rect(bounds)?;
                 }
-                sources
-                    .native
-                    .paint_pages
-                    .entry(paint.page)
-                    .or_default()
-                    .push(paint);
                 last_paint
                     .entry(paint.page)
                     .and_modify(|order: &mut u32| *order = (*order).max(paint.render_order))
@@ -662,8 +655,8 @@ impl EvidenceStore {
             }
         }
         let glyphs = self.native.items();
-        let mut span_start = 0;
-        for (position, glyph) in glyphs.iter().enumerate() {
+        sources.native.glyphs = index_glyphs(&self.native)?;
+        for glyph in glyphs {
             valid_rect(glyph.bbox)?;
             if !pages.contains_key(&glyph.page)
                 || !glyph.font_size.is_finite()
@@ -672,18 +665,6 @@ impl EvidenceStore {
                 || !finite(glyph.direction)
             {
                 return Err(invalid("invalid native glyph geometry or page"));
-            }
-            if sources.native.glyphs.insert(glyph.id, glyph).is_some() {
-                return Err(invalid("duplicate native glyph identity"));
-            }
-            if glyph.page != glyphs[span_start].page {
-                sources
-                    .native
-                    .pages
-                    .entry(glyphs[span_start].page)
-                    .or_default()
-                    .push(&glyphs[span_start..position]);
-                span_start = position;
             }
             let length = match &glyph.text {
                 DecodedText::Mapped(text) => text.len(),
@@ -701,14 +682,6 @@ impl EvidenceStore {
                 limits.max_text_bytes,
                 "evidence text bytes",
             )?;
-        }
-        if span_start < glyphs.len() {
-            sources
-                .native
-                .pages
-                .entry(glyphs[span_start].page)
-                .or_default()
-                .push(&glyphs[span_start..]);
         }
         let mut raster_bytes = 0usize;
         for line in self.native.vector_lines() {
@@ -1245,22 +1218,6 @@ impl EvidenceStore {
             }
         }
         super::structures::validate_content(self)?;
-        // One additional reference per already bounded, validated glyph. The
-        // original page spans keep render order; this index only narrows exact
-        // baseline queries and never drops unmapped or unassigned glyphs.
-        for glyph in self.native.items() {
-            sources
-                .native
-                .baselines
-                .entry(glyph.page)
-                .or_default()
-                .push(glyph);
-        }
-        for glyphs in sources.native.baselines.values_mut() {
-            glyphs.sort_unstable_by(|a, b| {
-                a.baseline.y.total_cmp(&b.baseline.y).then(a.id.cmp(&b.id))
-            });
-        }
         Ok(sources.native)
     }
 

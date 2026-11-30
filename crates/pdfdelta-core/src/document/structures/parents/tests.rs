@@ -150,7 +150,7 @@ fn native() -> Document<Glyph> {
             .map(|index| Glyph {
                 id: GlyphId(u64::from(index) + 1),
                 text: DecodedText::Mapped(if index == 0 { "A" } else { "B" }.into()),
-                raw_code: vec![65 + index as u8],
+                raw_code: vec![65 + index as u8].into(),
                 page: PageId(0),
                 bbox: Rect {
                     min: Vec2 {

@@ -319,7 +319,7 @@ fn fuzz_simple_partial_tounicode(config: &[u8], payload: &[u8]) {
         && let Some(glyph) = glyphs.first()
     {
         assert_eq!(glyph.mapping, UnicodeMapping::Mapped("Z".into()));
-        assert_eq!(glyph.raw_code, vec![0x41]);
+        assert_eq!(glyph.raw_code.as_slice(), vec![0x41]);
     }
 }
 
@@ -1468,7 +1468,9 @@ fn synthetic_glyph_document(input: &[u8]) -> Document<Glyph> {
             }
         } else {
             DecodedText::Mapped(
-                SYNTHETIC_TEXTS[usize::from(field(7)) % SYNTHETIC_TEXTS.len()].to_owned(),
+                SYNTHETIC_TEXTS[usize::from(field(7)) % SYNTHETIC_TEXTS.len()]
+                    .to_owned()
+                    .into(),
             )
         };
         let raw_code = match &text {
@@ -1478,7 +1480,7 @@ fn synthetic_glyph_document(input: &[u8]) -> Document<Glyph> {
         glyphs.push(Glyph {
             id: GlyphId(index as u64),
             text,
-            raw_code,
+            raw_code: raw_code.into(),
             page,
             bbox: Rect {
                 min: Vec2 { x, y },

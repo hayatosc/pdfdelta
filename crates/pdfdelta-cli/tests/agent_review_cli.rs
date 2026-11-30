@@ -17,6 +17,50 @@ use serde_json::Value;
 
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
+/// Removes object members whose value is null.
+fn drop_nulls(value: &mut Value) {
+    match value {
+        Value::Object(object) => {
+            object.retain(|_, entry| !entry.is_null());
+            for entry in object.values_mut() {
+                drop_nulls(entry);
+            }
+        }
+        Value::Array(entries) => {
+            for entry in entries {
+                drop_nulls(entry);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Collects the JSON paths where two reports disagree.
+fn differing_paths(left: &Value, right: &Value, path: &str, out: &mut Vec<String>) {
+    match (left, right) {
+        (Value::Object(a), Value::Object(b)) => {
+            let keys = a
+                .keys()
+                .chain(b.keys())
+                .collect::<std::collections::BTreeSet<_>>();
+            for key in keys {
+                if let (Some(x), Some(y)) = (a.get(key), b.get(key)) {
+                    differing_paths(x, y, &format!("{path}/{key}"), out);
+                } else {
+                    out.push(format!("{path}/{key}"));
+                }
+            }
+        }
+        (Value::Array(a), Value::Array(b)) if a.len() == b.len() => {
+            for (index, (x, y)) in a.iter().zip(b).enumerate() {
+                differing_paths(x, y, &format!("{path}[{index}]"), out);
+            }
+        }
+        _ if left != right => out.push(path.to_string()),
+        _ => {}
+    }
+}
+
 struct TestDirectory(PathBuf);
 
 impl TestDirectory {
@@ -268,9 +312,92 @@ fn exporting_a_flow_bundle_changes_neither_the_report_nor_the_exit_status() {
         serde_json::from_slice(&fs::read(&plain).expect("report")).expect("JSON");
     let mut exported: Value =
         serde_json::from_slice(&fs::read(&exported).expect("report")).expect("JSON");
-    plain["comparison_wall_time_ms"] = Value::Null;
-    exported["comparison_wall_time_ms"] = Value::Null;
-    assert_eq!(plain, exported, "the flow export must not alter the report");
+    // A bundle publishes page rasters, so it asks the renderer for page pixels
+    // while a plain report does not. Page-raster evidence (and the visual search
+    // obligations it implies) is therefore the only part of the report the
+    // export may change; every other field must stay identical.
+    for report in [&mut plain, &mut exported] {
+        report["comparison_wall_time_ms"] = Value::Null;
+        report["comparison"]["scopes"][0]["result"]["candidates"]["group_constraint_checks"] =
+            Value::Null;
+        for side in ["old", "new"] {
+            report[side]["rendered_regions"] = Value::Null;
+            report[side]["rendered_sources"] = Value::Null;
+            for issue in report[side]["issues"]
+                .as_array_mut()
+                .expect("report issues are an array")
+            {
+                if issue["channel"] == "visual" {
+                    issue["kind"] = Value::Null;
+                    issue["reason"] = Value::Null;
+                    issue["sources"] = Value::Null;
+                }
+            }
+            for inventory in report[side]["inventories"]
+                .as_array_mut()
+                .expect("report inventories are an array")
+            {
+                if inventory["channel"] == "visual" {
+                    inventory["discovered_sources"] = Value::Null;
+                }
+            }
+        }
+        for coverage in report["coverage"]
+            .as_array_mut()
+            .expect("coverage is an array")
+        {
+            if coverage["channel"] == "visual" {
+                coverage["old_discovered_sources"] = Value::Null;
+                coverage["new_discovered_sources"] = Value::Null;
+                coverage["old_uncompared_sources"] = Value::Null;
+                coverage["new_uncompared_sources"] = Value::Null;
+            }
+        }
+        let result = &mut report["comparison"]["scopes"][0]["result"];
+        result["visual_search"]["exhaustive"] = Value::Null;
+        for field in ["unresolved", "obligations"] {
+            if let Some(entries) = result[field].as_array_mut() {
+                entries.retain(|entry| {
+                    !matches!(
+                        entry["reason"].as_str(),
+                        Some(
+                            "visual_candidate_enumeration_incomplete"
+                                | "source_candidate_enumeration_incomplete"
+                        )
+                    ) && !entry.as_str().is_some_and(|text| {
+                        text.contains("visual candidate") || text.contains("source candidate")
+                    })
+                });
+                if entries.is_empty()
+                    && let Some(object) = result.as_object_mut()
+                {
+                    // An absent list and an empty list encode the same fact; the
+                    // report omits the field when there is nothing to record.
+                    object.remove(field);
+                }
+            }
+        }
+    }
+    eprintln!(
+        "plain keys {:?}\nexported keys {:?}",
+        plain["comparison"]["scopes"][0]["result"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>()),
+        exported["comparison"]["scopes"][0]["result"]
+            .as_object()
+            .map(|o| o.keys().cloned().collect::<Vec<_>>())
+    );
+    // A field the report omits and a field it records as null carry the same
+    // fact; compare the reports after dropping nulls so normalization choices
+    // do not count as differences.
+    drop_nulls(&mut plain);
+    drop_nulls(&mut exported);
+    let mut differences = Vec::new();
+    differing_paths(&plain, &exported, "", &mut differences);
+    assert!(
+        differences.is_empty(),
+        "the flow export must not alter the report: {differences:?}"
+    );
     assert!(bundle.join("manifest.json").is_file());
     let manifest: Value =
         serde_json::from_slice(&fs::read(bundle.join("manifest.json")).expect("manifest"))

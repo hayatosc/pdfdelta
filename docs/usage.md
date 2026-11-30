@@ -221,12 +221,11 @@ side's normalization buffers. The cache is a versioned binary format with
 token counts, lengths, and an FNV-1a checksum; the parent validates all of them
 before use. The directory is removed on success, on an error return, and when
 the child fails. A child that exits non-zero or is killed aborts the command
-with exit `2` and never publishes a partial report. On Unix/glibc, flow
-comparisons (both the main command and `pdfdelta flow`) restart themselves with
-one malloc arena so the second side's extraction can reuse the first side's
-freed buffers; this keeps a multi-million-glyph comparison inside a 6 GB budget
-and is a no-op when `MALLOC_ARENA_MAX` is already set. Text can still be reordered by
-reading-order reconstruction; layout issues are not propagated into the script.
+with exit `2` and never publishes a partial report. Flow comparisons reuse freed
+per-thread allocations through the bundled allocator (see the note below), so a
+multi-million-glyph comparison stays inside a bounded memory budget without a
+restart. Text can still be reordered by reading-order reconstruction; layout
+issues are not propagated into the script.
 Moves require a repeated run that is long enough to identify, and a table of
 contents whose page numbers shift can still produce move noise. Once the
 `predefined-cid-unicode` feature is enabled, common Adobe predefined CID
@@ -350,7 +349,7 @@ when every selected channel was fully examined.
 | Channel | Compares |
 | --- | --- |
 | `text` | Native glyph text. The flow engine compares one token stream built from the reconstructed layout. |
-| `visual` | Embedded raster images by decoded pixel hash; page rasters are retained for review. |
+| `visual` | Embedded raster images by decoded pixel hash. Page rasters are produced only when a requested output reads their pixels: a `--review`/`--agent-review` bundle publishes them, and widget appearance crops sample them. |
 | `forms` | Saved AcroForm field values and widget appearance crops, by field name. |
 | `relations` | Typed relationships such as table membership, labels, captions, and references. |
 | `presentation` | Presentation context; retained as supporting evidence. |
@@ -571,14 +570,16 @@ native run records `channel_comparison` as `skipped` with reason `text_only`;
 a multi-channel run records it completed. Each phase carries bounded counts and
 a wall-clock `duration_us`. A multi-channel run also records
 `render_documents`: one entry per side with the page count, rendered and failed
-page counts, cumulative child CPU, and the measured child CPU of each rendered
-page in microseconds. `image_worker_calls` records one entry per successful
+page counts, cumulative child CPU including children whose page evidence a
+document budget discarded, and the measured child CPU of each rendered page in
+microseconds. `image_worker_calls` records one entry per successful
 image worker call with its side, kind (`document`, `page`, or `encoded-page`),
 call count, and child CPU. The top-level `resource_limits` object records the
 scaled render page/document CPU and wall budgets and image CPU/wall budgets.
 These CPU values are measurements, not budgets; a failed render attempt is
 charged the full page budget in the cumulative value and is not added to the
-per-page list. A failed or incomplete phase carries an `error`
+per-page list. A discarded child's measured CPU stays in the cumulative value
+but not in the per-page list. A failed or incomplete phase carries an `error`
 whose `kind` is taken from the explicit class of the error: `backend`,
 `unsupported`, `unresolved`, or `limit_exceeded`. This applies to both the flow
 text phases and the shared-evidence `channel_comparison` phase. A limit error
@@ -710,6 +711,15 @@ limits, and retained-raster budgets are unchanged.
 pdfdelta old.pdf new.pdf --limit-scale 16
 ```
 
+Page rasters are review context, never compared evidence: no report field
+depends on their pixels. A comparison that does not request a review bundle and
+whose inputs have no form widgets therefore does not rasterize pages at all.
+The visual channel then stays unexamined and every page records
+`page pixels were not rendered because no requested output compares page
+rasters`, instead of claiming a render. A document with form widgets, or a run
+that writes `--review` or `--agent-review` output, asks for page pixels and
+renders under the same budgets as before.
+
 `--extraction-cache-dir DIR` reuses glyph extraction results keyed by file
 contents and every extraction input (limits, password, and asserted font
 identities). A missing, corrupt, oversized, or outdated entry falls back to a
@@ -720,6 +730,23 @@ be writable by untrusted users.
 ```bash
 pdfdelta old.pdf new.pdf --extraction-cache-dir ~/.cache/pdfdelta
 ```
+
+`PDFDELTA_TIMINGS=1` prints one `[timings]` line per comparison stage to
+standard error: input reading, parsing, glyph extraction, reading-order
+hypotheses, order selection, diffing, page rendering, image hashing,
+shared-evidence graph construction and comparison, and report writing. Each
+line carries the stage's wall time and, on Linux, the process's current and peak
+resident memory. Timings go to standard error only and never change report
+content, exit codes, or limits. Use it to find the slow stage of one comparison:
+
+```bash
+PDFDELTA_TIMINGS=1 pdfdelta old.pdf new.pdf -j report.json -o report.txt
+```
+
+Builds for Linux and non-macOS Unix targets use the bundled mimalloc allocator,
+which recycles short-lived per-glyph and per-token blocks across threads without
+per-arena contention. macOS keeps a counting allocator because that platform
+does not enforce the worker address-space ceiling.
 
 ## Encrypted PDFs and font identities
 

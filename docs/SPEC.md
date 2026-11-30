@@ -802,8 +802,9 @@ complete unchanged result selects `0`. Formatting-only, reading-order, and
 layout-only changes never select `1`.
 
 Exit `0` is not reachable with the default channels for a document with pages
-in the current build. Rendered page rasters are retained for review but not
-compared, so every rendered page leaves the visual inventory incomplete, and
+in the current build. Page rasters are review context and are produced only when
+a requested output reads their pixels, so a plain comparison records every page
+as not rendered and leaves the visual inventory incomplete, and
 native relation endpoints and semantic relationships are not established for a
 tagged document, so relations stays unexamined; a pair where both inputs prove
 no relation source has a complete empty inventory. An identical or purely
