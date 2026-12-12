@@ -264,7 +264,11 @@ fn watched_sequences(
         } else {
             change.old_range()
         };
-        watched.extend(boundary_sequences(ids, range));
+        watched.extend(
+            boundary_sequences(ids, range)
+                .into_iter()
+                .map(|(_, sequence)| sequence),
+        );
     }
     for candidate in numeric_table.iter().flatten() {
         let (side, id) = *candidate;
@@ -401,22 +405,27 @@ fn touched_uncertain_page(
         .is_some_and(|slice| slice.iter().any(|token| uncertain.contains(&token.page)))
 }
 
-/// Returns the watched boundary sequences of one change side.
+/// Returns the watched boundary sequences of one change side, each with the
+/// stream position at which it starts.
 ///
-/// Runs of three or more tokens watch their first and last three-token
-/// sequences; shorter runs watch the whole run. Equal sequences are stored
-/// once per side by the caller.
-fn boundary_sequences(ids: &[u32], range: Range<usize>) -> Vec<Vec<u32>> {
-    let Some(slice) = ids.get(range) else {
+/// Runs of more than three tokens watch their first and last three-token
+/// sequences; shorter runs watch the whole run. The start position identifies
+/// the sequence's own occurrence, which must not count as a repetition of
+/// itself. Equal sequences are stored once per side by the caller.
+fn boundary_sequences(ids: &[u32], range: Range<usize>) -> Vec<(usize, Vec<u32>)> {
+    let Some(slice) = ids.get(range.clone()) else {
         return Vec::new();
     };
     if slice.is_empty() {
         return Vec::new();
     }
     if slice.len() <= 3 {
-        return vec![slice.to_vec()];
+        return vec![(range.start, slice.to_vec())];
     }
-    vec![slice[..3].to_vec(), slice[slice.len() - 3..].to_vec()]
+    vec![
+        (range.start, slice[..3].to_vec()),
+        (range.end - 3, slice[slice.len() - 3..].to_vec()),
+    ]
 }
 
 fn repeated_boundary(
@@ -432,16 +441,8 @@ fn repeated_boundary(
         (old, old_ids, old_positions, change.old_range()),
         (new, new_ids, new_positions, change.new_range()),
     ] {
-        let sequences = boundary_sequences(ids, range.clone());
-        for sequence in sequences {
-            let own = range.start;
+        for (own, sequence) in boundary_sequences(ids, range) {
             if near_duplicate(tokens, positions, sequence, own) {
-                return true;
-            }
-        }
-        if range.len() > 3 {
-            let sequence = ids[range.end - 3..range.end].to_vec();
-            if near_duplicate(tokens, positions, sequence, range.end - 3) {
                 return true;
             }
         }
@@ -976,6 +977,28 @@ mod tests {
         assert_eq!(assessments.len(), diff.changes.len());
         assert_eq!(assessments[0].confidence, Confidence::High);
         assert!(assessments[0].ambiguity.is_empty());
+    }
+
+    #[test]
+    fn a_unique_multi_token_insertion_is_high_confidence() {
+        let words = ["alpha", "beta", "gamma", "delta"];
+        let old: Vec<Token> = words.iter().map(|word| token(word, 0, 10.0)).collect();
+        let mut new = old.clone();
+        new.splice(
+            2..2,
+            ["one", "two", "three", "four", "five", "six"]
+                .iter()
+                .map(|word| token(word, 0, 10.0)),
+        );
+        let diff = verified_diff(&old, &new);
+        let assessments = assess_changes(&old, &new, &diff, &BTreeSet::new(), &BTreeSet::new());
+        assert_eq!(diff.changes.len(), 1, "{:?}", diff.changes);
+        assert_eq!(
+            assessments[0].confidence,
+            Confidence::High,
+            "{assessments:?}"
+        );
+        assert!(assessments[0].ambiguity.is_empty(), "{assessments:?}");
     }
 
     #[test]
