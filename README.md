@@ -80,8 +80,11 @@ Inferred changes: 0
 Scope content changes (B; non-owning): 0
 Inferred scope changes (C; non-owning): 0
 Text: old 32/32, new 32/32 source references compared; complete
-...
 Text channel (flow): complete; 1 detected changes; 0 formatting-only changes
+
+1. replace old 1 -> new 1 [confidence: medium; ambiguity: numeric_only]
+   old: schedule details for the upcoming cycle . Release [10] remains available during the transition period . All
+   new: schedule details for the upcoming cycle . Release [20] remains available during the transition period . All
 ```
 
 Common tasks:

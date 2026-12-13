@@ -693,8 +693,8 @@ pub fn compare(
         &report.comparison,
         &old_graph,
         &new_graph,
-        &old.issues,
-        &new.issues,
+        (&old.issues, &new.issues),
+        &options.channels,
     );
     if let Some(flow) = options.flow_text {
         use std::fmt::Write as _;
@@ -721,6 +721,7 @@ pub fn compare(
             };
             let _ = writeln!(text, "{note}");
         }
+        text.push_str(&crate::flow_cmd::render_change_list(flow));
     }
     if let Some(images) = &report.image_diff {
         use std::fmt::Write as _;

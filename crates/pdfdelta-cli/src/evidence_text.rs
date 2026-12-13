@@ -6,7 +6,7 @@ use std::{
 };
 
 use pdfdelta_core::document::{
-    DocumentGraph, DocumentViewComparison, EdgeKind, EvidenceIssue, FieldValue, GraphNode,
+    Channel, DocumentGraph, DocumentViewComparison, EdgeKind, EvidenceIssue, FieldValue, GraphNode,
     InterpretationStatus, NodeId, NodeKind, TypedOperation,
 };
 
@@ -197,8 +197,8 @@ pub(super) fn append_details(
     comparison: &DocumentViewComparison,
     old: &DocumentGraph,
     new: &DocumentGraph,
-    old_issues: &[EvidenceIssue],
-    new_issues: &[EvidenceIssue],
+    (old_issues, new_issues): (&[EvidenceIssue], &[EvidenceIssue]),
+    channels: &BTreeSet<Channel>,
 ) {
     let old_nodes = old.nodes.iter().map(|node| (node.id, node)).collect();
     let new_nodes = new.nodes.iter().map(|node| (node.id, node)).collect();
@@ -466,7 +466,13 @@ pub(super) fn append_details(
         }
     }
     for (side, issues) in [("old", old_issues), ("new", new_issues)] {
-        for issue in issues {
+        // Rendering can retain issues of unselected channels as review
+        // context; like the exit decision, the report lists only the
+        // selected channels.
+        for issue in issues
+            .iter()
+            .filter(|issue| channels.contains(&issue.channel))
+        {
             if !entry(&mut seen) {
                 continue;
             }
@@ -527,8 +533,8 @@ mod tests {
             &comparison,
             &DocumentGraph::default(),
             &DocumentGraph::default(),
-            &[],
-            &[],
+            (&[], &[]),
+            &BTreeSet::new(),
         );
         assert_eq!(
             text.matches("Unresolved relationships:").count(),

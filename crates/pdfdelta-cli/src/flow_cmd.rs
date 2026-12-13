@@ -749,6 +749,15 @@ pub(crate) fn render_text(comparison: &FlowComparison) -> String {
         &comparison.old_side,
         &comparison.new_side,
     );
+    text.push_str(&render_change_list(comparison));
+    text
+}
+
+/// Renders the numbered content changes, reading-order transpositions,
+/// formatting entries, and furniture changes: the part of the report that
+/// shows what changed, shared by `pdfdelta flow` and the channel report.
+pub(crate) fn render_change_list(comparison: &FlowComparison) -> String {
+    let mut text = String::new();
     write_changes(
         &mut text,
         &comparison.diff,

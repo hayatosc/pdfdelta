@@ -1613,6 +1613,41 @@ fn externally_rendered_typst_case3_revision_pair_reports_exact_replacement() {
 }
 
 #[test]
+fn channel_report_lists_the_changed_text() {
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/external/case3-typst");
+    for arguments in [&[][..], &["--channels", "text"][..]] {
+        let output = run_default_engine(
+            &fixture_dir.join("old.pdf"),
+            &fixture_dir.join("new.pdf"),
+            arguments,
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let report = stdout(&output);
+        assert!(
+            report.contains("old: schedule details for the upcoming cycle . Release [10]")
+                && report.contains("new: schedule details for the upcoming cycle . Release [20]"),
+            "{arguments:?}: {report}"
+        );
+    }
+}
+
+#[test]
+fn channel_report_omits_issues_of_unselected_channels() {
+    let old = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/external/case3-typst")
+        .join("old.pdf");
+    let output = run_default_engine(&old, &old, &["--channels", "text"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.starts_with("Document comparison: complete"),
+        "{report}"
+    );
+    assert!(!report.contains("Unresolved"), "{report}");
+}
+
+#[test]
 fn externally_rendered_typst_japanese_revision_pair_reports_exact_replacement() {
     let fixture_dir =
         Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/external/japanese-typst");

@@ -428,10 +428,11 @@ In CI, `pdfdelta -q old.pdf new.pdf` gives an exit-status-only check.
 
 The default channel report lists typed and inferred change counts, per-channel
 coverage (discovered versus compared source references on each side), and every
-unresolved region with its reason. Flow text changes are listed in
-`flow_text.changes`, in the HTML review, and in the `--native-text-only` text
-report. Long values and entry counts are bounded with
-explicit truncation markers.
+unresolved region of a selected channel with its reason. After the
+`Text channel (flow)` line it lists the flow text changes in the same numbered
+form as `--native-text-only` (the JSON report has them in
+`flow_text.changes`). Long values and entry counts are bounded with explicit
+truncation markers.
 
 With `--native-text-only`, the report is the flow summary followed by one
 numbered entry per detected change:
