@@ -291,7 +291,7 @@ follows at most five redirects, limits each PDF to 100 MiB, and validates both
 responses before publishing either cache file.
 
 The native panel driver (`native_panel.py`) fetches the frozen panel, verifies
-input hashes, runs the binary at `--native-text-only --engine flow --limit-scale 1`, and records
+input hashes, runs the binary at `--native-text-only --limit-scale 1`, and records
 source commit/tree, binary and input hashes, command arguments, report hashes,
 elapsed time, memory peak, and OOM counters. It validates every report against
 the flow contract and writes summaries atomically. Output directories must be

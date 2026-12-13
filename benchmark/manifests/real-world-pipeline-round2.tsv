@@ -1,9 +1,8 @@
 # Non-vendored public PDF corpus captured on 2026-08-21.
-# Validate byte_count and sha256 after download, then compare each file with itself using --strict.
+# Validate byte_count and sha256 after download, then compare each file with itself.
 # expected_exit records supported completion and intentionally explicit unsupported, unresolved, or fatal boundaries.
 # print_protection requires both password-file options with the public fixture password.
 # thuluth-features requires matching `TraditionalArabic` font-identity assertions for both sides.
-# pages-tree-refs exits 0 without --strict after retaining one valid page; strict remains incomplete.
 file_name	byte_count	sha256	feature	expected_exit	expected_result	source
 arxiv-attention.pdf	2215244	bdfaa68d8984f0dc02beaca527b76f207d99b666d31d1da728ee0728182df697	large-latex-research-paper	0	complete	https://arxiv.org/pdf/1706.03762
 digital-agency-summary-ja.pdf	1038572	c12ca72449c8a98b619a89559437e4de673c8877b49288138d9130749095b243	japanese-government-slides	0	complete	https://www.digital.go.jp/assets/contents/node/basic_page/field_ref_resources/b51af10d-39ff-44bf-9e1c-6a332e6bf4ea/d39a8ff0/20221109_meeting_administrative_research_working_group_outline_01.pdf

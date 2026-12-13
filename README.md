@@ -100,11 +100,8 @@ pdfdelta -q old.pdf new.pdf; echo $?            # exit status only, for CI
 pdfdelta inspect document.pdf --glyphs          # show extracted glyph evidence
 ```
 
-The text channel always uses the flow engine. `--engine flow` is accepted for
-compatibility and is a no-op; `--engine proof` exits `2` with a message naming
-the flow replacements. Old proof review bundles remain readable with
-`pdfdelta review list/show/render/import`. `--compact-json`, `--full-json`,
-`--trace-json`, `--review`, and `--agent-review` are flow capabilities.
+The text channel always uses the flow engine. Old proof review bundles remain
+readable with `pdfdelta review list/show/render/import`.
 
 For documents that are mostly continuous prose, `pdfdelta flow` reports a
 single token-level script that ignores line wrapping and page breaks:

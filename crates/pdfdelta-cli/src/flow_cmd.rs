@@ -902,7 +902,7 @@ pub(crate) struct FlowComparisonOptions<'a> {
     pub(crate) cache: Option<&'a crate::extraction_cache::ExtractionCache>,
 }
 
-/// One verified flow comparison shared by `pdfdelta flow` and `--engine flow`.
+/// One verified flow comparison shared by `pdfdelta flow` and the main command.
 pub(crate) struct FlowComparison {
     pub(crate) diff: Diff,
     pub(crate) stats: DiffStats,

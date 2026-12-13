@@ -47,7 +47,7 @@ static WORKER_ALLOCATOR: worker_allocator::WorkerAllocator = worker_allocator::W
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use crate::{
-    args::{Cli, Command, CompareCommand, Engine, resolve_color},
+    args::{Cli, Command, CompareCommand, resolve_color},
     compare::{ExitStatus, report_fatal_error},
     inspect::inspect_document,
 };
@@ -109,9 +109,6 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
     }
 }
 
-/// Explains that the proof engine was removed and names its replacements.
-const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
-
 fn main() -> ExitCode {
     allocator::configure();
     let cli = Cli::parse();
@@ -125,10 +122,6 @@ fn main() -> ExitCode {
     // worker thread that writes a diagnostic while this thread waits to join
     // it, which deadlocks: the lock is only re-entrant for this thread.
     let mut stderr = io::stderr();
-    if cli.engine == Some(Engine::Proof) {
-        report_fatal_error(&mut stderr, PROOF_ENGINE_REMOVED);
-        return ExitCode::from(ExitStatus::ExecutionError.code());
-    }
     match cli.command {
         Some(Command::TextEnvelope {
             input,

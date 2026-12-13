@@ -193,13 +193,12 @@ class NativePanelTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 native_panel.read_native_summary(self.report)
 
-    def test_capture_command_names_the_flow_engine_explicitly(self):
+    def test_capture_command_uses_the_native_text_report(self):
         pair = {"id": "pair", "old": {"path": "old.pdf"}, "new": {"path": "new.pdf"}}
         command = native_panel.capture_command(Path("pdfdelta"), self.root, pair,
                                                self.root / "report.json.gz")
-        self.assertIn("--engine", command)
-        self.assertEqual(command[command.index("--engine") + 1], "flow")
-        self.assertEqual(command.count("--engine"), 1)
+        self.assertIn("--native-text-only", command)
+        self.assertNotIn("--engine", command)
 
     def test_missing_or_mismatched_input_never_runs_engine(self):
         source = {"path": "source.pdf", "bytes": 3, "sha256": hashlib.sha256(b"pdf").hexdigest()}

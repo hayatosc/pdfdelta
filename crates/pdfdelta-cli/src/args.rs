@@ -41,14 +41,6 @@ pub struct Cli {
     #[arg(long, conflicts_with = "channels")]
     pub native_text_only: bool,
 
-    /// Text-diff engine used by the main command (default: flow).
-    ///
-    /// The proof engine has been removed. `--engine flow` is accepted for
-    /// compatibility and is the default; `--engine proof` exits with an error
-    /// that names the flow replacements for the proof-only options.
-    #[arg(long, value_enum, value_name = "ENGINE")]
-    pub engine: Option<Engine>,
-
     /// Write a machine-readable JSON comparison report to a file. A path
     /// ending in `.gz` is written as gzip while it is produced.
     #[arg(short = 'j', long, value_name = "PATH", requires = "new")]
@@ -99,13 +91,6 @@ pub struct Cli {
     /// Write a phase-by-phase diagnostic trace to a new JSON file.
     #[arg(long, value_name = "PATH", requires = "new")]
     pub trace_json: Option<PathBuf>,
-
-    /// Accepted for compatibility; this flag does not change the comparison.
-    ///
-    /// Incomplete evidence already selects exit code 3, and the flow engine has
-    /// no strictness mode.
-    #[arg(short = 's', long, requires = "new")]
-    pub strict: bool,
 
     /// Suppress human-readable diff output to standard output.
     #[arg(short = 'q', long, requires = "new")]
@@ -160,15 +145,6 @@ pub struct Cli {
     /// cache.
     #[arg(long, value_name = "DIR", requires = "new")]
     pub extraction_cache_dir: Option<PathBuf>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
-pub enum Engine {
-    /// The removed proof engine; an explicit selection exits with an error
-    /// naming the flow replacements.
-    Proof,
-    /// The token-stream flow engine for the text channel (default).
-    Flow,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -558,7 +534,7 @@ impl Command {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, ColorChoice, Command, Engine, ReviewCommand, ReviewDetail};
+    use super::{Cli, ColorChoice, Command, ReviewCommand, ReviewDetail};
 
     #[test]
     fn agent_case_budget_defaults_and_is_explicitly_bounded() {
@@ -590,20 +566,6 @@ mod tests {
                 "{invalid} should be rejected"
             );
         }
-    }
-
-    #[test]
-    fn parses_strict_comparison_mode() {
-        let cli = Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--strict"])
-            .expect("strict comparison arguments should parse");
-
-        assert!(cli.strict);
-        assert_eq!(cli.old.as_deref(), Some(std::path::Path::new("old.pdf")));
-        assert_eq!(cli.new.as_deref(), Some(std::path::Path::new("new.pdf")));
-
-        let cli_short = Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "-s"])
-            .expect("short strict flag should parse");
-        assert!(cli_short.strict);
     }
 
     #[test]
@@ -763,11 +725,6 @@ mod tests {
             Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--color", "sometimes"])
                 .is_err()
         );
-    }
-
-    #[test]
-    fn strict_mode_requires_a_new_document() {
-        assert!(Cli::try_parse_from(["pdfdelta", "old.pdf", "--strict"]).is_err());
     }
 
     #[test]
@@ -1043,24 +1000,7 @@ mod tests {
     }
 
     #[test]
-    fn flow_is_the_default_and_explicit_engine_values_parse() {
-        let default = Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf"])
-            .expect("default comparison arguments should parse");
-        assert_eq!(default.engine, None);
-
-        // The removed proof value still parses so the process can reject it
-        // with an explanation instead of a clap value error.
-        let proof = Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--engine", "proof"])
-            .expect("explicit proof should parse");
-        assert_eq!(proof.engine, Some(Engine::Proof));
-
-        let flow = Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--engine", "flow"])
-            .expect("explicit flow should parse");
-        assert_eq!(flow.engine, Some(Engine::Flow));
-    }
-
-    #[test]
-    fn flow_options_parse_without_an_engine_selection() {
+    fn flow_options_parse_on_the_main_command() {
         for arguments in [
             vec!["--review", "review"],
             vec!["--agent-review", "review"],
@@ -1071,8 +1011,7 @@ mod tests {
         ] {
             let mut command = vec!["pdfdelta", "old.pdf", "new.pdf"];
             command.extend(arguments);
-            let cli = Cli::try_parse_from(command).expect("flow option should parse");
-            assert_eq!(cli.engine, None);
+            Cli::try_parse_from(command).expect("flow option should parse");
         }
     }
 }

@@ -38,7 +38,6 @@ pdfdelta old.pdf new.pdf --color always        # force ANSI color
 | Option | Description |
 | --- | --- |
 | `--channels <LIST>` | Channels to compare: `text`, `visual`, `forms`, `relations`, `presentation`. Default: `text,visual,forms,relations`. |
-| `--engine <ENGINE>` | Text-diff engine for the main command. `flow` is the only engine and is the default; it is accepted for compatibility and is a no-op. `proof` was removed and exits `2` with a message naming the flow replacements. |
 | `--native-text-only` | Use the native-glyph text pipeline with compact JSON by default; `--full-json` selects the flow full report. Cannot be combined with `--channels` or `--review`. |
 | `-o, --output <PATH>` | Write the human-readable report to a new file instead of stdout. |
 | `-j, --json <PATH>` | Write the JSON report to a new file; a `.gz` suffix produces gzip. |
@@ -52,7 +51,6 @@ pdfdelta old.pdf new.pdf --color always        # force ANSI color
 | `--extraction-cache-dir <DIR>` | Reuse cached glyph extraction results. |
 | `--old-password-file`, `--new-password-file` | Read a side's password from a file. |
 | `--old-font-identity`, `--new-font-identity` | Assert an external font identity as `BASE_FONT=IDENTITY`. |
-| `-s, --strict` | Accepted for compatibility; it does not change the comparison. |
 
 `--compact-json` is an explicit alias for the default compact flow native
 report. `--full-json` selects the flow full report with per-token source
@@ -247,13 +245,7 @@ pdfdelta flow old.pdf new.pdf --limit-scale 2 --json flow.json.gz
 
 There is one text engine: the token-stream flow engine. It supplies the text
 channel; visual, forms, relations, and presentation keep their existing
-implementations. `--engine flow` is accepted for compatibility and is a no-op,
-because flow is already the default.
-
-`--engine proof` was removed. The option is still parsed only so the process
-can reject it with exit `2` and a stable message naming the flow replacements
-(`--trace-json`, `--compact-json`, `--full-json`, `--review`, `--agent-review`,
-and the standalone `pdfdelta flow` report). No output is written.
+implementations.
 
 Reports carry `"engine": "flow"` (inside the native compact envelope and in
 the multi-channel report) whenever flow runs, including a run whose selected
@@ -316,7 +308,7 @@ value pair.
 
 `--review` and `--agent-review` project flow's own token evidence.
 `--trace-json`, `--compact-json`, and `--full-json` are flow capabilities.
-`-o`, `-j` (including `.gz`), `-q`, `--color`, `-s`, `--limit-scale`, password
+`-o`, `-j` (including `.gz`), `-q`, `--color`, `--limit-scale`, password
 files, font identities, `--extraction-cache-dir`, `--channels`, and
 `--native-text-only` are supported. `--color always` styles the report with
 its ANSI conventions, `--color never` disables them, and the default `auto`

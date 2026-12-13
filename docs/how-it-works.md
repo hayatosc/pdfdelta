@@ -65,9 +65,6 @@ more unchanged pieces.
 `pdfdelta` has one text engine: the token-stream flow engine. Extraction and
 layout reconstruction are shared with the other channels, and the flow
 engine turns their comparison-visible glyphs into one verified token script.
-`--engine flow` is the default and is accepted as a compatibility no-op;
-the removed `--engine proof` value exits `2` instead of running a second
-engine.
 
 ### Extraction
 

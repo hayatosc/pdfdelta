@@ -346,7 +346,7 @@ def read_native_summary(path):
 def capture_command(binary, root, pair, report):
     """Build the explicit-flow command so a default change cannot alter captures."""
     return [str(binary), *(str(root / pair[side]["path"]) for side in ("old", "new")),
-            "--native-text-only", "--engine", "flow", "--limit-scale", "1", "--quiet", "--json", str(report)]
+            "--native-text-only", "--limit-scale", "1", "--quiet", "--json", str(report)]
 
 
 def capture_pair(binary, root, pair, destination, timeout, lock_fd=None, reserve=capture_guard.DEFAULT_RESERVE):
