@@ -78,8 +78,8 @@ conventions as the main flow text output.
 | Option | Description |
 | --- | --- |
 | `--json <PATH>` | Write the `pdfdelta-flow/1` JSON report; a `.gz` suffix produces gzip. |
-| `--tokens` | Also write token text to JSON Lines sidecars (`PATH.old-tokens.jsonl[.gz]`, `PATH.new-tokens.jsonl[.gz]`). |
-| `--geometry` | Include per-token page and bounding box in the JSON report. |
+| `--tokens` | Requires `--json`. Also write token text to JSON Lines sidecars (`PATH.old-tokens.jsonl`, `PATH.new-tokens.jsonl`); for a `PATH` ending in `.gz`, the `.gz` moves to the end of each sidecar name (`r.json.gz` gives `r.json.old-tokens.jsonl.gz`). |
+| `--geometry` | Requires `--json`. Include per-token page and bounding box in the JSON report. |
 | `--limit-scale <FACTOR>` | Scale extraction count limits and image worker CPU/wall budgets by a factor of at least 1. Parser limits and layout thresholds are unchanged. |
 
 Text output opens with a `flow summary` block: old and new token totals, equal

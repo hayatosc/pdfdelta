@@ -159,6 +159,22 @@ fn cached_and_in_process_candidates_produce_identical_output() {
 }
 
 #[test]
+fn token_and_geometry_output_require_a_json_report() {
+    // Both flags only add JSON output; without a report they would be
+    // silently ignored.
+    for flag in ["--tokens", "--geometry"] {
+        let output = run_flow(
+            &fixture("case3-typst", "old"),
+            &fixture("case3-typst", "new"),
+            &[flag],
+        );
+        assert_eq!(output.status.code(), Some(2), "{flag}");
+        assert!(stderr(&output).contains("--json"), "{}", stderr(&output));
+        assert!(output.stdout.is_empty(), "{flag}: nothing is compared");
+    }
+}
+
+#[test]
 fn cached_candidates_read_a_standard_input_side_once() {
     // The scaled path builds each side in a child process; the child, not
     // the parent, consumes standard input, and the result must match a

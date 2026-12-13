@@ -267,12 +267,14 @@ pub enum Command {
         #[arg(long, value_name = "PATH")]
         json: Option<PathBuf>,
 
-        /// Include every token text in the JSON report.
-        #[arg(long)]
+        /// Write every token text to JSON Lines sidecars beside the report:
+        /// `PATH.old-tokens.jsonl` and `PATH.new-tokens.jsonl`, where a
+        /// trailing `.gz` moves from `PATH` to the sidecar names.
+        #[arg(long, requires = "json")]
         tokens: bool,
 
         /// Include token geometry in the JSON report.
-        #[arg(long)]
+        #[arg(long, requires = "json")]
         geometry: bool,
 
         /// Scale extraction resource limits by a factor of at least 1.
