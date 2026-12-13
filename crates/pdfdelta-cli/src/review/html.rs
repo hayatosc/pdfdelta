@@ -31,6 +31,23 @@ fn escaped(out: &mut dyn Write, value: &str) -> io::Result<()> {
     Escaped(out).write_all(value.as_bytes())
 }
 
+/// Writes one PDF-derived scalar, showing control, bidi, and private-use
+/// characters as Unicode escapes so they cannot reorder or hide the excerpt.
+fn visible_scalar(out: &mut dyn Write, ch: char) -> io::Result<()> {
+    if (ch.is_control() && ch != '\n' && ch != '\t')
+        || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}')
+    {
+        escaped(out, &ch.escape_unicode().to_string())
+    } else {
+        escaped(out, ch.encode_utf8(&mut [0; 4]))
+    }
+}
+
+/// Writes PDF-derived text with [`visible_scalar`] for every character.
+fn visible_text(out: &mut dyn Write, value: &str) -> io::Result<()> {
+    value.chars().try_for_each(|ch| visible_scalar(out, ch))
+}
+
 struct Escaped<'a>(&'a mut dyn Write);
 
 impl Write for Escaped<'_> {
@@ -71,7 +88,7 @@ fn reasons(out: &mut dyn Write, values: &[String]) -> io::Result<()> {
         write!(out, "<ul>")?;
         for value in values {
             write!(out, "<li>")?;
-            escaped(out, value)?;
+            visible_text(out, value)?;
             write!(out, "</li>")?;
         }
         write!(out, "</ul>")?;
@@ -411,13 +428,7 @@ fn scalar(
     }
     match ch {
         None => write!(out, "[unmapped token]")?,
-        Some(ch)
-            if (ch.is_control() && ch != '\n' && ch != '\t')
-                || matches!(ch, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}' | '\u{e000}'..='\u{f8ff}' | '\u{f0000}'..='\u{ffffd}' | '\u{100000}'..='\u{10fffd}') =>
-        {
-            escaped(out, &ch.escape_unicode().to_string())?;
-        }
-        Some(ch) => escaped(out, ch.encode_utf8(&mut [0; 4]))?,
+        Some(ch) => visible_scalar(out, ch)?,
     }
     if marked {
         write!(out, "</mark>")?;
@@ -818,7 +829,7 @@ fn flow_section(
                 write!(out, " · page {page}")?;
             }
             write!(out, " · ")?;
-            escaped(out, issue["message"].as_str().unwrap_or(""))?;
+            visible_text(out, issue["message"].as_str().unwrap_or(""))?;
             write!(out, "</li>")?;
         }
         write!(out, "</ul>")?;
@@ -1015,7 +1026,7 @@ fn flow_side(
         if index > 0 {
             write!(out, " ")?;
         }
-        escaped(out, &token.text)?;
+        visible_text(out, &token.text)?;
     }
     if tokens.len() > head + tail {
         write!(out, " … [{} tokens elided] … ", tokens.len() - head - tail)?;
@@ -1024,7 +1035,7 @@ fn flow_side(
         if index > 0 {
             write!(out, " ")?;
         }
-        escaped(out, &token.text)?;
+        visible_text(out, &token.text)?;
     }
     write!(out, "</blockquote>")?;
     let mut pages: std::collections::BTreeMap<PageId, Option<Rect>> =
@@ -1083,6 +1094,16 @@ mod tests {
         assert_eq!(
             String::from_utf8(out).expect("UTF-8"),
             "<mark class=\"conditional\">\\u{f0a3}</mark>"
+        );
+    }
+
+    #[test]
+    fn flow_excerpt_text_shows_bidi_and_private_use_as_escapes() {
+        let mut out = Vec::new();
+        visible_text(&mut out, "a\u{202e}<b>\u{e000}").expect("visible text");
+        assert_eq!(
+            String::from_utf8(out).expect("UTF-8"),
+            "a\\u{202e}&lt;b&gt;\\u{e000}"
         );
     }
 }
