@@ -272,18 +272,8 @@ fn main() -> ExitCode {
                 let new = cli.new.as_deref().ok_or_else(|| {
                     DiffError::backend("cannot compare PDFs: NEW_PDF is required")
                 })?;
-                let old_password = cli
-                    .old_password_file
-                    .as_deref()
-                    .map(crate::fs::read_password_file)
-                    .transpose()
-                    .map_err(DiffError::backend)?;
-                let new_password = cli
-                    .new_password_file
-                    .as_deref()
-                    .map(crate::fs::read_password_file)
-                    .transpose()
-                    .map_err(DiffError::backend)?;
+                let old_password = crate::fs::read_side_password(cli.old_password_file.as_deref())?;
+                let new_password = crate::fs::read_side_password(cli.new_password_file.as_deref())?;
                 let old_fonts = crate::fs::parse_external_font_identities(&cli.old_font_identity)
                     .map_err(DiffError::backend)?;
                 let new_fonts = crate::fs::parse_external_font_identities(&cli.new_font_identity)

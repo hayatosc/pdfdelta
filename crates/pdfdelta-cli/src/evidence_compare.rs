@@ -19,8 +19,8 @@ use serde::Serialize;
 use crate::{
     args::{ColorChoice, ComparisonInput, ComparisonOptions, resolve_color},
     fs::{
-        MAX_PASSWORD_FILE_BYTES, input_read_diff_error, read_limited_typed,
-        read_password_file_typed, write_output_atomically, write_text_report_atomically,
+        input_read_diff_error, read_limited_typed, write_output_atomically,
+        write_text_report_atomically,
     },
 };
 
@@ -1047,13 +1047,7 @@ pub(crate) fn collect(
         input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
     })?;
     drop(read_span);
-    let password = input
-        .password_file
-        .map(read_password_file_typed)
-        .transpose()
-        .map_err(|error| {
-            input_read_diff_error(error, "password file bytes", MAX_PASSWORD_FILE_BYTES)
-        })?;
+    let password = crate::fs::read_side_password(input.password_file)?;
     let (store, page_refs) = {
         let _native = crate::profile::span("native_worker_collect");
         crate::native_worker::collect(
