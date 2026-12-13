@@ -69,8 +69,9 @@ enum Command {
         /// Add up to this many page-merge cases per document.
         #[arg(long, default_value_t = 0)]
         merges: usize,
-        /// Uniform extraction-limit scale; large documents may need > 1.
-        #[arg(long, default_value_t = 1.0)]
+        /// Uniform extraction-limit scale of at least 1; large documents may
+        /// need more.
+        #[arg(long, default_value_t = 1.0, value_parser = parse_limit_scale)]
         limit_scale: f64,
         /// Write every constructed old/new PDF pair here for reproduction.
         #[arg(long, value_name = "DIR")]
@@ -1003,11 +1004,48 @@ fn actual_label(kinds: &[ChangeKind]) -> String {
     }
 }
 
+/// Parses `--limit-scale` with the comparison pipeline's own rule, so a
+/// value that would weaken the default limits is rejected up front.
+fn parse_limit_scale(value: &str) -> Result<f64, String> {
+    let scale = value
+        .parse::<f64>()
+        .map_err(|error| format!("invalid limit scale {value:?}: {error}"))?;
+    pdfdelta_core::options::validate_limit_scale(scale).map_err(|error| error.to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use pdfdelta_bench::evaluator::GeneratedTokenMetrics;
 
     use super::*;
+
+    #[test]
+    fn flow_metamorphic_rejects_invalid_limit_scales() {
+        // A scale below 1 was silently clamped and `inf` panicked later.
+        for scale in ["0.5", "inf", "NaN", "-1"] {
+            assert!(
+                Cli::try_parse_from([
+                    "pdfbench",
+                    "flow-metamorphic",
+                    "doc.pdf",
+                    "--limit-scale",
+                    scale
+                ])
+                .is_err(),
+                "{scale}"
+            );
+        }
+        assert!(
+            Cli::try_parse_from([
+                "pdfbench",
+                "flow-metamorphic",
+                "doc.pdf",
+                "--limit-scale",
+                "2"
+            ])
+            .is_ok()
+        );
+    }
 
     #[test]
     fn read_bounded_file_accepts_the_limit_and_rejects_one_byte_more() {
