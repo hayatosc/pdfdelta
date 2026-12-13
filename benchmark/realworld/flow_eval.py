@@ -339,13 +339,29 @@ def _next_non_numeric(tokens: list[str], index: int) -> str:
     return ""
 
 
+# Change kinds whose spans keep their text (the report spells kinds with
+# hyphens); they are not content changes.
+TEXT_PRESERVING_KINDS = frozenset({"layout-only", "reading-order"})
+
+
 def change_ranges(changes: list[dict], side: str) -> list[tuple[int, int, str]]:
     key = "old" if side == "old" else "new"
     return [
         (change[key][0], change[key][1], change["kind"])
         for change in changes
-        if change["kind"] != "layout_only" and change[key][0] != change[key][1]
+        if change["kind"] not in TEXT_PRESERVING_KINDS
+        and change[key][0] != change[key][1]
     ]
+
+
+def kind_totals(changes: list[dict]) -> collections.Counter:
+    """Token counts per change kind and side, keyed like ``layout_only_old``."""
+    totals = collections.Counter()
+    for change in changes:
+        kind = change["kind"].replace("-", "_")
+        totals[f"{kind}_old"] += change["old"][1] - change["old"][0]
+        totals[f"{kind}_new"] += change["new"][1] - change["new"][0]
+    return totals
 
 
 def covered_fraction(indices: list[int], changes: list[dict], side: str) -> float:
@@ -798,10 +814,7 @@ def evaluate(
     changes = data["changes"]
     furniture = data.get("furniture", {})
     moves = [change for change in changes if change["kind"] == "move"]
-    totals = collections.Counter()
-    for change in changes:
-        totals[f"{change['kind']}_old"] += change["old"][1] - change["old"][0]
-        totals[f"{change['kind']}_new"] += change["new"][1] - change["new"][0]
+    totals = kind_totals(changes)
     old_scan = scan_side(
         report, "old", changes, expected, furniture_sequences(furniture, "old")
     )

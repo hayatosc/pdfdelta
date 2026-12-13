@@ -59,6 +59,25 @@ class OracleTokenizerTests(unittest.TestCase):
         )
         self.assertEqual(flow_eval.oracle_order_agreement([], []), (1.0, 0))
 
+    def test_change_ranges_skip_changes_that_keep_the_text(self):
+        # The CLI spells kinds with hyphens; layout-only and reading-order
+        # spans keep their text and must not count as content changes.
+        changes = [
+            {"kind": "replace", "old": [0, 1], "new": [0, 1]},
+            {"kind": "layout-only", "old": [1, 4], "new": [1, 4]},
+            {"kind": "reading-order", "old": [4, 6], "new": [4, 6]},
+        ]
+        self.assertEqual(flow_eval.change_ranges(changes, "old"), [(0, 1, "replace")])
+
+    def test_kind_totals_use_report_field_names(self):
+        changes = [
+            {"kind": "layout-only", "old": [1, 4], "new": [1, 4]},
+            {"kind": "move", "old": [4, 6], "new": [7, 9]},
+        ]
+        totals = flow_eval.kind_totals(changes)
+        self.assertEqual(totals["layout_only_old"], 3)
+        self.assertEqual(totals["move_new"], 2)
+
 
 if __name__ == "__main__":
     unittest.main()
