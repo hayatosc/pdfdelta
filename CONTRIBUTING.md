@@ -1,8 +1,8 @@
 # Contributing to pdfdelta
 
 Thanks for your interest in improving pdfdelta. This guide covers the
-development setup and the checks every change must pass. Repository working
-agreements, including architecture invariants, are in [`AGENTS.md`](AGENTS.md).
+development setup and the checks every change must pass. Design principles
+are in [`docs/how-it-works.md`](docs/how-it-works.md).
 
 ## Setup
 

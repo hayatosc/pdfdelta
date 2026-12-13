@@ -206,7 +206,6 @@ The full list is in [`docs/limitations.md`](docs/limitations.md).
 | [`docs/limitations.md`](docs/limitations.md) | Known gaps and unsupported inputs |
 | [`docs/agent-review.md`](docs/agent-review.md) | Agent review bundle contract |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Acceptance tests and benchmark tooling |
-| [`docs/SPEC.md`](docs/SPEC.md) | Technical specification and design contracts |
 
 ## Project layout
 
@@ -220,8 +219,7 @@ crates/pdfdelta-bench   Benchmark and evaluation tooling (pdfbench)
 ## Contributing
 
 Contributions are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the
-development setup and quality checks, and [`AGENTS.md`](AGENTS.md) for the
-architecture rules.
+development setup and quality checks.
 
 ## License
 

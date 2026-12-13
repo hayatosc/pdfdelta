@@ -159,18 +159,13 @@ fn parser_library_types_stay_behind_the_pdf_facade() {
 }
 
 #[test]
-fn only_the_readme_links_the_specification() {
-    // Comments and documents must be self-contained; section numbers drift
-    // whenever the specification is reorganized.
+fn nothing_cites_the_removed_specification() {
+    // The separate specification was removed: comments and documents state
+    // their contracts themselves, so a citation would dangle.
     // Assembled at runtime so this file does not match its own patterns.
     let specification = concat!("SPEC", ".md");
     let section_sign = '\u{a7}';
-    let linked = Path::new("docs").join(specification);
-    let exempt = [Path::new("README.md"), linked.as_path()];
     for path in authored_files() {
-        if exempt.contains(&path.as_path()) {
-            continue;
-        }
         for (number, line) in read(&path).lines().enumerate() {
             let cites_section = line.char_indices().any(|(index, character)| {
                 character == section_sign
@@ -180,8 +175,8 @@ fn only_the_readme_links_the_specification() {
             });
             assert!(
                 !line.contains(specification) && !cites_section,
-                "{}:{}: only README.md may link the specification; describe the \
-                 contract here instead of citing it",
+                "{}:{}: the specification was removed; describe the contract here \
+                 instead of citing it",
                 path.display(),
                 number + 1
             );
