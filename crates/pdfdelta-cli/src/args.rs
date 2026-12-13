@@ -101,12 +101,12 @@ pub struct Cli {
     )]
     pub color: ColorChoice,
 
-    /// Scale flow extraction and shared footer-matching resource limits by a
+    /// Scale flow extraction, footer-matching, and worker resource limits by a
     /// factor of at least 1.
     ///
-    /// This scales flow extraction count limits uniformly and the shared
-    /// footer-matching work limit. Parser limits and layout thresholds are
-    /// unchanged.
+    /// This scales flow extraction count limits uniformly, the shared
+    /// footer-matching work limit, and the render and image worker CPU and
+    /// wall-clock budgets. Parser limits and layout thresholds are unchanged.
     #[arg(
         long,
         value_name = "FACTOR",
@@ -280,8 +280,9 @@ pub enum Command {
         /// Scale extraction resource limits by a factor of at least 1.
         ///
         /// Large documents can exceed the default glyph, operator, and decoded
-        /// byte budgets. This scales extraction count limits uniformly; parser
-        /// limits and layout thresholds are unchanged.
+        /// byte budgets. This scales extraction count limits uniformly and the
+        /// image worker CPU and wall-clock budgets; parser limits and layout
+        /// thresholds are unchanged.
         #[arg(
             long,
             value_name = "FACTOR",
