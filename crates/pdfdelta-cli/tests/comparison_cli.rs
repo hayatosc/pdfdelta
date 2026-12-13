@@ -1582,6 +1582,10 @@ fn channel_report_omits_issues_of_unselected_channels() {
         "{report}"
     );
     assert!(!report.contains("Unresolved"), "{report}");
+    // Scope observations are rare and never select the exit; zero counts
+    // would only add jargon to every report.
+    assert!(report.contains("\nTyped changes: 0\n"), "{report}");
+    assert!(!report.contains("non-owning"), "{report}");
 }
 
 #[test]

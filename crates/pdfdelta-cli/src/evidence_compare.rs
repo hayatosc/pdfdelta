@@ -660,10 +660,19 @@ pub fn compare(
         )?;
     }
     let mut text = format!(
-        "Document comparison: {}\nTyped changes: {changes}\nInferred changes: {inferred_changes}\nScope content changes (B; non-owning): {scope_content_changes}\nInferred scope changes (C; non-owning): {inferred_scope_changes}\n",
+        "Document comparison: {}\nTyped changes: {changes}\nInferred changes: {inferred_changes}\n",
         if complete { "complete" } else { "incomplete" }
     );
     let _text_report = crate::profile::span("text_report");
+    // Scope observations never select the exit; zero counts would only add
+    // jargon to every report.
+    if scope_content_changes + inferred_scope_changes > 0 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            text,
+            "Scope content changes (B; non-owning): {scope_content_changes}\nInferred scope changes (C; non-owning): {inferred_scope_changes}"
+        );
+    }
     for coverage in &report.coverage {
         use std::fmt::Write as _;
         let _ = writeln!(
