@@ -158,6 +158,36 @@ fn cached_and_in_process_candidates_produce_identical_output() {
     }
 }
 
+#[test]
+fn cached_candidates_read_a_standard_input_side_once() {
+    // The scaled path builds each side in a child process; the child, not
+    // the parent, consumes standard input, and the result must match a
+    // comparison of the same bytes from a file.
+    let old = fixture("case3-typst", "old");
+    let new = fixture("case3-typst", "new");
+    let from_file = run_flow(&old, &new, &["--limit-scale", "2"]);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg("flow")
+        .arg("-")
+        .arg(&new)
+        .args(["--limit-scale", "2"])
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .expect("pdfdelta flow should start");
+    {
+        use std::io::Write as _;
+        let mut stdin = child.stdin.take().expect("stdin");
+        stdin
+            .write_all(&fs::read(&old).expect("fixture"))
+            .expect("write stdin");
+    }
+    let from_stdin = child.wait_with_output().expect("pdfdelta flow should run");
+    assert_eq!(from_stdin.status.code(), Some(1), "{}", stderr(&from_stdin));
+    assert_eq!(stdout(&from_stdin), stdout(&from_file));
+}
+
 #[cfg(debug_assertions)]
 #[test]
 fn failed_candidate_builder_exits_two_without_a_report() {
