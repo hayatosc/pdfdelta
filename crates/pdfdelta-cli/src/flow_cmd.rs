@@ -215,22 +215,32 @@ pub(crate) struct CacheDirectory(PathBuf);
 
 impl CacheDirectory {
     pub(crate) fn create() -> Result<Self, DiffError> {
-        let sequence = CACHE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("pdfdelta-diff-{}-{sequence}", std::process::id()));
-        std::fs::create_dir(&path).map_err(|error| {
-            DiffError::backend(format!("cannot create the flow cache directory: {error}"))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).map_err(
-                |error| {
-                    DiffError::backend(format!("cannot protect the flow cache directory: {error}"))
-                },
-            )?;
+        // The name is predictable, so it is created atomically with its final
+        // mode and a name another user already holds is skipped, not reused.
+        const ATTEMPTS: usize = 1_024;
+        for _ in 0..ATTEMPTS {
+            let sequence = CACHE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("pdfdelta-diff-{}-{sequence}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(DiffError::backend(format!(
+                        "cannot create the flow cache directory: {error}"
+                    )));
+                }
+            }
         }
-        Ok(Self(path))
+        Err(DiffError::backend(format!(
+            "cannot create the flow cache directory: {ATTEMPTS} candidate names already exist"
+        )))
     }
 
     pub(crate) fn file(&self, side: &str) -> PathBuf {
@@ -3109,6 +3119,36 @@ fn join_tokens(tokens: &[pdfdelta_diff::Token]) -> String {
 mod tests {
     use super::*;
     use pdfdelta_core::model::PageId;
+
+    #[test]
+    fn cache_directory_skips_pre_created_names_and_is_private() {
+        // Another local user can predict the name; a pre-created directory
+        // must not make the comparison fail or be reused.
+        let next = CACHE_SEQUENCE.load(std::sync::atomic::Ordering::Relaxed);
+        let taken: Vec<_> = (next..next + 3)
+            .map(|sequence| {
+                std::env::temp_dir()
+                    .join(format!("pdfdelta-diff-{}-{sequence}", std::process::id()))
+            })
+            .collect();
+        for path in &taken {
+            let _ = std::fs::create_dir(path);
+        }
+        let directory = CacheDirectory::create().expect("a fresh cache directory");
+        assert!(!taken.contains(&directory.0), "{}", directory.0.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&directory.0)
+                .expect("cache directory metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        for path in &taken {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
 
     fn issue(kind: ExtractionIssueKind, scope: ExtractionScope) -> ExtractionIssue {
         ExtractionIssue::new(kind, scope, "test issue").expect("issue is valid")
