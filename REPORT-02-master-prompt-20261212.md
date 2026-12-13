@@ -1,9 +1,9 @@
 # Report: master prompt (prompt 02)
 
-**Summary.** Run with no options, pdfdelta does not do its one job well. It
-never showed what changed, and it cannot say "nothing changed". This branch
-fixes the first problem, removes three pieces of leftover noise, and proposes
-how to fix the second.
+**Summary.** Run with no options, pdfdelta did not do its one job well. It
+never showed what changed, and it could not say "nothing changed". This branch
+fixes both, removes three pieces of leftover noise, and defers the large
+deletions (Q2–Q4) until the real-world panels can prove them.
 
 ## Sources read
 
@@ -46,8 +46,11 @@ could not check.
      what "honest" should cost.
    - Your intent is a trustworthy verdict, so the default channels should be
      the ones that *can* finish: `text,forms`. Visual and relations should be
-     opt-in until they can complete. I did **not** change this, because you
-     decided it explicitly 20 days ago. It is question Q1 below.
+     opt-in until they can complete.
+   - This reverses your explicit decision of 11-23. The run rules answer "go
+     ahead" to every question, so I made the change as its own commit,
+     `d6700591`, which can be reverted on its own. Both invariance fixtures now
+     exit 0 by default.
 2. **Three ways to compare text.**
    - The default command, `--native-text-only`, and `pdfdelta flow` run the
      same engine.
@@ -85,11 +88,12 @@ could not check.
   text") was closed in August, but this reappeared after the engine switch.
   *Fixed in `3a5a1134`.*
 - A default verdict of "no change" (exit 0) for any real document with pages.
-  This is Q1.
+  *Fixed in `d6700591` (Q1).*
 
 **What we think we have but don't**
-- "CI-friendly … stable exit codes" (README). The default exit is 3 on
-  identical files, so CI cannot use the default command.
+- "CI-friendly … stable exit codes" (README). The default exit was 3 on
+  identical files, so CI could not use the default command. *Fixed in
+  `d6700591`.*
 - `--strict` ("does not change the comparison") and `--engine flow` (a no-op).
   They looked like options but did nothing. *Removed in `e4b1f46f`.*
 
@@ -161,8 +165,8 @@ inside the 6 GB scope.
 | --- | --- | --- | --- |
 | Identical files, `flow` | 0 | 0 | proven |
 | Identical files, `--channels text` | 0 | 0 | proven |
-| Identical files, default channels | 0 by intent | **3** | proven (Q1) |
-| Line-wrap and page-break fixtures (case1, case2), default | 0 | **3** | proven (Q1) |
+| Identical files, default channels | 0 by intent | **3** before, 0 after `d6700591` | proven |
+| Line-wrap and page-break fixtures (case1, case2), default | 0 | **3** before, 0 after `d6700591` (pinned by `default_command_reports_no_change_for_reflowed_documents`) | proven |
 | Same fixtures, `--channels text` and `flow` | 0 | 0 | proven |
 | case3 (10 → 20), all three entry points | 1 | 1 | proven |
 | Old and new swapped | 1 | 1 | proven |
@@ -205,6 +209,26 @@ made explicitly on 11-23.
   flag still exits 2 through the argument parser.
 - `86ef583d`: hides zero scope-observation counts in the report header. The
   test was written first and seen failing.
+- `d6700591` (Q1): the default channels are now `text,forms`.
+  - The new test was written first.
+  - Changing the default broke 12 existing tests. Every one of them was
+    testing the visual or relations channel through the default set, so each
+    now selects `--channels text,visual,forms,relations` explicitly, keeping
+    its assertions unchanged.
+
+### Questions deferred, with reasons
+
+- **Q2 and Q3** (delete the relations, presentation and scope machinery; bump
+  the schema). These delete about 20k lines and change the JSON contract. This
+  project's own standard of proof is the 64-pair native and 36-pair channel
+  panels, and their PDFs are not in this worktree. Deleting first and proving
+  later would break the "prove it, don't assume it" rule, so this waits for a
+  run with the panels.
+- **Q4** (one text-only spelling). `--native-text-only` writes the compact
+  native schema that the benchmark tooling (`native_panel.py`,
+  `compact_capture.py`) reads, while `flow` writes `pdfdelta-flow/1`. Merging
+  them means migrating those readers. That is the same schema decision as Q3,
+  so it is deferred with it.
 
 ## Not verified
 
