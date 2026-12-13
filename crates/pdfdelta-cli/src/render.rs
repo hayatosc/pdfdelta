@@ -1143,9 +1143,21 @@ pub fn restrict_process_with(
         address_space,
         later_address_space.unwrap_or(address_space),
     )?;
-    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds, cpu_seconds)?;
+    let (soft, hard) = cpu_rlimit(cpu_seconds);
+    install_limit(Resource::Cpu, "RLIMIT_CPU", soft, hard)?;
     install_limit(Resource::Core, "RLIMIT_CORE", 0, 0)?;
     Ok(())
+}
+
+/// Soft and hard `RLIMIT_CPU` values for a CPU budget.
+///
+/// The soft limit delivers `SIGXCPU`, which [`cpu_limit_termination`] reports
+/// as the CPU budget. The hard limit sits one second later and only kills a
+/// worker that ignores `SIGXCPU`. Linux checks the hard limit first, so equal
+/// limits would end every exhausted worker with an unclassified `SIGKILL`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cpu_rlimit(cpu_seconds: u64) -> (u64, u64) {
+    (cpu_seconds, cpu_seconds.saturating_add(1))
 }
 
 /// Raises the worker's address-space ceiling to the installed hard limit.
@@ -1503,6 +1515,23 @@ mod tests {
         assert_eq!(error.0, EvidenceFailure::ResourceLimit);
         assert!(error.1.contains("CPU budget"), "{}", error.1);
         assert!(!error.1.contains("wall-clock safety"), "{}", error.1);
+    }
+
+    #[test]
+    fn installed_cpu_limits_end_in_sigxcpu_not_sigkill() {
+        // Linux checks the hard limit first, so a soft limit equal to the
+        // hard one kills with SIGKILL and the CPU budget would be reported as
+        // a backend failure.
+        let (soft, hard) = cpu_rlimit(1);
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("ulimit -S -t {soft}; ulimit -H -t {hard}; while :; do :; done"),
+        ]);
+        let error = run_bounded(&mut command, &[], 64, Duration::from_secs(10))
+            .expect_err("a cpu-exhausted worker must not be reported as healthy");
+        assert_eq!(error.0, EvidenceFailure::ResourceLimit, "{}", error.1);
+        assert!(error.1.contains("CPU budget"), "{}", error.1);
     }
 
     #[test]
