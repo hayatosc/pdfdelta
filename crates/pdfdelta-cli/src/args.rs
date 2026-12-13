@@ -29,12 +29,7 @@ pub struct Cli {
     pub new: Option<PathBuf>,
 
     /// Content channels to compare through the shared evidence pipeline.
-    #[arg(
-        long,
-        value_enum,
-        value_delimiter = ',',
-        default_value = "text,visual,forms,relations"
-    )]
+    #[arg(long, value_enum, value_delimiter = ',', default_value = "text,forms")]
     pub channels: Vec<ComparisonChannel>,
 
     /// Compare only extracted native glyphs and write the flow-native text report.

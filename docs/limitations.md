@@ -336,19 +336,16 @@ output space, bounded independently of existing comparisons.
   In the 36-pair real-world corpus, 35 pairs exit `1` through an intact text
   detection; only `mhlw-care-skills` stays exit `3` because its flow text
   extraction itself is broken.
-- Exit `0` is not reachable with the default channel set for a document with
-  pages yet. Page rasters are review context and are not produced unless a
-  requested output reads their pixels, so each page leaves the visual inventory
-  incomplete (with an explicit "not rendered" reason for a plain comparison),
-  and native
-  relation endpoints and semantic relationships are not established for a
-  tagged document, so relations stays unexamined; a pair where both inputs
-  prove no relation source has a complete empty inventory. An identical or
-  purely reflowed document
-  therefore exits `3` with `exit_basis: "unexamined_evidence"` and
-  `comparison_complete: false`, not `0`. `--channels text`, `--channels
-  text,forms`, and `--native-text-only` report the verdict of the channels
-  they select; they exit `0` when those channels are complete and unchanged.
+- The opt-in `visual` and `relations` channels cannot complete for a document
+  with pages yet, which is why the default channels are `text,forms`. Page
+  rasters are review context and are not produced unless a requested output
+  reads their pixels, so each page leaves the visual inventory incomplete (with
+  an explicit "not rendered" reason for a plain comparison), and native relation
+  endpoints and semantic relationships are not established for a tagged
+  document, so relations stays unexamined; a pair where both inputs prove no
+  relation source has a complete empty inventory. With either channel
+  selected, an identical or purely reflowed document exits `3` with
+  `exit_basis: "unexamined_evidence"` and `comparison_complete: false`, not `0`.
 - A text extraction issue about a page whose only possible text is inside
   painted images is unexamined text evidence, not ignored: it cannot allow exit
   `0` (or a "complete unchanged" text channel) but does not block a flow text

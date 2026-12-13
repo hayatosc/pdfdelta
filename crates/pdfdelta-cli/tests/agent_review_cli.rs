@@ -15,6 +15,10 @@ use std::{
 use lopdf::{Document, Object, Stream, dictionary};
 use serde_json::Value;
 
+/// Every channel the main command can compare, selected explicitly by tests
+/// of the opt-in visual and relations channels.
+const ALL_CHANNELS: &str = "text,visual,forms,relations";
+
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 /// Removes object members whose value is null.
@@ -564,6 +568,8 @@ fn an_incomplete_comparison_still_publishes_a_readable_bundle() {
     // recording that other selected evidence remains unexamined; the bundle is
     // still usable and carries the same verdict.
     let comparison = run(&[
+        "--channels",
+        ALL_CHANNELS,
         old.to_str().expect("path"),
         new.to_str().expect("path"),
         "--agent-review",
@@ -1196,7 +1202,11 @@ fn decisions_file(
 fn exported_bundle(directory: &TestDirectory, name: &str) -> PathBuf {
     let (old, new) = fixture(directory);
     let bundle = directory.join(name);
+    // All channels, so the bundle carries unexamined visual and relation
+    // cases besides the text change.
     run(&[
+        "--channels",
+        ALL_CHANNELS,
         old.to_str().expect("path"),
         new.to_str().expect("path"),
         "--agent-review",

@@ -37,7 +37,7 @@ pdfdelta old.pdf new.pdf --color always        # force ANSI color
 
 | Option | Description |
 | --- | --- |
-| `--channels <LIST>` | Channels to compare: `text`, `visual`, `forms`, `relations`, `presentation`. Default: `text,visual,forms,relations`. |
+| `--channels <LIST>` | Channels to compare: `text`, `visual`, `forms`, `relations`, `presentation`. Default: `text,forms`. |
 | `--native-text-only` | Use the native-glyph text pipeline with compact JSON by default; `--full-json` selects the flow full report. Cannot be combined with `--channels` or `--review`. |
 | `-o, --output <PATH>` | Write the human-readable report to a new file instead of stdout. |
 | `-j, --json <PATH>` | Write the JSON report to a new file; a `.gz` suffix produces gzip. |
@@ -351,6 +351,7 @@ comparison does not spend correspondence budgets on unrelated body text.
 
 ```bash
 pdfdelta old.pdf new.pdf --channels text          # text only
+pdfdelta old.pdf new.pdf --channels text,forms,visual,relations  # every channel
 pdfdelta old.pdf new.pdf --channels text,visual   # text and image changes
 pdfdelta old.pdf new.pdf --channels visual        # image changes only
 ```
@@ -393,18 +394,16 @@ even when the comparison is incomplete. Check `exit_basis` and
 when a detected difference coexists with incomplete evidence, naming the
 detecting channel when it is not text.
 
-Exit `0` requires every selected channel to be complete. With the default
-channels that is not reachable yet for a document with pages: rendered page
-rasters are retained for review but not compared, so each rendered page leaves
-the visual inventory incomplete, and native relation endpoints and semantic
-relationships are not established for a tagged document, so the relations
-channel stays unexamined (pairs where both inputs prove no relation source have
-a complete empty relations inventory). An identical or purely reflowed document
-with pages therefore exits `3` with
-`exit_basis: "unexamined_evidence"`, not `0`. Select the channels whose
-verdict you need: `--channels text` and `--native-text-only` exit `0` when the
-text evidence is complete and unchanged, and `--channels text,forms` adds the
-saved-field verdict without the visual and relation gaps.
+Exit `0` requires every selected channel to be complete. The default channels,
+`text,forms`, can be: an identical or purely reflowed document exits `0`. The
+opt-in `visual` and `relations` channels cannot complete yet for a document
+with pages: rendered page rasters are retained for review but not compared, so
+each rendered page leaves the visual inventory incomplete, and native relation
+endpoints and semantic relationships are not established for a tagged
+document, so the relations channel stays unexamined (pairs where both inputs
+prove no relation source have a complete empty relations inventory). With
+either of them selected, an unchanged document with pages exits `3` with
+`exit_basis: "unexamined_evidence"`, not `0`.
 
 In the channel pipeline, only established (typed) changes select exit `1`.
 Inferred changes, which depend on an interpretation such as a reconstructed

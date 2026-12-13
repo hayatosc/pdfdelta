@@ -11,6 +11,10 @@ use lopdf::{
 };
 use serde_json::Value;
 
+/// Every channel the main command can compare, selected explicitly by tests
+/// of the opt-in visual and relations channels.
+const ALL_CHANNELS: &str = "text,visual,forms,relations";
+
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory(PathBuf);
@@ -1570,6 +1574,29 @@ fn channel_report_lists_the_changed_text() {
 }
 
 #[test]
+fn default_command_reports_no_change_for_reflowed_documents() {
+    // The line-wrap and page-break release cases must be decidable without
+    // options: exit 0, not "unexamined" because of opt-in channels.
+    for case in ["case1-japanese-typst", "case2-japanese-typst"] {
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/external")
+            .join(case);
+        let output = run_default_engine(
+            &fixture_dir.join("old.pdf"),
+            &fixture_dir.join("new.pdf"),
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{case}: {}{}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn channel_report_omits_issues_of_unselected_channels() {
     let old = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("../../fixtures/external/case3-typst")
@@ -1822,7 +1849,7 @@ fn compare(old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
 }
 
 #[test]
-fn default_contract_retains_image_evidence_without_claiming_complete_coverage() {
+fn all_channels_contract_retains_image_evidence_without_claiming_complete_coverage() {
     let directory = TestDirectory::new();
     let input = directory.join("image.pdf");
     let report = directory.join("document.json");
@@ -1879,6 +1906,7 @@ fn default_contract_retains_image_evidence_without_claiming_complete_coverage() 
         assert_eq!(text["new_inventory_complete"], false);
     }
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(["--channels", ALL_CHANNELS])
         .arg(&input)
         .arg(&input)
         .arg("--json")
@@ -1984,6 +2012,7 @@ fn default_contract_retains_image_evidence_without_claiming_complete_coverage() 
 
         // Equal dimensions and page counts cannot substitute for source identity.
         let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+            .args(["--channels", ALL_CHANNELS])
             .args(["render-page", "0", "1", "72", "72", "4294967295", "0"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2400,14 +2429,14 @@ fn default_channels_no_detection_with_broken_forms_is_exit_three() {
 }
 
 #[test]
-fn default_channels_forms_only_change_still_exits_one() {
+fn all_channels_forms_only_change_still_exits_one() {
     let directory = TestDirectory::new();
     let old = directory.join("forms-only-old.pdf");
     let new = directory.join("forms-only-new.pdf");
     stored_fields_fixture(&old, &[("revenue", "100"), ("profit", "20")]);
     stored_fields_fixture(&new, &[("revenue", "120"), ("profit", "20")]);
     let report = directory.join("forms-only.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     // Identical text and no broken evidence: the forms value change is a
     // detected difference even though visual evidence stays unexamined.
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -2993,6 +3022,7 @@ fn external_vertical_text_preserves_evidence_across_page_moves_and_edits() {
         let directory = TestDirectory::new();
         let destination = directory.join("report.json");
         let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+            .args(["--channels", ALL_CHANNELS])
             .arg(&old)
             .arg(fixtures.join(format!("{name}.pdf")))
             .arg("--json")
@@ -3450,14 +3480,21 @@ fn write_pdf_with_structure(path: &Path, lines: &[&str], structure_root: Option<
     document.save(path).expect("fixture PDF should serialize");
 }
 
-fn run_default_report(old: &Path, new: &Path, report: &Path) -> Output {
+fn run_all_channels(old: &Path, new: &Path, extra: &[&str]) -> Output {
+    let mut arguments = vec!["--channels", ALL_CHANNELS];
+    arguments.extend_from_slice(extra);
+    run_default_engine(old, new, &arguments)
+}
+
+fn run_all_channels_report(old: &Path, new: &Path, report: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(["--channels", ALL_CHANNELS])
         .arg(old)
         .arg(new)
         .arg("--json")
         .arg(report)
         .output()
-        .expect("default comparison CLI")
+        .expect("all-channel comparison CLI")
 }
 
 fn positioned_words(text: &str) -> String {
@@ -3913,14 +3950,14 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
 }
 
 #[test]
-fn default_channels_report_unexamined_visual_evidence_without_detected_change() {
+fn all_channels_report_unexamined_visual_evidence_without_detected_change() {
     let directory = TestDirectory::new();
     let old = directory.join("identical-old.pdf");
     let new = directory.join("identical-new.pdf");
     write_pdf(&old, &["A generic paragraph remains stable"]);
     write_pdf(&new, &["A generic paragraph remains stable"]);
     let report = directory.join("identical-default.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     // The native text channel is complete; the visual channel retains page
     // rasters without certifying renderer coverage, so the default channels
     // are unexamined rather than broken.
@@ -3948,7 +3985,7 @@ fn untagged_pair_reports_a_complete_empty_relation_inventory() {
     write_pdf(&old, &["A generic paragraph remains stable"]);
     write_pdf(&new, &["A generic paragraph remains stable"]);
 
-    let output = run_default_report(&old, &new, &report);
+    let output = run_all_channels_report(&old, &new, &report);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&report);
     assert_eq!(report["comparison"]["relation_inventory"], "complete_empty");
@@ -3993,7 +4030,7 @@ fn a_single_tagged_source_keeps_relations_unexamined() {
         })),
     );
 
-    let output = run_default_report(&old, &new, &report);
+    let output = run_all_channels_report(&old, &new, &report);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&report);
     assert!(report["comparison"].get("relation_inventory").is_none());
@@ -4030,7 +4067,7 @@ fn an_unreadable_structure_root_remains_broken_relation_evidence() {
         })),
     );
 
-    let output = run_default_report(&old, &new, &report);
+    let output = run_all_channels_report(&old, &new, &report);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&report);
     assert!(report["comparison"].get("relation_inventory").is_none());
@@ -4052,7 +4089,7 @@ fn tagged_structure_key_obligations_are_unexamined_not_broken() {
     assert!(old.exists() && new.exists(), "vendored fixture must exist");
     let directory = TestDirectory::new();
     let report = directory.join("tagged-default.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     // The Typst structure tree has no element IDs. The resulting key
     // obligation records missing membership, not examined-and-untrustworthy
     // evidence, so the line-wrap-only pair exits 3 as unexamined.
@@ -4088,7 +4125,7 @@ fn tagged_structure_key_obligations_do_not_block_a_text_detection() {
     assert!(old.exists() && new.exists(), "vendored fixture must exist");
     let directory = TestDirectory::new();
     let report = directory.join("tagged-replacement.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report = read_json(&report);
     assert_eq!(report["exit_basis"], "detected_with_unexamined_evidence");

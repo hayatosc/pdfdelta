@@ -88,7 +88,7 @@ Text channel (flow): complete; 1 detected changes; 0 formatting-only changes
 Common tasks:
 
 ```bash
-pdfdelta old.pdf new.pdf                        # compare all default channels
+pdfdelta old.pdf new.pdf                        # compare text and form fields
 pdfdelta old.pdf new.pdf --channels text        # compare text only
 pdfdelta old.pdf new.pdf -j report.json         # also write a JSON report
 pdfdelta old.pdf new.pdf --native-text-only --full-json -j full.json.gz  # full flow sources
@@ -169,10 +169,11 @@ details.
   multi-column, right-to-left, and non-horizontal layouts often end up
   unresolved rather than compared.
 - Relationship comparison (links, footnotes) and form appearance checks are
-  incomplete. Because rendered page rasters are review context and relation
-  endpoints on tagged documents are not established, the default channels report
-  exit `3` (`unexamined_evidence`) even for identical or purely reflowed
-  documents; use `--channels text` or `--native-text-only` for the text verdict.
+  incomplete. The default channels are `text,forms`, whose verdicts can be
+  complete. The opt-in `visual` and `relations` channels exit `3`
+  (`unexamined_evidence`) even for identical documents with pages, because page
+  rasters are not compared and relation endpoints on tagged documents are not
+  established.
 - Adjacent-block transpositions are reported as one move, preferring the
   smaller structural unit that is no less informative (a moved paragraph rather
   than a heading and its paragraph). A same-row transposition between

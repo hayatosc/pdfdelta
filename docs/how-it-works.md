@@ -501,16 +501,16 @@ instead of allowing the renderer's full-size RGBA conversion to abort the
 child. The XObject preflight reads only image dictionaries; inline scanning uses
 the content parser and never decodes image bytes.
 
-Exit `0` is not reachable with the default channels for a document with pages
-yet. Composited page rasters are review context and are not compared, so every
-rendered page leaves the visual inventory incomplete. Native relation endpoints
-and semantic relationships are not established for a tagged document, so
-relations stays unexamined; a pair where both inputs prove no relation source
-has a complete empty relations inventory. An identical or purely reflowed
-document therefore exits `3` with
-`unexamined_evidence` rather than `0`. `--channels text`, `--channels
-text,forms`, and `--native-text-only` select the channels whose verdict is
-established and exit `0` when those channels are complete and unchanged.
+The default channels are `text,forms`: their verdicts can be complete, so an
+identical or purely reflowed document exits `0`. The `visual` and `relations`
+channels are opt-in because they cannot complete yet for a document with
+pages. Composited page rasters are review context and are not compared, so
+every rendered page leaves the visual inventory incomplete. Native relation
+endpoints and semantic relationships are not established for a tagged
+document, so relations stays unexamined; a pair where both inputs prove no
+relation source has a complete empty relations inventory. Selecting either
+channel therefore makes an unchanged document exit `3` with
+`unexamined_evidence` rather than `0`.
 
 Text views remain correspondence context for relationships and structure, so
 their accepted correspondences still map relation endpoints. Their local
