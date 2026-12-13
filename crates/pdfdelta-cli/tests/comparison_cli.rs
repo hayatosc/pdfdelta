@@ -1574,6 +1574,27 @@ fn channel_report_lists_the_changed_text() {
 }
 
 #[test]
+fn output_collisions_are_refused_before_any_pdf_is_read() {
+    // The refusal must not wait for a comparison that can take minutes; an
+    // unparsable input proves that nothing was read first.
+    let directory = TestDirectory::new();
+    let garbage = directory.join("garbage.pdf");
+    fs::write(&garbage, b"not a pdf").expect("garbage input");
+    let report = directory.join("report.out");
+    for mode in [&[][..], &["--native-text-only"][..]] {
+        let mut arguments = mode.to_vec();
+        arguments.extend(["-j", path_text(&report), "-o", path_text(&report)]);
+        let output = run_default_engine(&garbage, &garbage, &arguments);
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("refusing text report output"),
+            "{mode:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
 fn default_command_reports_no_change_for_reflowed_documents() {
     // The line-wrap and page-break release cases must be decidable without
     // options: exit 0, not "unexamined" because of opt-in channels.

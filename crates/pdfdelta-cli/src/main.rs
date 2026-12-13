@@ -282,11 +282,11 @@ fn main() -> ExitCode {
                     .extraction_cache_dir
                     .as_deref()
                     .map(crate::extraction_cache::ExtractionCache::new);
+                // Both paths write the same report, text, trace, and bundle
+                // destinations, so they apply the same alias and collision
+                // checks, before any PDF is read.
+                compare::validate_destinations(command)?;
                 if cli.native_text_only {
-                    // The native path writes the same report, text, trace, and
-                    // bundle destinations as the shared-evidence path, so it
-                    // applies the same alias and collision checks.
-                    compare::validate_destinations(command)?;
                     // A report written to a file has no terminal to inspect,
                     // so `auto` stays plain there; stdout keeps the same
                     // auto/always/never contract.
