@@ -1,0 +1,216 @@
+# Report: master prompt (prompt 02)
+
+**Summary.** Run with no options, pdfdelta does not do its one job well. It
+never showed what changed, and it cannot say "nothing changed". This branch
+fixes the first problem, removes three pieces of leftover noise, and proposes
+how to fix the second.
+
+## Sources read
+
+- **Transcripts.** Every user prompt for this repository in `~/.claude/projects`
+  (original path and this worktree): 66 prompts, 2026-11-17 to 2026-11-29. I
+  read them newest first.
+- **GitHub, read only.** All 9 issues (all closed) and all 28 PRs. I read the
+  full bodies of the two most recent merged PRs, #27 (make flow the only
+  engine) and #28 (4–7x faster CLI).
+- **Docs.** `README.md`, `docs/usage.md`, and the start of
+  `docs/how-it-works.md`.
+
+## 1. Your intent, in your words
+
+1. 「pdfのdiffを正しく取る」: an exact, honest diff of two PDFs that ignores
+   reflow. The README's first line says it best: "Compare what actually changed
+   between two PDFs, and see what could not be compared."
+2. 「既存の手法では限界…常識に囚われず」, then 「flow で作り直してから削除」:
+   one engine, flow, with the old one actually gone. 「flow以外が削除されたなら
+   coreを名乗ってもいいのでは？」 says the names should match what is really
+   there.
+3. 「cliとして素早く実行する」: a fast CLI. PR #28 delivered a 4–7x speedup.
+4. The most recent question, 「pdfdelta OLD NEW と pdfdelta flow は何が違うんですか？」
+   (11-29), shows the command surface is no longer obvious even to you.
+
+North star: `pdfdelta old.pdf new.pdf` shows exactly what changed. It exits 0
+when nothing changed and 1 when something did. It explains briefly what it
+could not check.
+
+## 2. Top 5 things to question (ranked)
+
+1. **The default command cannot say "no change".** Your 11-23 decision 「このまま
+   3 にする」 keeps exit 3 for the default channels. As a result, the two
+   invariance release cases (line wrap, page break) exit 3 by default and exit
+   0 only with `--channels text` or `flow`. I checked this on
+   `fixtures/external/case1-japanese-typst` and `case2-japanese-typst`.
+   - Exit 3 comes from two places: page rasters are never compared, and
+     relations are never established on tagged PDFs.
+   - So every CI user who runs `pdfdelta -q a.pdf b.pdf` gets 3. That is not
+     what "honest" should cost.
+   - Your intent is a trustworthy verdict, so the default channels should be
+     the ones that *can* finish: `text,forms`. Visual and relations should be
+     opt-in until they can complete. I did **not** change this, because you
+     decided it explicitly 20 days ago. It is question Q1 below.
+2. **Three ways to compare text.**
+   - The default command, `--native-text-only`, and `pdfdelta flow` run the
+     same engine.
+   - `--native-text-only` and `flow` print the same report: on the case3
+     fixture they differ by one header line.
+   - I recommend keeping `pdfdelta flow` as the one "text only" spelling, or
+     the reverse. Not both.
+3. **The relations and presentation channels.**
+   - Relations is "unexamined" on every tagged PDF.
+   - Presentation is "retained as supporting evidence" and decides nothing.
+   - Together with the B/C "non-owning scope" observations, they rest on most
+     of `pdfdelta-core/src/document` (18,941 lines) and part of `review/`
+     (7,914 lines).
+   - Ask what they have ever decided. I have no data on whether a relations
+     finding ever decided an exit on the real-world panels. Measuring that is
+     the first step of option 3.
+4. **What `comparison_complete` measures.**
+   - For a tagged PDF, the complete state is unreachable by construction
+     (`docs/usage.md`, Exit codes).
+   - A flag that is never true carries no information. The number that matters
+     is "text verdict complete", and it should lead the report.
+5. **Compatibility layers in a 0.1 tool that has never been published.**
+   - Fields such as `not_produced_by_engine`, `superseded_by_flow` and
+     `text_change_proof`, and the readers for old proof review bundles, exist
+     for an engine that is gone.
+   - pdfdelta is not on crates.io, so the only consumers are your own scripts.
+     The flags went in this branch. The JSON fields need a schema bump, which
+     is question Q3.
+
+## 3. Gap list
+
+**Missing**
+- The default report never printed the changed text. It printed "Typed
+  changes: 1" and nothing else. Issue #2 ("Reports omit the actual changed
+  text") was closed in August, but this reappeared after the engine switch.
+  *Fixed in `3a5a1134`.*
+- A default verdict of "no change" (exit 0) for any real document with pages.
+  This is Q1.
+
+**What we think we have but don't**
+- "CI-friendly … stable exit codes" (README). The default exit is 3 on
+  identical files, so CI cannot use the default command.
+- `--strict` ("does not change the comparison") and `--engine flow` (a no-op).
+  They looked like options but did nothing. *Removed in `e4b1f46f`.*
+
+**Should be good but is bad**
+- `--channels text` on identical files printed "Document comparison: complete"
+  followed by four "Unresolved … Visual / Relations" paragraphs, for channels
+  the user had excluded. *Fixed in `3a5a1134`.*
+- Every report header carried "Scope content changes (B; non-owning): 0" and
+  "(C; non-owning): 0". *Hidden when zero in `86ef583d`.*
+
+**Blind spots never discussed**
+- There is no end-to-end test that runs `pdfdelta OLD NEW` with no flags and
+  looks at what a human sees. Every human-output test used
+  `--native-text-only`. That is why the missing change text went unnoticed.
+  *Added `channel_report_lists_the_changed_text`.*
+- How long the agent-facing and user-facing documents are (about 3,900 lines
+  of docs) compared with how much of them anyone reads. The ablation in
+  prompt 01 found that agents opened only `docs/usage.md` and `README.md`.
+
+## 4. Five high-variance options
+
+1. **Safe.** Keep the surface; fix the output (done here) and change the
+   default channels to `text,forms` (Q1).
+2. **One command.** Merge `flow` into the main command: the default is text
+   with forms, `--channels` adds visual and relations, and `flow` and
+   `--native-text-only` become aliases, later removed.
+3. **Text-first product.** Delete the relations and presentation channels and
+   the B/C scope observations until a fixture needs them. Measured on the
+   current tree, this removes most of `document/` and part of `review/`. My
+   guess is about 20k of the 122k Rust lines (≈17%); I have not checked that
+   by a deletion trial.
+4. **Two tools.** `pdfdelta` (text diff, fast, exit 0/1/3) and `pdfdelta-audit`
+   (multi-channel evidence and review bundles) as separate binaries. The
+   simple promise stays simple, and the heavy evidence machinery is
+   optional.
+5. **The crazy one.** Drop the custom layout and evidence graph, and run flow
+   over `pdftotext -layout`-style word streams plus glyph geometry from hayro.
+   This would most likely lose provenance and CJK handling. It is listed so
+   the cost of the custom stack is weighed on purpose.
+
+**My pick: 1 now, then 2, then 3, in that order.** Each step is
+behavior-pinned and can be undone, and together they deliver the north star.
+Option 4 is attractive only if the multi-channel review use case is real for
+someone. Nothing in the prompts says it is.
+
+## 5. Simplification plan, with numbers
+
+| Item | Before | After / target | Status |
+| --- | ---: | ---: | --- |
+| Main-command flags (`#[arg]` in `args.rs`) | 62 | 60 | done (`--engine`, `--strict`) |
+| Lines in the report for a 1-word change | default 29 / `--channels text` 15, change text not shown | default 31 / `--channels text` 9, change shown | done |
+| Header lines | 5 | 3 (scope lines only when nonzero) | done |
+| Agent text (`AGENTS.md` + spec) | 108,763 B | 919 B | done in prompt 01 |
+| Docs lines (`README` + `docs/`) | 5,877 | 3,903 | done (spec removed) |
+| Ways to get a text-only diff | 3 | 1 | proposed (option 2) |
+| Rust source lines (`src/` of the 4 crates) | 122,504 | ~100k (−17%, guessed) | proposed (option 3, needs Q2) |
+
+The 2–4x target that the prompt suggests is not realistic for the Rust code
+without option 3 or 4. The extraction stack (`pdf/`, `source/`, `layout/`,
+`normalize/`, about 38k lines) is what makes the diff correct. I found no
+evidence that it is slop.
+
+## 6. Obvious checks
+
+All of these ran on this branch's debug build, except the gate, which ran
+inside the 6 GB scope.
+
+| Check | Expected | Observed | Status |
+| --- | --- | --- | --- |
+| Identical files, `flow` | 0 | 0 | proven |
+| Identical files, `--channels text` | 0 | 0 | proven |
+| Identical files, default channels | 0 by intent | **3** | proven (Q1) |
+| Line-wrap and page-break fixtures (case1, case2), default | 0 | **3** | proven (Q1) |
+| Same fixtures, `--channels text` and `flow` | 0 | 0 | proven |
+| case3 (10 → 20), all three entry points | 1 | 1 | proven |
+| Old and new swapped | 1 | 1 | proven |
+| Random bytes as input | 2 | 2, "couldn't parse input" | proven |
+| Default report shows the changed text | yes | no before; yes after `3a5a1134` | proven |
+| Release acceptance matrix (`pdfbench verify`) | 48/48 | 48/48 | proven |
+| Quality gate after each commit | green | green | proven |
+| Python benchmark tests | pass | 63/63 with `ijson` installed | proven |
+| Relations ever decided an exit on the real-world panels | — | not measured | no data |
+| Option 3 saves about 20k lines | — | from file sizes only | guessed |
+
+The Python suite errors without `ijson` on this host (17 errors at the
+previous commit as well), so that is an environment matter, not a regression.
+
+## 7. Questions (one batch)
+
+1. **Q1.** Change the default channels to `text,forms`, so that identical and
+   reflowed documents exit 0 and visual and relations are opt-in? (My answer:
+   yes.)
+2. **Q2.** Delete the relations and presentation channels and the B/C scope
+   observations until a fixture needs them? (My answer: yes, after Q1, with a
+   deletion trial and the 64/36-pair panels as the proof.)
+3. **Q3.** Bump the JSON schema to drop the fields that only existed for the
+   removed proof engine (`not_produced_by_engine`, `superseded_by_flow`,
+   `text_change_proof`)? (My answer: yes, together with Q2.)
+4. **Q4.** Keep one text-only spelling: `pdfdelta flow` or
+   `--native-text-only`? (My answer: keep `flow`.)
+
+Or should I just go ahead and fix everything? Per the run rules the answer is
+yes. Q1–Q3 change public behavior, which is why they are listed rather than
+folded silently into this branch. Q1 in particular reverses a decision you
+made explicitly on 11-23.
+
+## Done on this branch (prompt 02)
+
+- `3a5a1134`: the default report shows the text changes, and lists unresolved
+  issues only for the selected channels. Two regression tests were written
+  first and seen failing.
+- `e4b1f46f`: removes the no-op `--engine` and `--strict` flags. An unknown
+  flag still exits 2 through the argument parser.
+- `86ef583d`: hides zero scope-observation counts in the report header. The
+  test was written first and seen failing.
+
+## Not verified
+
+- **Panels not re-run.** The 64-pair native and 36-pair channel panels were
+  not re-run (the PDFs are not in this worktree). The report changes touch
+  only human text output and CLI parsing, not JSON or exit logic, and the
+  JSON-level tests and `pdfbench verify` pass.
+- **No online research.** I did no online best-practice research for this
+  pass, so the options rest on the repository and the transcripts only.
