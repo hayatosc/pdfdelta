@@ -735,7 +735,7 @@ content, exit codes, or limits. Use it to find the slow stage of one comparison:
 PDFDELTA_TIMINGS=1 pdfdelta old.pdf new.pdf -j report.json -o report.txt
 ```
 
-Builds for Linux and non-macOS Unix targets use the bundled mimalloc allocator,
+Builds for every target except macOS use the bundled mimalloc allocator,
 which recycles short-lived per-glyph and per-token blocks across threads without
 per-arena contention. macOS keeps a counting allocator because that platform
 does not enforce the worker address-space ceiling.
