@@ -1111,14 +1111,26 @@ pub fn restrict_process(cpu_seconds: u64) -> Result<(), RestrictProcessError> {
     restrict_process_with(cpu_seconds, WORKER_ADDRESS_SPACE_BYTES, None)
 }
 
-/// Installs the worker's limits with an address-space ceiling that may be
+/// Ceilings a worker may raise its limits to once, after its acquisition role.
+#[derive(Clone, Copy, Debug)]
+pub struct LaterLimits {
+    /// CPU seconds the whole process may use, including the acquisition role.
+    pub cpu_seconds: u64,
+    /// Address-space ceiling for the later phase.
+    pub address_space: u64,
+}
+
+/// Installs the worker's limits with CPU and address-space ceilings that may be
 /// raised once.
 ///
-/// `address_space` bounds the worker while it processes untrusted input with
-/// the limits of its acquisition role. `later_address_space` is the ceiling a
-/// worker may raise that bound to after finishing that role, for a phase that
-/// needs more memory; it is also installed as the hard limit, so nothing can
-/// exceed it. `None` keeps the initial ceiling for the whole process.
+/// `cpu_seconds` and `address_space` bound the worker while it processes
+/// untrusted input with the limits of its acquisition role. `later` holds the
+/// ceilings a worker may raise those bounds to with [`raise_to_later_limits`]
+/// after finishing that role, for a phase that needs more; they are installed
+/// as the hard limits, so nothing can exceed them. Until the raise, the CPU
+/// bound is the soft limit, so an acquisition that overruns it is terminated
+/// exactly as in a worker without a later phase. `None` keeps the initial
+/// ceilings for the whole process.
 ///
 /// # Errors
 ///
@@ -1128,57 +1140,68 @@ pub fn restrict_process(cpu_seconds: u64) -> Result<(), RestrictProcessError> {
 pub fn restrict_process_with(
     cpu_seconds: u64,
     address_space: u64,
-    later_address_space: Option<u64>,
+    later: Option<LaterLimits>,
 ) -> Result<(), RestrictProcessError> {
     use rustix::process::Resource;
 
+    let later_address_space = later.map_or(address_space, |later| {
+        later.address_space.max(address_space)
+    });
+    let later_cpu_seconds = later.map_or(cpu_seconds, |later| later.cpu_seconds.max(cpu_seconds));
     // macOS rejects `RLIMIT_AS` at 2 GiB, so skip it there and arm the
     // counting allocator before any input is read; Linux enforces `RLIMIT_AS`.
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::enforce(address_space, later_address_space.unwrap_or(address_space));
+    crate::worker_allocator::enforce(address_space, later_address_space);
     #[cfg(target_os = "linux")]
     install_limit(
         Resource::As,
         "RLIMIT_AS",
         address_space,
-        later_address_space.unwrap_or(address_space),
+        later_address_space,
     )?;
-    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds, cpu_seconds)?;
+    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds, later_cpu_seconds)?;
     install_limit(Resource::Core, "RLIMIT_CORE", 0, 0)?;
     Ok(())
 }
 
-/// Raises the worker's address-space ceiling to the installed hard limit.
+/// Raises the worker's CPU and address-space limits to `later`.
+///
+/// `later` must not exceed the [`LaterLimits`] installed by
+/// [`restrict_process_with`]; those are the hard limits.
 ///
 /// # Errors
 ///
-/// Returns [`RestrictProcessError`] when the ceiling cannot be raised, for
-/// example because it was not installed as a raisable limit.
+/// Returns [`RestrictProcessError`] when a limit cannot be raised, for example
+/// because it was not installed as a raisable limit.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn raise_address_space(address_space: u64) -> Result<(), RestrictProcessError> {
+pub fn raise_to_later_limits(later: LaterLimits) -> Result<(), RestrictProcessError> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::raise(address_space).map_err(|hard_limit| {
+    crate::worker_allocator::raise(later.address_space).map_err(|hard_limit| {
         RestrictProcessError::new(
             "worker allocation ceiling",
-            format!("cannot raise to {address_space} bytes above the hard ceiling of {hard_limit}"),
+            format!(
+                "cannot raise to {} bytes above the hard ceiling of {hard_limit}",
+                later.address_space
+            ),
         )
     })?;
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-        // `Rlimit`'s `None` means unlimited, so the installed hard limit must be
-        // read back and passed explicitly instead of left unset.
-        let hard = getrlimit(Resource::As).maximum;
+    // `Rlimit`'s `None` means unlimited, so each installed hard limit must be
+    // read back and passed explicitly instead of left unset.
+    let raise = |resource: Resource, name: &'static str, current: u64| {
         setrlimit(
-            Resource::As,
+            resource,
             Rlimit {
-                current: Some(address_space),
-                maximum: hard,
+                current: Some(current),
+                maximum: getrlimit(resource).maximum,
             },
         )
-        .map_err(|error| RestrictProcessError::new("RLIMIT_AS", error.to_string()))?;
-    }
-    Ok(())
+        .map_err(|error| RestrictProcessError::new(name, error.to_string()))
+    };
+    #[cfg(target_os = "linux")]
+    raise(Resource::As, "RLIMIT_AS", later.address_space)?;
+    raise(Resource::Cpu, "RLIMIT_CPU", later.cpu_seconds)
 }
 
 /// Non-Unix platforms have no worker resource limits to install.
@@ -1203,18 +1226,18 @@ pub fn restrict_process(_cpu_seconds: u64) -> Result<(), RestrictProcessError> {
 pub fn restrict_process_with(
     _cpu_seconds: u64,
     _address_space: u64,
-    _later_address_space: Option<u64>,
+    _later: Option<LaterLimits>,
 ) -> Result<(), RestrictProcessError> {
     restrict_process(0)
 }
 
-/// Non-Unix platforms cannot raise an address-space ceiling.
+/// Non-Unix platforms cannot raise worker limits.
 ///
 /// # Errors
 ///
 /// Always returns [`RestrictProcessError`].
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn raise_address_space(_address_space: u64) -> Result<(), RestrictProcessError> {
+pub fn raise_to_later_limits(_later: LaterLimits) -> Result<(), RestrictProcessError> {
     restrict_process(0)
 }
 
@@ -1428,6 +1451,50 @@ mod tests {
             "resource limits must install on this platform: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn later_cpu_limit_applies_only_after_the_raise() {
+        const CHILD: &str = "PDFDELTA_LATER_CPU_TEST_CHILD";
+        if let Some(mode) = std::env::var_os(CHILD) {
+            restrict_process_with(
+                1,
+                WORKER_ADDRESS_SPACE_BYTES,
+                Some(LaterLimits {
+                    cpu_seconds: 4,
+                    address_space: WORKER_ADDRESS_SPACE_BYTES,
+                }),
+            )
+            .expect("install worker resource limits");
+            if mode == "raise" {
+                raise_to_later_limits(LaterLimits {
+                    cpu_seconds: 4,
+                    address_space: WORKER_ADDRESS_SPACE_BYTES,
+                })
+                .expect("raise to the installed later limits");
+            }
+            while process_cpu_micros() < 1_500_000 {
+                std::hint::spin_loop();
+            }
+            std::process::exit(0);
+        }
+        let run = |mode: &str| {
+            let mut command = Command::new(std::env::current_exe().expect("test executable"));
+            command
+                .args([
+                    "--exact",
+                    "render::tests::later_cpu_limit_applies_only_after_the_raise",
+                    "--nocapture",
+                ])
+                .env(CHILD, mode);
+            run_bounded(&mut command, &[], 64 * 1024, Duration::from_secs(30))
+        };
+        // Before the raise the first-phase budget is the soft limit, so the
+        // larger later ceiling does not extend it.
+        let error = run("first").expect_err("the first-phase CPU budget must stop the child");
+        assert_eq!(error.0, EvidenceFailure::ResourceLimit);
+        assert!(error.1.contains("CPU budget"), "{}", error.1);
+        run("raise").expect("the raised CPU limit must admit the later phase");
     }
 
     #[test]
