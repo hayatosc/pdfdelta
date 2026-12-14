@@ -623,9 +623,11 @@ The current flow build was measured on the frozen corpora with the shared
 panel, **1/64 is a complete text comparison**
 (`irs-w2-2024-to-2025`); 62/64 detect a difference but stay incomplete
 because non-text paint or an image-only page was not examined, and 1/64 ends on
-broken evidence. On the 36-pair default-channel panel, 35 pairs detect a
+broken evidence. On the 36-pair channel panel, measured with all four
+channels (the default before it became `text,forms`), 35 pairs detect a
 difference with incomplete evidence (exit `1`) and 1 ends on broken evidence
 (exit `3`); no pair reaches `comparison_complete`, because the visual and
-relations channels remain unexamined for real documents. All pairs produced
+relations channels remain unexamined for real documents. The panel has not
+been re-measured with the `text,forms` default. All pairs produced
 reports without timeout or OOM. These are completion counts, not accuracy or
 change-recall figures.
