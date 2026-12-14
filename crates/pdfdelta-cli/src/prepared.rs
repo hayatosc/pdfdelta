@@ -85,8 +85,8 @@ pub(crate) fn eligible(
 /// Returns `Ok(None)` when the private scratch directory is unavailable, so the
 /// caller prepares both sides in process. The input read or a child failure is
 /// returned as an error. A side whose flow candidates were unavailable, or whose
-/// flow cache cannot be loaded, keeps its evidence and reports `flow: None`, so the caller can fall back to preparing
-/// the flow side itself.
+/// flow cache cannot be loaded, keeps its evidence and reports `flow: None`, so
+/// the caller can fall back to preparing the flow side itself.
 pub(crate) fn prepare_pair(
     old_path: &Path,
     new_path: &Path,
@@ -160,28 +160,40 @@ fn prepare_side(
             limit_scale: command.limit_scale,
         }),
     )?;
-    let flow = flow_cmd::load_cached_side_evidence(&evidence_path)
-        .and_then(|evidence| {
-            evidence
-                .map(|evidence| {
-                    let candidates = flow_cmd::load_cached_side(&candidates_path)?;
-                    let meta = SideMeta::from_cached_side(evidence, Arc::clone(&bytes), &page_refs);
-                    Ok((candidates, meta))
-                })
-                .transpose()
-        })
-        // The native store is complete either way; an unreadable flow cache
-        // only costs the caller its in-process flow preparation for this side.
-        .unwrap_or_else(|error| {
-            crate::profile::note("prepared_flow_unavailable", &error.to_string());
-            None
-        });
+    let flow = load_flow(&evidence_path, &candidates_path, &bytes, &page_refs);
     Ok(PreparedSide {
         bytes,
         store,
         page_refs,
         flow,
     })
+}
+
+/// Loads the flow products a child wrote for one side.
+///
+/// Returns `None` when the child wrote none, or when they cannot be read or
+/// decoded: the native store is complete either way, and an unusable flow cache
+/// only costs the caller its in-process flow preparation for this side.
+fn load_flow(
+    evidence_path: &Path,
+    candidates_path: &Path,
+    bytes: &Arc<[u8]>,
+    page_refs: &[PageRef],
+) -> Option<(OrderCandidates, SideMeta)> {
+    flow_cmd::load_cached_side_evidence(evidence_path)
+        .and_then(|evidence| {
+            evidence
+                .map(|evidence| {
+                    let candidates = flow_cmd::load_cached_side(candidates_path)?;
+                    let meta = SideMeta::from_cached_side(evidence, Arc::clone(bytes), page_refs);
+                    Ok((candidates, meta))
+                })
+                .transpose()
+        })
+        .unwrap_or_else(|error| {
+            crate::profile::note("prepared_flow_unavailable", &error.to_string());
+            None
+        })
 }
 
 /// Finishes both sides' remaining channels from their prepared stores.
@@ -211,4 +223,36 @@ pub(crate) fn finish_evidence(
         )
     };
     Ok((finish(old)?, finish(new)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_unusable_flow_cache_leaves_the_side_without_flow() {
+        let directory = flow_cmd::CacheDirectory::create().expect("scratch directory");
+        let evidence = directory.file("old.evidence");
+        let candidates = directory.file("old.candidates");
+        let bytes: Arc<[u8]> = Arc::from(&b"%PDF-1.7"[..]);
+
+        // No flow products: the child built none.
+        assert!(load_flow(&evidence, &candidates, &bytes, &[]).is_none());
+
+        // Readable evidence but a missing candidate stream.
+        std::fs::write(
+            &evidence,
+            r#"{"issues":[],"image_issue_pages":[],"encoded_image_pages":[],"glyph_name_identity_pages":[],"clip_uncertain_pages":[]}"#,
+        )
+        .expect("evidence file");
+        assert!(load_flow(&evidence, &candidates, &bytes, &[]).is_none());
+
+        // A corrupt candidate stream.
+        std::fs::write(&candidates, b"not a candidate cache").expect("candidate file");
+        assert!(load_flow(&evidence, &candidates, &bytes, &[]).is_none());
+
+        // Undecodable evidence.
+        std::fs::write(&evidence, b"{").expect("evidence file");
+        assert!(load_flow(&evidence, &candidates, &bytes, &[]).is_none());
+    }
 }
