@@ -238,3 +238,59 @@ made explicitly on 11-23.
   JSON-level tests and `pdfbench verify` pass.
 - **No online research.** I did no online best-practice research for this
   pass, so the options rest on the repository and the transcripts only.
+
+## Follow-up (2026-12-14)
+
+The follow-up asked for three things: Python benchmark tests passing, a second
+audit round, and stronger regression tests for the default channels and the
+text display.
+
+1. **Python benchmark tests:** 65 of 65 pass.
+   - They had failed only because `ijson` was missing.
+   - It is now installed in a venv under the home directory
+     (`~/.venvs/pdfdelta-bench`, made with `uv venv`) from
+     `benchmark/realworld/native-panel-requirements.txt`: ijson 3.4.0.post0,
+     yajl2_c backend.
+   - Run them with
+     `~/.venvs/pdfdelta-bench/bin/python -m unittest discover -s benchmark/realworld -p 'test_*.py'`.
+   - The count is 63 plus 2 new B1 tests.
+2. **Audit round 2:** recorded in `AUDIT-20261212.md`, "Round 2".
+   - 14 findings fixed: C1, B1, C3, B7, C8, C6, C7, F1, B6, B4, B5, B8, C5,
+     C4.
+   - C2 was not reproduced. A test now pins the correct behavior.
+   - One new finding (C10, wrong "PDF input" wording) was fixed together
+     with C8.
+   - Each code fix has a regression test, and each test was seen failing
+     first. The exceptions are C2, F1, and the doc/CI items, as the audit
+     table says.
+   - The design-level items P1, L2, D2, D3, and D5 stay deferred. They need
+     panel evidence.
+3. **Default-path regression tests:** `8219a8d0`. Four tests run the vendored
+   Typst fixtures with no options, where the earlier fixture tests used
+   `--native-text-only`. They check that:
+   - identical input is decided on `text,forms` (exit 0, no Visual or
+     Relations lines, JSON `channel_verdicts` = text and forms);
+   - all four channels still exit 3 on the same input;
+   - stdout, `-o`, and `-j` agree, and `-q` prints nothing but keeps exit 1;
+   - Japanese replacement, insertion, and swapped-input deletion lines are
+     shown;
+   - reflow appears only as `formatting-only`, never as a numbered change.
+
+Q2–Q4 are still waiting for your decision. Every build and test ran inside
+the 6 GB scope with one Cargo job.
+
+### Not verified in the follow-up
+
+- **One gate failure, recovered.** I committed 87aece4c while clippy failed
+  (a needless borrow in a test). I fixed it in 55b0ad43, and the full gate
+  then passed.
+- **Last two commits not gated.** The disk (`/`, 96 GB) filled up near the
+  end of the session. This worktree's `target/` is 8.5 GB. I deleted only
+  this session's own scratch logs. Because of this, the full gate did not run
+  again after the last two commits, which only change `AUDIT-20261212.md` and
+  this report. The last code commit (8219a8d0) passed the full gate.
+- **Panels not run.** The panels were not run, so the C1 change (a worker can
+  now use up to one extra CPU second before `SIGKILL`) has no panel
+  measurement.
+- **Fuzz target not run.** I did not run the fuzz target itself (it needs
+  nightly).
