@@ -324,7 +324,12 @@ fn collect_with_budgets(
     let concurrency = page_render_concurrency();
     let mut next = 0;
     while next < pages.len() {
-        let end = (next + document_cpu.launch_batch(concurrency)).min(pages.len());
+        let end = raster_batch_end(
+            &pages,
+            next,
+            (next + document_cpu.launch_batch(concurrency)).min(pages.len()),
+            retained_bytes,
+        );
         let elapsed = started.elapsed();
         // Once the deterministic budgets are spent the remaining pages are
         // evidence-only rejections; do not start children for them.
@@ -473,6 +478,35 @@ fn collect_with_budgets(
     summary.pages = store.pages.len();
     summary.used_micros = document_cpu.spent_micros;
     summary
+}
+
+/// End of a launch batch whose retained rasters all fit the raster budget.
+///
+/// The replay discards a launched page whose raster no longer fits after the
+/// earlier pages of its batch were retained, yet that child still spent CPU the
+/// sequential walk never charges; the document CPU budget would then no longer
+/// bound actual child CPU. The batch therefore ends before the first page that
+/// would not fit if every earlier page of the batch were retained, so the
+/// replay never discards a child on the raster budget. The first page always
+/// stays in the batch: its own fit is decided against the exact retained bytes.
+fn raster_batch_end(
+    pages: &[PageEvidence],
+    next: usize,
+    end: usize,
+    retained_bytes: usize,
+) -> usize {
+    let budget = EvidenceLimits::default().max_raster_bytes;
+    let mut reserved = retained_bytes;
+    for (index, page) in pages.iter().enumerate().take(end).skip(next) {
+        let Ok(size) = raster_size(page) else {
+            continue;
+        };
+        reserved = reserved.saturating_add(size.pixels * 3);
+        if index > next && reserved > budget {
+            return index;
+        }
+    }
+    end
 }
 
 /// Records that one page's pixels were not produced.
@@ -1437,6 +1471,32 @@ mod tests {
                 ),
             ]
         );
+    }
+
+    #[test]
+    fn render_batches_end_before_a_raster_the_replay_would_discard() {
+        use pdfdelta_core::model::{PageId, Rect};
+
+        let page = |index: u32, side: f64| PageEvidence {
+            page: PageId(index),
+            bounds: Some(Rect {
+                min: Vec2 { x: 0.0, y: 0.0 },
+                max: Vec2 { x: side, y: side },
+            }),
+        };
+        // 2,000 x 2,000 pixels retain 12,000,000 RGB bytes each.
+        let pages = (0..8).map(|index| page(index, 2_000.0)).collect::<Vec<_>>();
+        let budget = EvidenceLimits::default().max_raster_bytes;
+        assert_eq!(raster_batch_end(&pages, 0, 8, 0), 8);
+        // Room for two more rasters: the third page would be discarded.
+        assert_eq!(raster_batch_end(&pages, 0, 8, budget - 24_000_000), 2);
+        assert_eq!(raster_batch_end(&pages, 3, 8, budget - 24_000_000), 5);
+        // The first page decides its own fit against the exact retained bytes.
+        assert_eq!(raster_batch_end(&pages, 0, 8, budget), 1);
+        // Pages that cannot be rendered at all reserve nothing.
+        let mut mixed = pages.clone();
+        mixed[1].bounds = None;
+        assert_eq!(raster_batch_end(&mixed, 0, 8, budget - 24_000_000), 3);
     }
 
     #[test]
