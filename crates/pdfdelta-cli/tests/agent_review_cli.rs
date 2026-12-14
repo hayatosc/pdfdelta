@@ -1309,7 +1309,7 @@ fn an_import_refused_for_its_budget_leaves_nothing_behind() {
         })],
     );
     // A long output path makes the answer exceed the smallest budget.
-    let nested = directory.join(&"n".repeat(200)).join(&"m".repeat(200));
+    let nested = directory.join(&"n".repeat(200)).join("m".repeat(200));
     fs::create_dir_all(&nested).expect("nested output directory");
     let output = nested.join("reviewed.json");
     let import = |budget: &str| {
