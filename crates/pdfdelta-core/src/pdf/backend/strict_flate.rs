@@ -57,6 +57,7 @@ pub(super) fn validate_stream_flate_stages(
             };
         }
     };
+    refuse_unapplied_parameters(stream, &filters, context)?;
     if !filters.iter().any(|filter| *filter == b"FlateDecode") {
         return Ok(());
     }
@@ -80,6 +81,42 @@ pub(super) fn validate_stream_flate_stages(
         decoded_prefix = Some(decode_single_stage(
             stream, filter, input, index, limits, context,
         )?);
+    }
+    Ok(())
+}
+
+/// Refuses per-filter `/DecodeParms` that the library would not apply.
+///
+/// The library reads `/DecodeParms` only in dictionary form. In the array
+/// form a Flate or LZW `Predictor`, or an LZW `EarlyChange`, is silently
+/// dropped and the stage decodes to different bytes, so such a stream is
+/// unsupported rather than decoded wrongly. An entry that is an indirect
+/// reference cannot be inspected here and is refused for the same reason.
+fn refuse_unapplied_parameters(stream: &Stream, filters: &[&[u8]], context: &str) -> Result<()> {
+    let Ok(Object::Array(parameters)) = stream.dict.get(b"DecodeParms") else {
+        return Ok(());
+    };
+    for (index, (filter, entry)) in filters.iter().zip(parameters).enumerate() {
+        let keys: &[&[u8]] = match *filter {
+            b"FlateDecode" => &[b"Predictor"],
+            b"LZWDecode" => &[b"Predictor", b"EarlyChange"],
+            _ => continue,
+        };
+        let unapplied = match entry {
+            Object::Null => false,
+            Object::Dictionary(dictionary) => keys.iter().any(|key| {
+                dictionary
+                    .get(key)
+                    .is_ok_and(|value| !matches!(value, Object::Integer(1) | Object::Null))
+            }),
+            _ => true,
+        };
+        if unapplied {
+            return Err(Error::Unsupported(format!(
+                "PDF stream {context}: per-filter DecodeParms for stage {index} ({}) is not applied by the decoder",
+                String::from_utf8_lossy(filter)
+            )));
+        }
     }
     Ok(())
 }

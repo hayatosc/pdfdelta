@@ -1788,6 +1788,53 @@ fn validates_and_decodes_valid_flate_predictor_streams() {
     assert_eq!(decoded.bytes, expected);
 }
 
+#[test]
+fn refuses_per_filter_predictors_instead_of_skipping_them() {
+    // The library reads /DecodeParms only in dictionary form, so the array
+    // (per-filter) form would decode without its predictor: wrong bytes
+    // with no error.
+    let columns = 8_usize;
+    let mut encoded = Vec::new();
+    for row in 0..64 {
+        encoded.push(2);
+        encoded.extend(std::iter::repeat_n(u8::from(row > 0), columns));
+    }
+    let mut stream = Stream::new(dictionary! {}, encoded);
+    stream
+        .compress()
+        .expect("predictor fixture should compress");
+    assert!(stream.dict.get(b"Filter").is_ok());
+    stream.dict.set(
+        "DecodeParms",
+        vec![Object::Dictionary(dictionary! {
+            "Predictor" => 12,
+            "Columns" => i64::try_from(columns).expect("fits"),
+        })],
+    );
+    let (bytes, ids) = fixture_with_replaced_content(stream);
+    let pdf = parse(bytes, limits()).expect("fixture should parse");
+    let result = pdf.decoded_stream(object_ref(ids.content));
+    assert!(
+        matches!(result, Err(Error::Unsupported(_))),
+        "{:?}",
+        result.map(|decoded| decoded.bytes)
+    );
+
+    // A per-filter entry without a predictor changes nothing and decodes.
+    let mut stream = Stream::new(dictionary! {}, CONTENT.to_vec());
+    stream.compress().expect("fixture should compress");
+    assert!(stream.dict.get(b"Filter").is_ok());
+    stream.dict.set("DecodeParms", vec![Object::Null]);
+    let (bytes, ids) = fixture_with_replaced_content(stream);
+    let pdf = parse(bytes, limits()).expect("fixture should parse");
+    assert_eq!(
+        pdf.decoded_stream(object_ref(ids.content))
+            .expect("null parameters decode")
+            .bytes,
+        CONTENT
+    );
+}
+
 fn handwritten_truncated_object_stream_fixture() -> Vec<u8> {
     let mut bytes = b"%PDF-1.5\n%\xFF\xFF\xFF\xFF\n".to_vec();
     let mut offsets = vec![
