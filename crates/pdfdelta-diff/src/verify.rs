@@ -7,8 +7,12 @@
 //! * old tokens covered by different changes appear in ascending order,
 //! * the uncovered old tokens and the uncovered new tokens are the same
 //!   sequence of texts (the implicit equal pairs),
-//! * both sides of every move and reading-order change are identical, and
-//! * both sides of every layout-only change satisfy the layout-only relation.
+//! * both sides of every move and reading-order change are identical,
+//! * both sides of every layout-only change satisfy the layout-only relation,
+//!   and
+//! * every replacement and layout-only change stands at the same place among
+//!   the equal tokens on both sides, in the same order, so it describes an
+//!   edit in place rather than a relocation.
 //!
 //! Together these facts mean replaying the script on the old sequence produces
 //! exactly the new sequence.
@@ -53,6 +57,12 @@ pub enum VerifyError {
     },
     /// A layout-only change is not layout-only.
     LayoutOnlyMismatch {
+        old: Range<usize>,
+        new: Range<usize>,
+    },
+    /// A replacement or layout-only change does not stand at the same place
+    /// among the equal tokens of both sides, or out of order with another.
+    NewOutOfPlace {
         old: Range<usize>,
         new: Range<usize>,
     },
@@ -111,6 +121,12 @@ impl fmt::Display for VerifyError {
             Self::LayoutOnlyMismatch { old, new } => {
                 write!(formatter, "ranges {old:?} and {new:?} are not layout-only")
             }
+            Self::NewOutOfPlace { old, new } => {
+                write!(
+                    formatter,
+                    "in-place change {old:?} -> {new:?} is not at the same place on both sides"
+                )
+            }
         }
     }
 }
@@ -126,6 +142,7 @@ pub fn verify(old: &[Token], new: &[Token], script: &[Change]) -> Result<(), Ver
     let mut old_covered = vec![false; old.len()];
     let mut new_covered = vec![false; new.len()];
     let mut previous_old_end = 0;
+    let mut in_place = Vec::new();
     for change in script {
         let old_range = change.old_range();
         let new_range = change.new_range();
@@ -151,6 +168,9 @@ pub fn verify(old: &[Token], new: &[Token], script: &[Change]) -> Result<(), Ver
         }
         mark(&mut old_covered, &old_range, true)?;
         mark(&mut new_covered, &new_range, false)?;
+        if matches!(change, Change::Replace { .. } | Change::LayoutOnly { .. }) {
+            in_place.push((old_range.clone(), new_range.clone()));
+        }
         match change {
             Change::Move {
                 old: old_side,
@@ -201,6 +221,21 @@ pub fn verify(old: &[Token], new: &[Token], script: &[Change]) -> Result<(), Ver
                 new_index,
             });
         }
+    }
+    // In script (old) order, each in-place change must follow the same
+    // number of equal tokens on both sides and must not start on the new
+    // side before the previous one ends.
+    let mut previous_new_end = 0;
+    for (old_range, new_range) in in_place {
+        let equal_before_old = old_remaining.partition_point(|&index| index < old_range.start);
+        let equal_before_new = new_remaining.partition_point(|&index| index < new_range.start);
+        if equal_before_old != equal_before_new || new_range.start < previous_new_end {
+            return Err(VerifyError::NewOutOfPlace {
+                old: old_range,
+                new: new_range,
+            });
+        }
+        previous_new_end = new_range.end;
     }
     Ok(())
 }
@@ -366,6 +401,54 @@ mod tests {
         let error = verify(&tokens(&["a"]), &tokens(&["b"]), &script)
             .expect_err("the script must be rejected");
         assert!(matches!(error, VerifyError::ReadingOrderMismatch { .. }));
+    }
+
+    #[test]
+    fn rejects_in_place_changes_relocated_on_the_new_side() {
+        // Both scripts cover every token once and leave equal uncovered
+        // runs, but replaying them would not put the changed tokens where
+        // the new sequence has them.
+        let relabelled_reordering = [Change::LayoutOnly {
+            old: 0..1,
+            new: 2..3,
+        }];
+        let error = verify(
+            &tokens(&["a", "b", "c"]),
+            &tokens(&["b", "c", "a"]),
+            &relabelled_reordering,
+        )
+        .expect_err("a reordering is not layout-only");
+        assert!(
+            matches!(error, VerifyError::NewOutOfPlace { .. }),
+            "{error}"
+        );
+
+        let swapped = [
+            Change::Replace {
+                old: 0..1,
+                new: 1..2,
+            },
+            Change::Replace {
+                old: 1..2,
+                new: 0..1,
+            },
+        ];
+        let error = verify(&tokens(&["x", "y"]), &tokens(&["p", "q"]), &swapped)
+            .expect_err("swapped replacements do not replay");
+        assert!(
+            matches!(error, VerifyError::NewOutOfPlace { .. }),
+            "{error}"
+        );
+
+        let in_place = [
+            Change::Replace {
+                old: 0..1,
+                new: 0..1,
+            },
+            Change::Insert { new: 2..3 },
+        ];
+        verify(&tokens(&["x", "y"]), &tokens(&["p", "y", "z"]), &in_place)
+            .expect("in-place changes replay");
     }
 
     #[test]
