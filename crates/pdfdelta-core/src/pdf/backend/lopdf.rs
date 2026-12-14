@@ -86,6 +86,9 @@ impl LopdfParser {
                 "PDF password is missing, invalid, or unsupported".into(),
             ));
         }
+        if document.encryption_state.is_some() {
+            charge_unfiltered_document(&document, limits)?;
+        }
         if document.objects.len() > limits.max_objects {
             return Err(limit_error("PDF object count", limits.max_objects));
         }
@@ -358,16 +361,119 @@ struct ObjectBudgetGuard {
     previous: Option<ObjectBudget>,
 }
 
-impl ObjectBudgetGuard {
-    fn install(limits: ParseLimits) -> Self {
-        let mut budget = lock_unpoisoned(&LOAD_OBJECT_BUDGET);
-        let previous = budget.replace(ObjectBudget {
+impl ObjectBudget {
+    fn new(limits: ParseLimits) -> Self {
+        Self {
             limits,
             remaining_objects: limits.max_objects,
             remaining_decoded_bytes: limits.max_total_object_stream_bytes,
             reserved_embedded: HashMap::new(),
             error: None,
-        });
+        }
+    }
+
+    /// Charges one loaded object and returns whether it may be kept.
+    ///
+    /// An object stream is charged for its entries and validated (index,
+    /// strict Flate, aggregate decoded bytes) before the objects it embeds;
+    /// those embedded objects then consume their reservation instead of the
+    /// object count.
+    fn charge(&mut self, id: lopdf::ObjectId, object: &Object) -> bool {
+        if self.error.is_some() {
+            return false;
+        }
+        if let Ok(stream) = object.as_stream()
+            && stream.dict.has_type(b"ObjStm")
+        {
+            let count = match object_stream_entry_count(stream) {
+                Ok(count) => count,
+                Err(error) => {
+                    self.error = Some(error);
+                    return false;
+                }
+            };
+            let Some(required) = count.checked_add(1) else {
+                self.error = Some(limit_error("PDF object count", self.limits.max_objects));
+                return false;
+            };
+            if required > self.remaining_objects {
+                self.error = Some(limit_error("PDF object count", self.limits.max_objects));
+                return false;
+            }
+
+            let context = format!("{} {} R", id.0, id.1);
+            let validated = match validate_object_stream_index(stream, count, self.limits, &context)
+            {
+                Ok(validated) => validated,
+                Err(error) => {
+                    self.error = Some(error);
+                    return false;
+                }
+            };
+            if validated.decoded_bytes > self.remaining_decoded_bytes {
+                self.error = Some(limit_error(
+                    "PDF decoded object stream bytes",
+                    self.limits.max_total_object_stream_bytes,
+                ));
+                return false;
+            }
+            self.remaining_objects -= required;
+            self.remaining_decoded_bytes -= validated.decoded_bytes;
+            for embedded_id in validated.embedded {
+                *self.reserved_embedded.entry(embedded_id).or_default() += 1;
+            }
+            return true;
+        }
+
+        if let Some(reservations) = self.reserved_embedded.get_mut(&id) {
+            *reservations -= 1;
+            if *reservations == 0 {
+                self.reserved_embedded.remove(&id);
+            }
+            return true;
+        }
+        if self.remaining_objects == 0 {
+            self.error = Some(limit_error("PDF object count", self.limits.max_objects));
+            return false;
+        }
+
+        self.remaining_objects -= 1;
+        true
+    }
+}
+
+/// Charges a document the library loaded without the load filter.
+///
+/// `lopdf` does not call `LoadOptions::filter` for encrypted inputs, so the
+/// decrypted objects are charged afterwards with the same budget: object
+/// streams first, so their embedded objects find their reservations.
+fn charge_unfiltered_document(document: &Document, limits: ParseLimits) -> Result<()> {
+    let mut budget = ObjectBudget::new(limits);
+    let is_object_stream = |object: &Object| {
+        object
+            .as_stream()
+            .is_ok_and(|stream| stream.dict.has_type(b"ObjStm"))
+    };
+    let containers = document
+        .objects
+        .iter()
+        .filter(|(_, object)| is_object_stream(object));
+    let others = document
+        .objects
+        .iter()
+        .filter(|(_, object)| !is_object_stream(object));
+    for (id, object) in containers.chain(others) {
+        if !budget.charge(*id, object) {
+            break;
+        }
+    }
+    budget.error.map_or(Ok(()), Err)
+}
+
+impl ObjectBudgetGuard {
+    fn install(limits: ParseLimits) -> Self {
+        let mut budget = lock_unpoisoned(&LOAD_OBJECT_BUDGET);
+        let previous = budget.replace(ObjectBudget::new(limits));
         Self { previous }
     }
 
@@ -392,66 +498,7 @@ fn limit_loaded_objects(
     let Some(state) = budget.as_mut() else {
         return Some((id, object.clone()));
     };
-    if state.error.is_some() {
-        return None;
-    }
-
-    if let Ok(stream) = object.as_stream()
-        && stream.dict.has_type(b"ObjStm")
-    {
-        let count = match object_stream_entry_count(stream) {
-            Ok(count) => count,
-            Err(error) => {
-                state.error = Some(error);
-                return None;
-            }
-        };
-        let Some(required) = count.checked_add(1) else {
-            state.error = Some(limit_error("PDF object count", state.limits.max_objects));
-            return None;
-        };
-        if required > state.remaining_objects {
-            state.error = Some(limit_error("PDF object count", state.limits.max_objects));
-            return None;
-        }
-
-        let context = format!("{} {} R", id.0, id.1);
-        let validated = match validate_object_stream_index(stream, count, state.limits, &context) {
-            Ok(validated) => validated,
-            Err(error) => {
-                state.error = Some(error);
-                return None;
-            }
-        };
-        if validated.decoded_bytes > state.remaining_decoded_bytes {
-            state.error = Some(limit_error(
-                "PDF decoded object stream bytes",
-                state.limits.max_total_object_stream_bytes,
-            ));
-            return None;
-        }
-        state.remaining_objects -= required;
-        state.remaining_decoded_bytes -= validated.decoded_bytes;
-        for embedded_id in validated.embedded {
-            *state.reserved_embedded.entry(embedded_id).or_default() += 1;
-        }
-        return Some((id, object.clone()));
-    }
-
-    if let Some(reservations) = state.reserved_embedded.get_mut(&id) {
-        *reservations -= 1;
-        if *reservations == 0 {
-            state.reserved_embedded.remove(&id);
-        }
-        return Some((id, object.clone()));
-    }
-    if state.remaining_objects == 0 {
-        state.error = Some(limit_error("PDF object count", state.limits.max_objects));
-        return None;
-    }
-
-    state.remaining_objects -= 1;
-    Some((id, object.clone()))
+    state.charge(id, object).then(|| (id, object.clone()))
 }
 
 fn object_stream_entry_count(stream: &lopdf::Stream) -> Result<usize> {
