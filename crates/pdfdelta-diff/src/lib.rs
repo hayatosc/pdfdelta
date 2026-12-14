@@ -842,8 +842,11 @@ pub fn diff(old: &[Token], new: &[Token]) -> std::result::Result<Diff, VerifyErr
     // The information-weighted move rule and the same-page table-of-contents
     // promotion can each change which valid script is best. Evaluate
     // `BASELINE_RULE`, `INFORMATION_RULE`, and `CONTENTS_RULE`, and keep the
-    // script with the fewest changed tokens (moves counted by their old-side
-    // length). On a tie prefer the richer rule, then the block-aware strategy.
+    // script with the fewest changed tokens. A move is free: it relocates text
+    // without changing it, and charging its old-side length was measured on
+    // the reviewed corpus to trade moves back into deletions and insertions
+    // (more changed and cancellable tokens, same quote hits). On a tie prefer
+    // the richer rule, then the block-aware strategy.
     //
     // The rules differ only in how they rewrite the gaps of one alignment, so
     // two variants provably coincide without being evaluated again:
