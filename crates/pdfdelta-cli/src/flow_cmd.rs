@@ -812,11 +812,17 @@ impl PreparationEstimate {
     /// side at a time, so no run holds two child extractions at once.
     const PREPARED_BUDGET_BYTES: u64 = 4_000_000_000;
 
+    /// Estimates the pair from the inputs whose page count is known.
+    ///
+    /// Standard input, pipes, and unreadable files leave their side unknown.
+    /// The known sides are a lower bound for the pair, so a pair whose known
+    /// side alone exceeds a budget is still serialized; a pair with no known
+    /// side has no estimate.
     pub(crate) fn measure(old: &Path, new: &Path) -> Self {
-        if old == Path::new("-") || new == Path::new("-") {
-            return Self(None);
-        }
         let page_count = |path: &Path| -> Option<u64> {
+            if path == Path::new("-") {
+                return None;
+            }
             // A large file is already known to exceed both budgets; counting
             // its pages would only read the whole input a second time.
             const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -834,10 +840,12 @@ impl PreparationEstimate {
             pdf.pages().ok().map(|pages| pages.len() as u64)
         };
         Self(match (page_count(old), page_count(new)) {
-            (Some(old), Some(new)) => {
-                Some(old.saturating_add(new).saturating_mul(Self::BYTES_PER_PAGE))
-            }
-            _ => None,
+            (None, None) => None,
+            (old, new) => Some(
+                old.unwrap_or(0)
+                    .saturating_add(new.unwrap_or(0))
+                    .saturating_mul(Self::BYTES_PER_PAGE),
+            ),
         })
     }
 
@@ -3099,6 +3107,47 @@ fn join_tokens(tokens: &[pdfdelta_diff::Token]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A private scratch directory removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("pdfdelta-estimate-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("scratch directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_known_large_side_serializes_a_pair_with_an_unknown_side() {
+        let scratch = Scratch::new("large");
+        let large = scratch.0.join("large.pdf");
+        // A sparse file is enough: the size alone marks it over budget.
+        std::fs::File::create(&large)
+            .and_then(|file| file.set_len(64 * 1024 * 1024))
+            .expect("sparse input");
+        let missing = scratch.0.join("missing.pdf");
+        for estimate in [
+            PreparationEstimate::measure(&large, Path::new("-")),
+            PreparationEstimate::measure(Path::new("-"), &large),
+            PreparationEstimate::measure(&large, &missing),
+        ] {
+            assert!(estimate.needs_serial_sides());
+            assert!(estimate.needs_serial_collection());
+            assert!(estimate.needs_serial_prepared_sides());
+        }
+        let unknown = PreparationEstimate::measure(Path::new("-"), &missing);
+        assert!(unknown.0.is_none());
+        assert!(!unknown.needs_serial_sides());
+    }
     use pdfdelta_core::model::PageId;
 
     fn issue(kind: ExtractionIssueKind, scope: ExtractionScope) -> ExtractionIssue {
