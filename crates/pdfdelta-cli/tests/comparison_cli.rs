@@ -1617,6 +1617,159 @@ fn default_command_reports_no_change_for_reflowed_documents() {
     }
 }
 
+fn external_fixture(case: &str) -> (PathBuf, PathBuf) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/external")
+        .join(case);
+    (directory.join("old.pdf"), directory.join("new.pdf"))
+}
+
+fn channel_verdicts(json: &Value) -> Vec<(String, bool)> {
+    json["channel_verdicts"]
+        .as_array()
+        .expect("channel verdicts")
+        .iter()
+        .map(|verdict| {
+            (
+                verdict["channel"].as_str().expect("channel").to_owned(),
+                verdict["detected"].as_bool().expect("detected"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn default_channels_are_text_and_forms_and_decide_identical_input() {
+    // Text and forms are the default: identical input is decided (exit 0)
+    // and the report never mentions the opt-in visual or relation channels.
+    let (old, _) = external_fixture("case3-typst");
+    let directory = TestDirectory::new();
+    let report = directory.join("identical.json");
+    let output = run_default_engine(&old, &old, &["-j", path_text(&report)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("Document comparison: complete\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nText: ") && text.contains("\nForms: "),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Visual") && !text.contains("Relations"),
+        "{text}"
+    );
+    let json = read_json(&report);
+    assert_eq!(json["comparison_complete"], true);
+    assert_eq!(json["exit_basis"], "complete_unchanged");
+    assert_eq!(
+        channel_verdicts(&json),
+        [("text".to_owned(), false), ("forms".to_owned(), false)]
+    );
+
+    // Opting into every channel keeps the old contract: the relation and
+    // visual channels cannot be decided here, so the same input exits 3.
+    let output = run_default_engine(&old, &old, &["--channels", ALL_CHANNELS]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("Document comparison: incomplete\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nVisual: ") && text.contains("\nRelations: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn default_report_publishes_the_same_change_list_to_every_destination() {
+    let (old, new) = external_fixture("case3-typst");
+    let directory = TestDirectory::new();
+    let written = directory.join("report.txt");
+    let report = directory.join("report.json");
+    let printed = run_default_engine(&old, &new, &[]);
+    assert_eq!(printed.status.code(), Some(1), "{}", stderr(&printed));
+    let output = run_default_engine(
+        &old,
+        &new,
+        &["-o", path_text(&written), "-j", path_text(&report)],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(&written).expect("text report"),
+        stdout(&printed)
+    );
+    assert!(
+        stdout(&printed).contains("\n1. replace old 1 -> new 1"),
+        "{}",
+        stdout(&printed)
+    );
+    let json = read_json(&report);
+    assert_eq!(json["difference_status"], "detected");
+    assert_eq!(
+        channel_verdicts(&json),
+        [("text".to_owned(), true), ("forms".to_owned(), false)]
+    );
+
+    // Quiet mode keeps the exit status and prints nothing.
+    let quiet = run_default_engine(&old, &new, &["-q"]);
+    assert_eq!(quiet.status.code(), Some(1), "{}", stderr(&quiet));
+    assert!(quiet.stdout.is_empty(), "{}", stdout(&quiet));
+}
+
+#[test]
+fn default_report_shows_japanese_replacement_insertion_and_deletion_text() {
+    let (old, new) = external_fixture("japanese-typst");
+    let output = run_default_engine(&old, &new, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\n1. replace old 1 -> new 1"), "{text}");
+    assert!(
+        text.contains("old: す る 概 要 で す 。 第 [10] 版")
+            && text.contains("new: す る 概 要 で す 。 第 [20] 版"),
+        "{text}"
+    );
+
+    let inserted = "[運 用 手 順 書 を 順 次 適 用 し 、 監 視 体 制 の 強 化 と 障 害 検 知 の 自 動 化 を 進 め ま す 。]";
+    let (old, new) = external_fixture("case4-case5-japanese-typst");
+    let output = run_default_engine(&old, &new, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\n1. insert old none -> new 1\n"), "{text}");
+    assert!(
+        text.contains(&format!("new: 関 す る 概 要 で す 。 {inserted}")),
+        "{text}"
+    );
+
+    // Swapping the inputs turns the insertion into the matching deletion.
+    let output = run_default_engine(&new, &old, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\n1. delete old 1 -> new none\n"), "{text}");
+    assert!(
+        text.contains(&format!("old: 関 す る 概 要 で す 。 {inserted}")),
+        "{text}"
+    );
+}
+
+#[test]
+fn default_report_lists_reflow_only_as_formatting_not_as_a_change() {
+    let (old, new) = external_fixture("case1-japanese-typst");
+    let output = run_default_engine(&old, &new, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "Text channel (flow): complete; 0 detected changes; 1 formatting-only changes"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\nformatting-only: 1\n"), "{text}");
+    assert!(!text.contains("\n1. "), "{text}");
+}
+
 #[test]
 fn channel_report_omits_issues_of_unselected_channels() {
     let old = Path::new(env!("CARGO_MANIFEST_DIR"))
