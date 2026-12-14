@@ -565,7 +565,7 @@ pub(crate) fn cid_charstrings(data: &[u8]) -> Option<CidCharStrings> {
 
 /// Reads the charset SID list, indexed by glyph id.
 ///
-/// The predefined Expert (1) and ExpertSubset (2) charsets are not built in,
+/// The predefined Expert (1) and `ExpertSubset` (2) charsets are not built in,
 /// so they return `None` and the codes stay unknown.
 fn read_charset(data: &[u8], offset: usize, glyph_count: usize) -> Option<Vec<u16>> {
     if matches!(offset, 1 | 2) {
