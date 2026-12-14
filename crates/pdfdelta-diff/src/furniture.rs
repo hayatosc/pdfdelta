@@ -374,11 +374,13 @@ fn apply_selection(
                 .collect::<BTreeSet<_>>();
             let mut glyphs = Vec::new();
             if !source_glyphs.is_empty() {
+                // A set keeps deduplication linear; the Vec keeps token order.
+                let mut seen = std::collections::HashSet::new();
                 for &index in &group {
                     let record = &records[index];
                     for token_sources in &source_glyphs[record.start..=record.end] {
                         for glyph in token_sources {
-                            if !glyphs.contains(glyph) {
+                            if seen.insert(*glyph) {
                                 glyphs.push(*glyph);
                             }
                         }
@@ -734,6 +736,28 @@ mod tests {
             furniture: Vec::new(),
             conservation: crate::Conservation::default(),
         }
+    }
+
+    #[test]
+    fn furniture_glyphs_are_listed_once_in_first_seen_order() {
+        let stream = stream(5, &[0, 1, 2, 3, 4]);
+        let sources = stream
+            .tokens
+            .iter()
+            .map(|token| match token.text.as_ref() {
+                // Shared glyph ids repeat across tokens and pages.
+                "Running" => vec![GlyphId(1), GlyphId(2)],
+                "Header" => vec![GlyphId(2), GlyphId(1)],
+                "0" => vec![GlyphId(100 + u64::from(token.page.0))],
+                _ => Vec::new(),
+            })
+            .collect();
+        let (_, _, furniture) = split(stream.tokens, sources);
+        assert_eq!(furniture.len(), 1, "{furniture:?}");
+        assert_eq!(
+            furniture[0].glyphs,
+            [1, 2, 100, 101, 102, 103, 104].map(GlyphId)
+        );
     }
 
     #[test]
