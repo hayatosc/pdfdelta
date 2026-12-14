@@ -455,10 +455,24 @@ pub trait GlyphExtractor: Send + Sync {
         pdf: &dyn ParsedPdf,
         limits: ExtractionLimits,
     ) -> Result<ExtractionOutcome> {
-        match self.extract(pdf, limits) {
-            Ok(document) => Ok(ExtractionOutcome::complete(document)),
-            Err(error) => ExtractionOutcome::from_error(ExtractionScope::Document, error),
-        }
+        // Parser issues (such as a skipped page-tree branch) belong to the
+        // outcome even when the extractor itself only reports glyphs.
+        let mut issues = pdf
+            .issues()
+            .iter()
+            .map(ExtractionIssue::from_pdf_issue)
+            .collect::<Result<Vec<_>>>()?;
+        let document = match self.extract(pdf, limits) {
+            Ok(document) => document,
+            Err(error) => {
+                issues.push(ExtractionIssue::from_error(
+                    ExtractionScope::Document,
+                    error,
+                )?);
+                Document::new(Vec::new())
+            }
+        };
+        ExtractionOutcome::new(document, issues)
     }
 }
 

@@ -7,8 +7,8 @@ use pdfdelta_core::{
         GlyphProvenance, PageId, Rect, TextRenderMode, Vec2,
     },
     pdf::{
-        DecodedStream, ObjectRef, PageRef, ParseLimits, ParsedPdf, PdfDict, PdfObject, PdfParser,
-        PdfVersion, RawStream,
+        DecodedStream, ObjectRef, PageRef, ParseLimits, ParsedPdf, PdfDict, PdfIssue, PdfObject,
+        PdfParser, PdfVersion, RawStream,
     },
     source::{
         ExtractionIssue, ExtractionIssueKind, ExtractionLimits, ExtractionOutcome, ExtractionScope,
@@ -54,6 +54,43 @@ impl ParsedPdf for FixturePdf {
             dictionary: BTreeMap::new(),
             bytes: b"BT (A) Tj ET".to_vec(),
         })
+    }
+}
+
+/// A parsed PDF that recovered its pages past a page-tree gap.
+struct GapPdf(Vec<PdfIssue>);
+
+impl ParsedPdf for GapPdf {
+    fn version(&self) -> PdfVersion {
+        FixturePdf.version()
+    }
+
+    fn trailer(&self) -> Result<PdfDict> {
+        FixturePdf.trailer()
+    }
+
+    fn resolve(&self, reference: ObjectRef) -> Result<PdfObject> {
+        FixturePdf.resolve(reference)
+    }
+
+    fn pages(&self) -> Result<Vec<PageRef>> {
+        FixturePdf.pages()
+    }
+
+    fn page_dict(&self, page: PageRef) -> Result<PdfDict> {
+        FixturePdf.page_dict(page)
+    }
+
+    fn raw_stream(&self, reference: ObjectRef) -> Result<RawStream> {
+        FixturePdf.raw_stream(reference)
+    }
+
+    fn decoded_stream(&self, reference: ObjectRef) -> Result<DecodedStream> {
+        FixturePdf.decoded_stream(reference)
+    }
+
+    fn issues(&self) -> &[PdfIssue] {
+        &self.0
     }
 }
 
@@ -435,4 +472,22 @@ fn fixture_extraction_limits() -> ExtractionLimits {
         max_string_bytes: 1024,
         max_vector_lines: 10,
     }
+}
+
+#[test]
+fn legacy_style_extractor_default_outcome_keeps_parser_issues() {
+    // A custom extractor that only implements `extract` must not turn a
+    // parse that skipped part of the page tree into a complete outcome.
+    let pdf = GapPdf(vec![
+        PdfIssue::unresolved_page_tree_gap(1, "a page-tree branch could not be read")
+            .expect("issue"),
+    ]);
+    let outcome = FixtureExtractor
+        .extract_outcome(&pdf, fixture_extraction_limits())
+        .expect("default outcome");
+
+    assert!(!outcome.is_complete());
+    assert_eq!(outcome.document().items(), [fixture_glyph()]);
+    assert_eq!(outcome.issues().len(), 1);
+    assert_eq!(outcome.issues()[0].kind(), ExtractionIssueKind::Unresolved);
 }
