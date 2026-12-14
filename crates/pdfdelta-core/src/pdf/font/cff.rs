@@ -564,7 +564,13 @@ pub(crate) fn cid_charstrings(data: &[u8]) -> Option<CidCharStrings> {
 }
 
 /// Reads the charset SID list, indexed by glyph id.
+///
+/// The predefined Expert (1) and ExpertSubset (2) charsets are not built in,
+/// so they return `None` and the codes stay unknown.
 fn read_charset(data: &[u8], offset: usize, glyph_count: usize) -> Option<Vec<u16>> {
+    if matches!(offset, 1 | 2) {
+        return None;
+    }
     if offset == 0 {
         // The default ISOAdobe charset assigns SIDs to glyph ids in order and
         // defines at most 229 glyphs.
@@ -621,7 +627,13 @@ fn read_charset(data: &[u8], offset: usize, glyph_count: usize) -> Option<Vec<u1
 type EncodingTable = (Vec<u16>, Vec<(u8, u16)>);
 
 /// Reads a custom Encoding: code-to-glyph ids plus supplement SIDs per code.
+///
+/// The predefined Expert encoding (1) is not built in, so it returns `None`
+/// and the codes stay unknown.
 fn read_encoding(data: &[u8], offset: usize, glyph_count: usize) -> Option<EncodingTable> {
+    if offset == 1 {
+        return None;
+    }
     let first = *data.get(offset)?;
     let format = first & 0x7f;
     let mut code_to_glyph = vec![0u16; 256];
@@ -945,6 +957,36 @@ pub(crate) mod tests {
         let encoding = built_in_encoding(&fixture_program(false)).expect("parsable fixture");
         assert!(encoding.standard);
         assert!(encoding.differences.is_empty());
+    }
+
+    /// Replaces the operand of the Top DICT operator `operator` with `value`.
+    fn with_predefined(mut program: Vec<u8>, operator: u8, value: u16) -> Vec<u8> {
+        let position = program
+            .windows(4)
+            .position(|window| window[0] == 28 && window[3] == operator)
+            .expect("fixture operand");
+        program[position + 1..position + 3].copy_from_slice(&value.to_be_bytes());
+        program
+    }
+
+    #[test]
+    fn predefined_expert_encoding_and_charsets_are_not_read_as_offsets() {
+        // Encoding 1 and charsets 1 and 2 name built-in Expert tables; reading
+        // them as byte offsets maps codes to whatever the header bytes spell.
+        for (operator, value) in [(16, 1), (15, 1), (15, 2)] {
+            let program = with_predefined(fixture_program(true), operator, value);
+            assert!(
+                built_in_encoding(&program).is_none(),
+                "operator {operator} = {value} must leave codes unknown"
+            );
+        }
+        let mut cid = fixture_cid_program();
+        let position = cid
+            .windows(4)
+            .position(|window| window[0] == 28 && window[3] == 15)
+            .expect("CID charset operand");
+        cid[position + 1..position + 3].copy_from_slice(&1u16.to_be_bytes());
+        assert!(cid_charstrings(&cid).is_none());
     }
 
     #[test]
