@@ -46,7 +46,6 @@ def artifact(tokens=4, engine="flow"):
                "extraction": {"old_complete": True, "new_complete": True, "issues": []}}}
     payload["engine"] = engine
     payload["report"]["engine"] = engine
-    payload["report"]["not_produced_by_engine"] = ["change_candidates"]
     payload["report"]["summary"]["unexamined_paint_issues"] = 0
     return payload
 
