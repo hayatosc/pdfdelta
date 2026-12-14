@@ -3148,6 +3148,30 @@ mod tests {
         assert!(unknown.0.is_none());
         assert!(!unknown.needs_serial_sides());
     }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_estimate_never_opens_a_named_pipe() {
+        let scratch = Scratch::new("fifo");
+        let fifo = scratch.0.join("input.pdf");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        // Opening a FIFO without a writer blocks, and reading it would consume
+        // the bytes the comparison itself must read; the probe must do neither.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let estimate = PreparationEstimate::measure(&probe, &probe);
+            let _ = sender.send(estimate.0);
+        });
+        let estimate = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the estimate must not wait on a named pipe");
+        assert_eq!(estimate, None);
+    }
     use pdfdelta_core::model::PageId;
 
     fn issue(kind: ExtractionIssueKind, scope: ExtractionScope) -> ExtractionIssue {
