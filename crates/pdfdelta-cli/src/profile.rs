@@ -7,6 +7,8 @@
 //! stages the caller records.
 
 use std::{
+    fmt,
+    io::Write as _,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -53,9 +55,21 @@ fn record(name: &str, elapsed: Duration, detail: Option<&str>) {
         )
     });
     match detail {
-        Some(detail) => eprintln!("[timings] {name:<32} {millis:>10.1} ms{memory}  {detail}"),
-        None => eprintln!("[timings] {name:<32} {millis:>10.1} ms{memory}"),
+        Some(detail) => emit(format_args!(
+            "[timings] {name:<32} {millis:>10.1} ms{memory}  {detail}"
+        )),
+        None => emit(format_args!(
+            "[timings] {name:<32} {millis:>10.1} ms{memory}"
+        )),
     }
+}
+
+/// Writes one diagnostic line to stderr, ignoring write failures.
+///
+/// `eprintln!` panics when stderr cannot be written, and diagnostics must never
+/// change a comparison's outcome or exit code.
+fn emit(line: fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
 }
 
 /// Returns `(resident, peak resident)` KiB of this process on Linux.
@@ -89,7 +103,7 @@ fn resident_kib() -> Option<(u64, u64)> {
 /// Prints one diagnostic note when stage timings are enabled.
 pub(crate) fn note(name: &str, detail: &str) {
     if enabled() {
-        eprintln!("[timings] {name:<32} {detail}");
+        emit(format_args!("[timings] {name:<32} {detail}"));
     }
 }
 

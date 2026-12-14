@@ -181,6 +181,31 @@ fn prepared_sides_match_in_process_preparation() {
 }
 
 #[test]
+fn stage_timings_do_not_change_the_outcome_when_stderr_is_closed() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf(&old, &["Opening paragraph establishes context"]);
+    write_pdf(&new, &["Opening paragraph establishes relation"]);
+    let report = directory.join("report.json");
+
+    // Every timing line fails with a broken pipe; diagnostics must not turn
+    // that into a panic or a different exit code.
+    let (reader, writer) = std::io::pipe().expect("stderr pipe");
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env("PDFDELTA_TIMINGS", "1")
+        .arg(&old)
+        .arg(&new)
+        .args(["-j", path_text(&report), "-q"])
+        .stderr(writer)
+        .status()
+        .expect("pdfdelta should run");
+    assert_eq!(status.code(), Some(1));
+    assert!(report.exists());
+}
+
+#[test]
 fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");
