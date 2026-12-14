@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ops::RangeInclusive;
 
 use rayon::prelude::*;
@@ -189,26 +189,225 @@ pub fn reconstruct_lines(document: &Document<Glyph>, options: LineOptions) -> Re
 }
 
 /// Builds the lines for a single page's glyphs.
+///
+/// Each glyph joins the lowest-scoring candidate line, the first one in line
+/// order on a tie. [`CrossAxisIndex`] narrows the lines scored to those that
+/// can pass the baseline or cross-axis overlap test, so a page with many lines
+/// is not scanned line by line for every glyph; the choice is the same as a
+/// full scan.
 fn build_page_lines<'a>(glyphs: &[&'a Glyph], options: LineOptions) -> Vec<WorkingLine<'a>> {
     let mut working_lines = Vec::<WorkingLine>::new();
+    let mut index = CrossAxisIndex::new(options);
+    let mut candidates = Vec::new();
     for glyph in glyphs {
         let glyph_direction = normalize(glyph.direction);
-        let best = working_lines
+        index.candidates(&working_lines, glyph, glyph_direction, &mut candidates);
+        let best = candidates
             .iter()
-            .enumerate()
-            .filter_map(|(index, line)| {
-                line.candidate_score(glyph, glyph_direction, options)
+            .filter_map(|&index| {
+                working_lines[index]
+                    .candidate_score(glyph, glyph_direction, options)
                     .map(|score| (index, score))
             })
             .min_by(|(_, score_a), (_, score_b)| score_a.total_cmp(score_b));
 
-        if let Some((index, _)) = best {
-            working_lines[index].push(glyph);
+        if let Some((line, _)) = best {
+            working_lines[line].push(glyph);
+            index.update(&working_lines, line);
         } else {
             working_lines.push(WorkingLine::new(glyph));
+            index.update(&working_lines, working_lines.len() - 1);
         }
     }
     working_lines
+}
+
+/// Most buckets one line or glyph span may cover before it is kept in the
+/// always-scanned list instead.
+const MAX_INDEX_BUCKETS: i64 = 64;
+
+/// Lines of one exact direction, bucketed by their cross-axis envelope.
+struct DirectionLines {
+    direction: Vec2,
+    cross_axis: Vec2,
+    bucket_size: f64,
+    buckets: HashMap<i64, Vec<usize>>,
+    /// Lines whose envelope covers too many buckets; always scored.
+    wide: Vec<usize>,
+}
+
+/// Exact prefilter for [`WorkingLine::candidate_score`].
+///
+/// A line accepts a glyph only when the glyph's baseline lies within the
+/// baseline tolerance of the line's median baseline or when the two
+/// cross-axis intervals overlap. The median baseline lies between the
+/// smallest and largest baseline projections and the median height is at
+/// most the largest height, so every acceptable glyph's cross-axis span
+/// (its interval and its baseline) meets the line's envelope
+/// `[min(cross start, min baseline - r * max height),
+///   max(cross end, max baseline + r * max height)]`. Envelopes only grow as
+/// glyphs join, so a line is registered in every bucket its envelope has
+/// reached.
+struct CrossAxisIndex {
+    options: LineOptions,
+    /// A non-positive overlap ratio accepts any cross-axis position, so
+    /// nothing can be filtered.
+    enabled: bool,
+    groups: Vec<DirectionLines>,
+    /// Per line: its group and the bucket range it is registered in, or
+    /// `None` once it moved to the group's wide list.
+    registered: Vec<(usize, Option<(i64, i64)>)>,
+    seen: Vec<usize>,
+    stamp: usize,
+}
+
+impl CrossAxisIndex {
+    fn new(options: LineOptions) -> Self {
+        Self {
+            options,
+            enabled: options.min_cross_axis_overlap_ratio > 0.0,
+            groups: Vec::new(),
+            registered: Vec::new(),
+            seen: Vec::new(),
+            stamp: 0,
+        }
+    }
+
+    fn envelope(&self, line: &WorkingLine<'_>) -> (f64, f64) {
+        let ratio = self.options.max_baseline_distance_ratio;
+        let max_height = line.projected_heights.last().copied().unwrap_or(0.0);
+        let min_baseline = line.baseline_projections.first().copied().unwrap_or(0.0);
+        let max_baseline = line.baseline_projections.last().copied().unwrap_or(0.0);
+        let low = line.cross_interval.0.min(min_baseline - ratio * max_height);
+        let high = line.cross_interval.1.max(max_baseline + ratio * max_height);
+        // Rounding in the medians may exceed their bounds by an ulp; a small
+        // margin keeps the filter a strict superset of acceptable lines.
+        let margin = 1e-9 * (1.0 + low.abs().max(high.abs()));
+        (low - margin, high + margin)
+    }
+
+    fn bucket(group: &DirectionLines, value: f64) -> i64 {
+        // Glyph coordinates are validated finite; `as` saturates.
+        (value / group.bucket_size).floor() as i64
+    }
+
+    /// Records the current envelope of `line` after it was created or grew.
+    fn update(&mut self, lines: &[WorkingLine<'_>], line: usize) {
+        if !self.enabled {
+            return;
+        }
+        let working = &lines[line];
+        if line == self.registered.len() {
+            let existing = self
+                .groups
+                .iter()
+                .position(|group| group.direction == working.direction);
+            let group = existing.unwrap_or_else(|| {
+                let size = working.projected_heights.last().copied().unwrap_or(0.0);
+                self.groups.push(DirectionLines {
+                    direction: working.direction,
+                    cross_axis: working.cross_axis,
+                    bucket_size: if size.is_finite() && size > 1e-6 {
+                        size
+                    } else {
+                        1.0
+                    },
+                    buckets: HashMap::new(),
+                    wide: Vec::new(),
+                });
+                self.groups.len() - 1
+            });
+            self.registered.push((group, Some((0, -1))));
+            self.seen.push(usize::MAX);
+        }
+        let (low, high) = self.envelope(working);
+        let (group_index, range) = self.registered[line];
+        let Some((old_low, old_high)) = range else {
+            return;
+        };
+        let group = &mut self.groups[group_index];
+        let new_low = Self::bucket(group, low);
+        let new_high = Self::bucket(group, high);
+        if new_high.saturating_sub(new_low) >= MAX_INDEX_BUCKETS {
+            group.wide.push(line);
+            self.registered[line].1 = None;
+            return;
+        }
+        for bucket in new_low..=new_high {
+            if old_low <= old_high && (old_low..=old_high).contains(&bucket) {
+                continue;
+            }
+            group.buckets.entry(bucket).or_default().push(line);
+        }
+        let (low, high) = if old_low <= old_high {
+            (new_low.min(old_low), new_high.max(old_high))
+        } else {
+            (new_low, new_high)
+        };
+        self.registered[line].1 = Some((low, high));
+    }
+
+    /// Writes the lines that may accept `glyph`, in ascending line order.
+    fn candidates(
+        &mut self,
+        lines: &[WorkingLine<'_>],
+        glyph: &Glyph,
+        glyph_direction: Vec2,
+        out: &mut Vec<usize>,
+    ) {
+        out.clear();
+        if !self.enabled {
+            out.extend(0..lines.len());
+            return;
+        }
+        self.stamp += 1;
+        let stamp = self.stamp;
+        let Self {
+            options: self_options,
+            groups,
+            registered,
+            seen,
+            ..
+        } = self;
+        let mut take = |line: usize, out: &mut Vec<usize>| {
+            if seen[line] != stamp {
+                seen[line] = stamp;
+                out.push(line);
+            }
+        };
+        for (group_index, group) in groups.iter().enumerate() {
+            // The same direction test rejects every line of the group in
+            // `candidate_score`.
+            if !directions_are_compatible(group.direction, glyph_direction)
+                || dot(group.direction, glyph_direction) < self_options.min_direction_similarity
+            {
+                continue;
+            }
+            let glyph_interval = projected_interval(glyph.bbox, group.cross_axis);
+            let baseline = dot(glyph.baseline, group.cross_axis);
+            let low = Self::bucket(group, glyph_interval.0.min(baseline));
+            let high = Self::bucket(group, glyph_interval.1.max(baseline));
+            if high.saturating_sub(low) >= MAX_INDEX_BUCKETS {
+                for (line, (line_group, _)) in registered.iter().enumerate() {
+                    if *line_group == group_index {
+                        take(line, out);
+                    }
+                }
+                continue;
+            }
+            for bucket in low..=high {
+                if let Some(entries) = group.buckets.get(&bucket) {
+                    for &line in entries {
+                        take(line, out);
+                    }
+                }
+            }
+            for &line in &group.wide {
+                take(line, out);
+            }
+        }
+        out.sort_unstable();
+    }
 }
 
 /// Duplicate-glyph-id detection with an O(1) dense bitset over sequential id
