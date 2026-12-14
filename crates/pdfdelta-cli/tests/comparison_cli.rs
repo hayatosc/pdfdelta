@@ -114,6 +114,9 @@ fn scaled_limit_scale_reaches_the_render_and_image_budgets() {
     assert_eq!(trace["resource_limits"]["image_wall_seconds"], 900);
 }
 
+// The preparation override is honored only by builds with debug assertions;
+// elsewhere both runs would take the same path and compare nothing.
+#[cfg(debug_assertions)]
 #[test]
 fn prepared_sides_match_in_process_preparation() {
     let directory = TestDirectory::new();
@@ -150,14 +153,34 @@ fn prepared_sides_match_in_process_preparation() {
 
     // One extraction per side runs the flow candidates and the native evidence
     // in one bounded child; the in-process path extracts each side twice.
-    let prepared = run_default_engine(&old, &new, &["-j", path_text(&prepared_report), "-q"]);
-    let in_process = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .env("PDFDELTA_PREPARED_SIDES", "0")
-        .arg(&old)
-        .arg(&new)
-        .args(["-j", path_text(&in_process_report), "-q"])
-        .output()
-        .expect("pdfdelta should run");
+    // Stage timings show which path ran: only in-process preparation builds
+    // flow candidates in this process; a worker's stderr is discarded.
+    let run = |report: &Path, prepared_sides: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdfdelta"));
+        command.env_remove("PDFDELTA_PREPARED_SIDES");
+        if let Some(value) = prepared_sides {
+            command.env("PDFDELTA_PREPARED_SIDES", value);
+        }
+        command
+            .env("PDFDELTA_TIMINGS", "1")
+            .arg(&old)
+            .arg(&new)
+            .args(["-j", path_text(report), "-q"])
+            .output()
+            .expect("pdfdelta should run")
+    };
+    let prepared = run(&prepared_report, None);
+    let in_process = run(&in_process_report, Some("0"));
+    assert!(
+        !stderr(&prepared).contains("flow_candidates"),
+        "{}",
+        stderr(&prepared)
+    );
+    assert!(
+        stderr(&in_process).contains("flow_candidates"),
+        "{}",
+        stderr(&in_process)
+    );
 
     assert_eq!(prepared.status.code(), Some(1), "{}", stderr(&prepared));
     assert_eq!(
@@ -217,6 +240,8 @@ fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
     // A scratch directory that cannot be created must not fail the comparison:
     // the sides are prepared in process instead.
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env_remove("PDFDELTA_PREPARED_SIDES")
+        .env("PDFDELTA_TIMINGS", "1")
         .env("TMPDIR", directory.join("missing").join("scratch"))
         .arg(&old)
         .arg(&new)
@@ -224,6 +249,11 @@ fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
         .output()
         .expect("pdfdelta should run");
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("prepared_sides_unavailable"),
+        "{}",
+        stderr(&output)
+    );
     assert_eq!(read_json(&report)["typed_changes"], 1);
 }
 
