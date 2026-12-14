@@ -491,15 +491,15 @@ fn record_unrendered_page(
             EvidenceFailure::Unsupported,
             "password-assisted rendering is not implemented".to_string(),
         )
-    } else if page.bounds.is_none() {
-        (
-            EvidenceFailure::Unresolved,
-            "native page geometry is unavailable".to_string(),
-        )
     } else {
-        (
-            EvidenceFailure::Unresolved,
-            PAGE_PIXELS_NOT_REQUESTED_REASON.to_string(),
+        raster_size(page).map_or_else(
+            |error| error,
+            |_| {
+                (
+                    EvidenceFailure::Unresolved,
+                    PAGE_PIXELS_NOT_REQUESTED_REASON.to_string(),
+                )
+            },
         )
     };
     store.inventories.push(ChannelInventory {
@@ -583,6 +583,56 @@ struct PageLaunch<'a> {
     retained_bytes: usize,
 }
 
+/// A page's raster dimensions after the stateless size checks.
+#[derive(Clone, Copy)]
+struct RasterSize {
+    bounds: Rect,
+    width: u16,
+    height: u16,
+    pixels: usize,
+}
+
+/// Runs the size checks that no document state can change.
+///
+/// A page that fails them could never be rendered, so the outcome is the same
+/// whether or not any requested output reads page pixels.
+fn raster_size(page: &PageEvidence) -> Result<RasterSize, (EvidenceFailure, String)> {
+    let Some(bounds) = page.bounds else {
+        return Err((
+            EvidenceFailure::Unresolved,
+            "native page geometry is unavailable".into(),
+        ));
+    };
+    let width = bounds.max.x - bounds.min.x;
+    let height = bounds.max.y - bounds.min.y;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || width.ceil() > f64::from(u16::MAX)
+        || height.ceil() > f64::from(u16::MAX)
+    {
+        return Err((
+            EvidenceFailure::ResourceLimit,
+            "page dimensions exceed the raster limit".into(),
+        ));
+    }
+    let (width, height) = (width.ceil() as u16, height.ceil() as u16);
+    let pixels = usize::from(width) * usize::from(height);
+    if pixels > MAX_PIXELS {
+        return Err((
+            EvidenceFailure::ResourceLimit,
+            "retained raster budget exhausted".into(),
+        ));
+    }
+    Ok(RasterSize {
+        bounds,
+        width,
+        height,
+        pixels,
+    })
+}
+
 /// Runs the stateless part of one page's render attempt.
 fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
     let PageLaunch {
@@ -601,34 +651,15 @@ fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
             "password-assisted rendering is not implemented".into(),
         ));
     }
-    let Some(bounds) = page.bounds else {
-        return PageAttempt::Unrenderable((
-            EvidenceFailure::Unresolved,
-            "native page geometry is unavailable".into(),
-        ));
+    let RasterSize {
+        bounds,
+        width,
+        height,
+        pixels,
+    } = match raster_size(page) {
+        Ok(size) => size,
+        Err(error) => return PageAttempt::Unrenderable(error),
     };
-    let width = bounds.max.x - bounds.min.x;
-    let height = bounds.max.y - bounds.min.y;
-    if !width.is_finite()
-        || !height.is_finite()
-        || width <= 0.0
-        || height <= 0.0
-        || width.ceil() > f64::from(u16::MAX)
-        || height.ceil() > f64::from(u16::MAX)
-    {
-        return PageAttempt::Unrenderable((
-            EvidenceFailure::ResourceLimit,
-            "page dimensions exceed the raster limit".into(),
-        ));
-    }
-    let (width, height) = (width.ceil() as u16, height.ceil() as u16);
-    let pixels = usize::from(width) * usize::from(height);
-    if pixels > MAX_PIXELS {
-        return PageAttempt::Unrenderable((
-            EvidenceFailure::ResourceLimit,
-            "retained raster budget exhausted".into(),
-        ));
-    }
     // A missing page reference stops the attempt after the budget checks but
     // before a child exists, so it is reported as an unstarted attempt rather
     // than a child failure.
@@ -1348,6 +1379,64 @@ mod tests {
         assert_eq!(store.issues.len(), 1);
         assert_eq!(store.issues[0].kind, EvidenceFailure::ResourceLimit);
         assert_eq!(store.issues[0].reason, DOCUMENT_CPU_BUDGET_REASON);
+    }
+
+    #[test]
+    fn unrequested_pixels_keep_the_stateless_size_rejections() {
+        use pdfdelta_core::{
+            document::PageEvidence,
+            model::{Document, Glyph, PageId, Rect},
+        };
+
+        let page = |index: u32, width: f64, height: f64| PageEvidence {
+            page: PageId(index),
+            bounds: Some(Rect {
+                min: Vec2 { x: 0.0, y: 0.0 },
+                max: Vec2 {
+                    x: width,
+                    y: height,
+                },
+            }),
+        };
+        let mut store = EvidenceStore {
+            revision: String::new(),
+            backends: Vec::new(),
+            pages: vec![
+                page(0, 612.0, 792.0),
+                page(1, 70_000.0, 10.0),
+                page(2, 60_000.0, 60_000.0),
+            ],
+            native: Document::<Glyph>::new(Vec::new()),
+            rendered: Vec::new(),
+            structured: Vec::new(),
+            inventories: Vec::new(),
+            key_inventories: Vec::new(),
+            native_structures: Vec::new(),
+            issues: Vec::new(),
+        };
+        collect(&mut store, &[], &[], false, 1.0, PixelConsumers::Absent);
+        let outcomes = store
+            .issues
+            .iter()
+            .map(|issue| (issue.kind, issue.reason.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    EvidenceFailure::Unresolved,
+                    PAGE_PIXELS_NOT_REQUESTED_REASON
+                ),
+                (
+                    EvidenceFailure::ResourceLimit,
+                    "page dimensions exceed the raster limit"
+                ),
+                (
+                    EvidenceFailure::ResourceLimit,
+                    "retained raster budget exhausted"
+                ),
+            ]
+        );
     }
 
     #[test]
