@@ -14,10 +14,7 @@
 //! Everything here is computed from the token streams and the verified spine;
 //! no additional alignment work is performed.
 
-use std::{
-    collections::{BTreeSet, HashMap},
-    ops::Range,
-};
+use std::{collections::BTreeSet, ops::Range};
 
 use pdfdelta_core::model::PageId;
 
@@ -159,9 +156,9 @@ pub fn selects_difference(stats: &DiffStats) -> bool {
 /// Assesses every change of `diff` once, in change order.
 ///
 /// `old_order_uncertain` and `new_order_uncertain` contain the pages whose
-/// reading order the caller marked uncertain. The function makes one pass over
-/// each token stream to count only the boundary runs it watches; memory is
-/// proportional to the number of changes, not to the number of tokens.
+/// reading order the caller marked uncertain. A boundary run is looked up only
+/// in the `REPEATED_RUN_WINDOW` tokens around its own occurrence, so the work
+/// is proportional to the number of changes, not to how often a run occurs.
 #[must_use]
 pub fn assess_changes(
     old: &[Token],
@@ -172,10 +169,6 @@ pub fn assess_changes(
 ) -> Vec<ChangeAssessment> {
     let (old_ids, new_ids) = intern_tokens(old, new);
     let numeric_table = numeric_table_candidates(&old_ids, old, &new_ids, new, diff);
-    let old_watched = watched_sequences(&old_ids, diff, false, &numeric_table);
-    let new_watched = watched_sequences(&new_ids, diff, true, &numeric_table);
-    let old_positions = positions_of(&old_ids, &old_watched);
-    let new_positions = positions_of(&new_ids, &new_watched);
 
     diff.changes
         .iter()
@@ -203,24 +196,16 @@ pub fn assess_changes(
             {
                 ambiguity.push(AmbiguityReason::OrderUncertain);
             }
-            if repeated_boundary(
-                change,
-                old,
-                new,
-                &old_ids,
-                &new_ids,
-                &old_positions,
-                &new_positions,
-            ) {
+            if repeated_boundary(change, old, new, &old_ids, &new_ids) {
                 ambiguity.push(AmbiguityReason::RepeatedRun);
             }
             let numeric_table_here = numeric_table[index].is_some_and(|(side, id)| {
-                let (tokens, positions) = if side {
-                    (new, &new_positions)
+                let (tokens, ids) = if side {
+                    (new, &new_ids)
                 } else {
-                    (old, &old_positions)
+                    (old, &old_ids)
                 };
-                near_duplicate(tokens, positions, vec![id], change_start(change, side))
+                near_duplicate(tokens, ids, &[id], change_start(change, side))
             });
             if numeric_table_here {
                 ambiguity.push(AmbiguityReason::NumericTable);
@@ -250,56 +235,6 @@ pub fn assess_changes(
 /// competing local alignment.
 const REPEATED_RUN_WINDOW: usize = 16;
 
-/// Watches the boundary sequences of every change on one side.
-fn watched_sequences(
-    ids: &[u32],
-    diff: &Diff,
-    new_side: bool,
-    numeric_table: &[NumericTableNeighbour],
-) -> Vec<Vec<u32>> {
-    let mut watched = Vec::new();
-    for change in &diff.changes {
-        let range = if new_side {
-            change.new_range()
-        } else {
-            change.old_range()
-        };
-        watched.extend(
-            boundary_sequences(ids, range)
-                .into_iter()
-                .map(|(_, sequence)| sequence),
-        );
-    }
-    for candidate in numeric_table.iter().flatten() {
-        let (side, id) = *candidate;
-        if side == new_side {
-            watched.push(vec![id]);
-        }
-    }
-    watched
-}
-
-/// Collects a bounded list of positions for every watched sequence.
-fn positions_of(ids: &[u32], watched: &[Vec<u32>]) -> HashMap<Vec<u32>, Vec<usize>> {
-    let watched: std::collections::HashSet<&[u32]> = watched.iter().map(Vec::as_slice).collect();
-    let mut positions: HashMap<Vec<u32>, Vec<usize>> = HashMap::new();
-    for position in 0..ids.len() {
-        for length in 1..=3 {
-            let Some(slice) = ids.get(position..position + length) else {
-                break;
-            };
-            if !watched.contains(slice) {
-                continue;
-            }
-            let entry = positions.entry(slice.to_vec()).or_default();
-            if entry.len() < 32 {
-                entry.push(position);
-            }
-        }
-    }
-    positions
-}
-
 fn change_start(change: &Change, new_side: bool) -> usize {
     if new_side {
         change.new_range().start
@@ -308,24 +243,22 @@ fn change_start(change: &Change, new_side: bool) -> usize {
     }
 }
 
-/// Returns whether a watched sequence occurs again near `own` in the same block.
-fn near_duplicate(
-    tokens: &[Token],
-    positions: &HashMap<Vec<u32>, Vec<usize>>,
-    sequence: Vec<u32>,
-    own: usize,
-) -> bool {
-    let Some(found) = positions.get(&sequence) else {
-        return false;
-    };
+/// Returns whether `sequence` occurs again near `own` in the same block.
+///
+/// Only the `REPEATED_RUN_WINDOW` positions on either side can qualify, so
+/// they are compared directly; a sequence that is frequent elsewhere in the
+/// document neither hides a nearby repetition nor costs extra work.
+fn near_duplicate(tokens: &[Token], ids: &[u32], sequence: &[u32], own: usize) -> bool {
     let Some(own_token) = tokens.get(own) else {
         return false;
     };
-    found.iter().any(|position| {
-        *position != own
-            && position.abs_diff(own) <= REPEATED_RUN_WINDOW
+    let first = own.saturating_sub(REPEATED_RUN_WINDOW);
+    let last = own.saturating_add(REPEATED_RUN_WINDOW);
+    (first..=last).any(|position| {
+        position != own
+            && ids.get(position..position + sequence.len()) == Some(sequence)
             && tokens
-                .get(*position)
+                .get(position)
                 .is_some_and(|token| token.block == own_token.block)
     })
 }
@@ -411,7 +344,7 @@ fn touched_uncertain_page(
 /// Runs of more than three tokens watch their first and last three-token
 /// sequences; shorter runs watch the whole run. The start position identifies
 /// the sequence's own occurrence, which must not count as a repetition of
-/// itself. Equal sequences are stored once per side by the caller.
+/// itself.
 fn boundary_sequences(ids: &[u32], range: Range<usize>) -> Vec<(usize, Vec<u32>)> {
     let Some(slice) = ids.get(range.clone()) else {
         return Vec::new();
@@ -434,15 +367,13 @@ fn repeated_boundary(
     new: &[Token],
     old_ids: &[u32],
     new_ids: &[u32],
-    old_positions: &HashMap<Vec<u32>, Vec<usize>>,
-    new_positions: &HashMap<Vec<u32>, Vec<usize>>,
 ) -> bool {
-    for (tokens, ids, positions, range) in [
-        (old, old_ids, old_positions, change.old_range()),
-        (new, new_ids, new_positions, change.new_range()),
+    for (tokens, ids, range) in [
+        (old, old_ids, change.old_range()),
+        (new, new_ids, change.new_range()),
     ] {
         for (own, sequence) in boundary_sequences(ids, range) {
-            if near_duplicate(tokens, positions, sequence, own) {
+            if near_duplicate(tokens, ids, &sequence, own) {
                 return true;
             }
         }
@@ -999,6 +930,30 @@ mod tests {
             "{assessments:?}"
         );
         assert!(assessments[0].ambiguity.is_empty(), "{assessments:?}");
+    }
+
+    #[test]
+    fn a_repeated_run_late_in_a_long_document_is_flagged() {
+        // The value "820" occurs far more than 32 times before the change;
+        // its repetition right beside the change must still be seen.
+        let mut old = Vec::new();
+        for row in 0..64 {
+            old.push(token(&format!("row{row}"), 0, 10.0));
+            old.push(token("820", 0, 10.0));
+        }
+        old.extend(["9", "820", "9", "820"].map(|word| token(word, 0, 10.0)));
+        let mut new = old.clone();
+        let last = new.len() - 3;
+        new[last] = token("620", 0, 10.0);
+        let diff = verified_diff(&old, &new);
+        assert_eq!(diff.changes.len(), 1, "{:?}", diff.changes);
+        let assessments = assess_changes(&old, &new, &diff, &BTreeSet::new(), &BTreeSet::new());
+        assert!(
+            assessments[0]
+                .ambiguity
+                .contains(&AmbiguityReason::RepeatedRun),
+            "{assessments:?}"
+        );
     }
 
     #[test]
