@@ -643,8 +643,8 @@ pdfdelta review import review-run --decisions answers.json --output assessed.jso
 An agent review bundle turns each unresolved decision into a case packet that a
 calling agent can read back in bounded pieces. Every response is complete JSON
 inside the requested byte budget; records that do not fit are reached through a
-cursor. `review import` validates external answers and stores them separately
-from the engine's result. Exporting a bundle changes no comparison field,
+cursor. `review import` validates external answers (a regular file of at most
+64 MiB) and stores them separately from the engine's result. Exporting a bundle changes no comparison field,
 coverage count, or exit status.
 
 `--agent-review` works with the default channels and with `--native-text-only`,

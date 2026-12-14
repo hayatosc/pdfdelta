@@ -1830,8 +1830,22 @@ const DECISION_SHAPE: &str = "expected an array of decisions, or an object with 
 /// in order rather than as one untagged union: a union reports only that no
 /// variant matched, which never names the field a decision is missing, and a
 /// host that has to repair its own submission cannot act on that.
+/// Largest decisions file `review import` reads.
+///
+/// The file comes from an external agent. 64 MiB allows about 512 bytes for
+/// each of the most cases one bundle can hold, and keeps the parsed value well
+/// inside the memory a single CLI process should use.
+const MAX_DECISIONS_BYTES: usize = 64 * 1024 * 1024;
+
 fn read_decisions(
     path: &Path,
+) -> Result<(Option<serde_json::Value>, Vec<AgentDecision>), QueryError> {
+    read_decisions_with_limit(path, MAX_DECISIONS_BYTES)
+}
+
+fn read_decisions_with_limit(
+    path: &Path,
+    limit: usize,
 ) -> Result<(Option<serde_json::Value>, Vec<AgentDecision>), QueryError> {
     let refuse = |error: serde_json::Error| {
         QueryError::new(
@@ -1839,24 +1853,38 @@ fn read_decisions(
             format!("{}: {error}; {DECISION_SHAPE}", path.display()),
         )
     };
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        QueryError::new(
-            "unreadable_decisions",
-            format!("{}: {error}", path.display()),
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(QueryError::new(
-            "unreadable_decisions",
-            format!("{} is not a regular file", path.display()),
-        ));
+    use std::io::Read as _;
+
+    let unreadable = |detail: String| QueryError::new("unreadable_decisions", detail);
+    // A symlink is refused as before; the type and size are then checked on
+    // the opened handle, so the file cannot be swapped for a FIFO or grow
+    // without bound between the check and the read.
+    let link = std::fs::symlink_metadata(path)
+        .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
+    let file = std::fs::File::open(path)
+        .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
+    let metadata = file
+        .metadata()
+        .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
+    if !link.is_file() || !metadata.is_file() {
+        return Err(unreadable(format!(
+            "{} is not a regular file",
+            path.display()
+        )));
     }
-    let bytes = std::fs::read(path).map_err(|error| {
-        QueryError::new(
-            "unreadable_decisions",
-            format!("{}: {error}", path.display()),
-        )
-    })?;
+    let mut bytes = Vec::new();
+    std::io::Read::take(
+        file,
+        u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1),
+    )
+    .read_to_end(&mut bytes)
+    .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
+    if bytes.len() > limit {
+        return Err(unreadable(format!(
+            "{} exceeds the {limit}-byte limit for a decisions file",
+            path.display()
+        )));
+    }
     let submitted: serde_json::Value = serde_json::from_slice(&bytes).map_err(refuse)?;
     if submitted.is_array() {
         return Ok((None, serde_json::from_value(submitted).map_err(refuse)?));
@@ -1998,6 +2026,26 @@ pub(crate) fn emit(payload: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_decisions_file_over_its_limit_is_refused_before_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "pdfdelta-decisions-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"[]").expect("decisions fixture");
+        let fits = read_decisions_with_limit(&path, 2);
+        let over = read_decisions_with_limit(&path, 1);
+        std::fs::remove_file(&path).expect("decisions cleanup");
+        assert!(fits.expect("two bytes fit").1.is_empty());
+        let error = over.expect_err("two bytes do not fit one");
+        assert_eq!(error.error, "unreadable_decisions");
+        assert!(error.detail.contains("1-byte limit"), "{}", error.detail);
+    }
 
     fn envelope() -> serde_json::Value {
         serde_json::json!({ "schema": "agent-review/v1", "cases": [] })
