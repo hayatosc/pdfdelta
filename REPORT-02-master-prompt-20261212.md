@@ -294,3 +294,32 @@ the 6 GB scope with one Cargo job.
   measurement.
 - **Fuzz target not run.** I did not run the fuzz target itself (it needs
   nightly).
+
+## Follow-up 2: audit round 3 (2026-12-14)
+
+The details are in `AUDIT-20261212.md`, "Round 3".
+
+- **Fixed: 11 findings, in 13 commits.** Each has a regression test.
+  - Extraction (core): P2 CFF Expert tables, P4 parser issues in the default
+    outcome, L4 clip gaps after a failed form, and the P3 per-filter
+    predictor half.
+  - Diff engine: D4 repeated-run window, D6 verification of in-place
+    changes, D7 linear glyph deduplication.
+  - CLI: C9 prefix match of the image-only finding, and A1 a 64 MiB bound on
+    `review import` decisions.
+  - Benchmark tooling: B2, where `--ngrams` refuses geometry-less reports and
+    streams them.
+  - Docs: S1, the panel channel wording.
+- **Before and after.**
+  - Open items in the AUDIT tables went from 22 to 13 `skipped (deferred)`
+    rows. One new open item, C11, is recorded.
+  - Python benchmark tests went from 65 to 67.
+  - `pdfdelta-cli` binary unit tests went from 124 to 127.
+  - `pdfdelta-diff` lib tests went from 116 to 119.
+- **Untouched, as asked:** Q2–Q4 and P1, L2, D2, D3, D5.
+- **Not verified.**
+  - The panels were not run, so D4 (more `RepeatedRun` flags in long
+    documents) and D6 (stricter script verification inside `diff()`) have no
+    real-corpus measurement. `pdfbench verify` and the vendored fixtures pass.
+  - 476fb553 was committed with a clippy failure and fixed in the next
+    commit.
