@@ -112,6 +112,21 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
 /// Explains that the proof engine was removed and names its replacements.
 const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
 
+/// Whether evidence collection runs while the flow engine compares text.
+///
+/// Prepared evidence no longer waits for a native worker child, so finishing
+/// it can overlap a flow phase that reads only prepared candidates. When those
+/// candidates are missing, the flow phase extracts both sides in process, and
+/// the in-process memory gate `collect_together` applies as on the in-process
+/// path.
+const fn overlap_collection(
+    prepared_evidence: bool,
+    prepared_flow: bool,
+    collect_together: bool,
+) -> bool {
+    (prepared_evidence && prepared_flow) || collect_together
+}
+
 fn main() -> ExitCode {
     allocator::configure();
     let cli = Cli::parse();
@@ -415,10 +430,11 @@ fn main() -> ExitCode {
                         }
                         None => (None, None),
                     };
-                    // Prepared evidence no longer waits for a native worker child,
-                    // so the image and render channels can always overlap the flow
-                    // phase; the in-process path keeps its memory gate.
-                    let overlap_collection = prepared_evidence.is_some() || collect_together;
+                    let overlap_collection = overlap_collection(
+                        prepared_evidence.is_some(),
+                        prepared_flow.is_some(),
+                        collect_together,
+                    );
                     let (flow, collected) = std::thread::scope(|scope| {
                         let collection = overlap_collection.then(|| {
                             let channels = &channels;
@@ -608,5 +624,19 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlap_collection;
+
+    #[test]
+    fn missing_prepared_flow_keeps_the_in_process_collection_gate() {
+        assert!(overlap_collection(true, true, false));
+        assert!(!overlap_collection(true, false, false));
+        assert!(overlap_collection(true, false, true));
+        assert!(!overlap_collection(false, false, false));
+        assert!(overlap_collection(false, false, true));
     }
 }
