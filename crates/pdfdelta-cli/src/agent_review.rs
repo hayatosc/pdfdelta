@@ -1657,7 +1657,35 @@ pub(crate) fn render(
         .map_err(|error| QueryError::new("invalid_destination", error.to_string()))?;
     bundle::create_directory(output)
         .map_err(|error| QueryError::new("invalid_destination", error.to_string()))?;
+    // The image paths and hashes are part of the answer, so the images are
+    // written first; any later refusal, including the output budget, removes
+    // the directory this call created so a retry can use the same path.
+    let answer = render_into(
+        &case_directory,
+        &case_manifest,
+        &stored,
+        &pages,
+        &manifest,
+        output,
+        cap,
+    );
+    if answer.is_err() {
+        let _ = std::fs::remove_dir_all(output);
+    }
+    answer
+}
 
+/// Writes a case's region images into the new `output` directory and
+/// encodes the answer.
+fn render_into(
+    case_directory: &Path,
+    case_manifest: &StoredManifest,
+    stored: &ReviewCase,
+    pages: &PageIndex,
+    manifest: &StoredManifest,
+    output: &Path,
+    cap: usize,
+) -> Result<Vec<u8>, QueryError> {
     let mut produced = Vec::new();
     let mut unavailable = Vec::new();
     let mut remaining = MAX_BYTES;
@@ -1675,7 +1703,7 @@ pub(crate) fn render(
             });
             continue;
         };
-        let raster = decode_page(&case_directory, &case_manifest, record)?;
+        let raster = decode_page(case_directory, case_manifest, record)?;
         let (bounds, purpose) = match region
             .bounds
             .and_then(|bounds| pixel_bounds(record, bounds))
@@ -1935,14 +1963,9 @@ pub(crate) fn import(
     });
     let encoded = serde_json::to_vec_pretty(&stored)
         .map_err(|error| QueryError::new("encoding_failed", error.to_string()))?;
-    crate::fs::write_output_atomically(output, "review result", |writer| {
-        writer
-            .write_all(&encoded)
-            .map_err(|error| format!("cannot write review result: {error}"))
-    })
-    .map_err(|error| QueryError::new("unwritable_output", error))?;
-
-    finish(
+    // The answer is checked against the budget before anything is published,
+    // so a refusal leaves the destination free for the suggested retry.
+    let answer = finish(
         serde_json::json!({
             "schema": pdfdelta_core::review::REVIEW_SCHEMA,
             "view": "import",
@@ -1952,7 +1975,14 @@ pub(crate) fn import(
             "counts": stored["counts"],
         }),
         cap,
-    )
+    )?;
+    crate::fs::write_output_atomically(output, "review result", |writer| {
+        writer
+            .write_all(&encoded)
+            .map_err(|error| format!("cannot write review result: {error}"))
+    })
+    .map_err(|error| QueryError::new("unwritable_output", error))?;
+    Ok(answer)
 }
 
 /// Writes one query answer to standard output.

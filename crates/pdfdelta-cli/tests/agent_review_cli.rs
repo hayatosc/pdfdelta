@@ -1247,6 +1247,95 @@ fn first_case(bundle: &Path) -> String {
 }
 
 #[test]
+fn a_render_refused_for_its_budget_leaves_nothing_behind() {
+    // The refusal names the budget to retry with; leftover output would make
+    // that retry fail because the destination already exists.
+    let directory = TestDirectory::new();
+    let bundle = exported_bundle(&directory, "bundle");
+    let listed = run(&[
+        "review",
+        "list",
+        bundle.to_str().expect("path"),
+        "--max-output-bytes",
+        "16384",
+    ]);
+    let mut refused_any = false;
+    for case in json(&listed)["cases"].as_array().expect("cases") {
+        let case = case["case"].as_str().expect("case id");
+        let output = directory.join(&format!("images-{case}"));
+        let render = |budget: &str| {
+            run(&[
+                "review",
+                "render",
+                bundle.to_str().expect("path"),
+                "--case",
+                case,
+                "--output",
+                output.to_str().expect("path"),
+                "--max-output-bytes",
+                budget,
+            ])
+        };
+        let refused = render("512");
+        if refused.status.code() == Some(0) {
+            fs::remove_dir_all(&output).expect("small answer output");
+            continue;
+        }
+        let error = json(&refused);
+        assert_eq!(error["error"], "budget_too_small", "{error}");
+        assert!(!output.exists(), "{case}: refused render left output");
+        let required = error["required_bytes"].as_u64().expect("required bytes");
+        let retried = render(&required.to_string());
+        assert_eq!(retried.status.code(), Some(0), "{}", stderr(&retried));
+        refused_any = true;
+    }
+    assert!(refused_any, "no case produced an answer above 512 bytes");
+}
+
+#[test]
+fn an_import_refused_for_its_budget_leaves_nothing_behind() {
+    let directory = TestDirectory::new();
+    let bundle = exported_bundle(&directory, "bundle");
+    let case = first_case(&bundle);
+    let decisions = decisions_file(
+        &directory,
+        "decisions.json",
+        &bundle,
+        &[serde_json::json!({
+            "case_id": case,
+            "status": "undetermined",
+            "rationale": "The retained evidence does not settle this.",
+            "limitations": [],
+        })],
+    );
+    // A long output path makes the answer exceed the smallest budget.
+    let nested = directory.join(&"n".repeat(200)).join(&"m".repeat(200));
+    fs::create_dir_all(&nested).expect("nested output directory");
+    let output = nested.join("reviewed.json");
+    let import = |budget: &str| {
+        run(&[
+            "review",
+            "import",
+            bundle.to_str().expect("path"),
+            "--decisions",
+            decisions.to_str().expect("path"),
+            "--output",
+            output.to_str().expect("path"),
+            "--max-output-bytes",
+            budget,
+        ])
+    };
+    let refused = import("512");
+    let error = json(&refused);
+    assert_eq!(error["error"], "budget_too_small", "{error}");
+    assert!(!output.exists(), "refused import left its output");
+    let required = error["required_bytes"].as_u64().expect("required bytes");
+    let retried = import(&required.to_string());
+    assert_eq!(retried.status.code(), Some(0), "{}", stderr(&retried));
+    assert!(output.is_file());
+}
+
+#[test]
 fn an_external_assessment_is_stored_beside_the_engine_result_not_merged_into_it() {
     let directory = TestDirectory::new();
     let bundle = exported_bundle(&directory, "bundle");
