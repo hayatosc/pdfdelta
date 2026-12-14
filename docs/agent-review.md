@@ -277,7 +277,7 @@ Export a bundle during an ordinary comparison:
 
 ```sh
 pdfdelta old.pdf new.pdf --channels text --agent-review ./review-run
-pdfdelta old.pdf new.pdf --native-text-only --agent-review ./text-review-run
+pdfdelta flow old.pdf new.pdf --agent-review ./text-review-run
 ```
 
 The destination must not exist. `--agent-review` and `--review` cannot be used

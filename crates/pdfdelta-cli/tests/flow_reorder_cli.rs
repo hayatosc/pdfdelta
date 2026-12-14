@@ -54,7 +54,7 @@ fn run_flow(old: &Path, new: &Path, report: &Path) -> (Output, Option<Value>) {
             "flow",
             old.to_str().expect("UTF-8 path"),
             new.to_str().expect("UTF-8 path"),
-            "--json",
+            "--flow-json",
             report.to_str().expect("UTF-8 path"),
             "--color",
             "never",
@@ -384,7 +384,7 @@ fn font_size_formatting_is_reported_without_selecting_exit_one() {
 fn run_main_flow(old: &Path, new: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
         .args([
-            "--native-text-only",
+            "flow",
             old.to_str().expect("UTF-8 path"),
             new.to_str().expect("UTF-8 path"),
             "-q",

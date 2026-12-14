@@ -13,7 +13,7 @@ use pdfdelta_core::options::validate_limit_scale as validate_pipeline_limit_scal
     about = "Compare PDF content and relationships with explicit evidence coverage",
     long_about = "pdfdelta compares selected PDF evidence channels and retains unresolved regions.\n\
                   The default contract includes text, visual content, forms, and relationships.\n\
-                  Use --native-text-only for the explicit native-glyph adapter.",
+                  Use `pdfdelta flow` to compare extracted text only.",
     args_conflicts_with_subcommands = true
 )]
 pub struct Cli {
@@ -32,23 +32,10 @@ pub struct Cli {
     #[arg(long, value_enum, value_delimiter = ',', default_value = "text,forms")]
     pub channels: Vec<ComparisonChannel>,
 
-    /// Compare only extracted native glyphs and write the flow-native text report.
-    #[arg(long, conflicts_with = "channels")]
-    pub native_text_only: bool,
-
     /// Write a machine-readable JSON comparison report to a file. A path
     /// ending in `.gz` is written as gzip while it is produced.
     #[arg(short = 'j', long, value_name = "PATH", requires = "new")]
     pub json: Option<PathBuf>,
-
-    /// Explicitly select the default compact native-text JSON artifact.
-    /// This is available only with `--native-text-only --json PATH`.
-    #[arg(long, requires_all = ["native_text_only", "json"], conflicts_with = "full_json")]
-    pub compact_json: bool,
-
-    /// Include all per-glyph sources in the full native flow JSON report.
-    #[arg(long, requires_all = ["native_text_only", "json"])]
-    pub full_json: bool,
 
     /// Maximum number of cases an agent review bundle may plan.
     ///
@@ -64,12 +51,7 @@ pub struct Cli {
     pub agent_case_budget: usize,
 
     /// Create a static HTML review directory with source PDFs and evidence JSON.
-    #[arg(
-        long,
-        value_name = "DIR",
-        requires = "new",
-        conflicts_with = "native_text_only"
-    )]
+    #[arg(long, value_name = "DIR", requires = "new")]
     pub review: Option<PathBuf>,
 
     /// Create an agent review bundle: a manifest, per-case packets, and the
@@ -251,46 +233,12 @@ pub enum Command {
         svg: Option<PathBuf>,
     },
 
-    /// Diff two PDFs as reconstructed text streams.
+    /// Compare only the extracted text of two PDFs, as reconstructed text streams.
     ///
     /// Wrapped lines and page breaks are layout changes, not content changes.
-    Flow {
-        /// Path to the old PDF document.
-        #[arg(value_name = "OLD")]
-        old: PathBuf,
-
-        /// Path to the new PDF document.
-        #[arg(value_name = "NEW")]
-        new: PathBuf,
-
-        /// Write the JSON report to this path (gzip when it ends with `.gz`).
-        #[arg(long, value_name = "PATH")]
-        json: Option<PathBuf>,
-
-        /// Write every token text to JSON Lines sidecars beside the report:
-        /// `PATH.old-tokens.jsonl` and `PATH.new-tokens.jsonl`, where a
-        /// trailing `.gz` moves from `PATH` to the sidecar names.
-        #[arg(long, requires = "json")]
-        tokens: bool,
-
-        /// Include token geometry in the JSON report.
-        #[arg(long, requires = "json")]
-        geometry: bool,
-
-        /// Scale extraction resource limits by a factor of at least 1.
-        ///
-        /// Large documents can exceed the default glyph, operator, and decoded
-        /// byte budgets. This scales extraction count limits uniformly and the
-        /// image worker CPU and wall-clock budgets; parser limits and layout
-        /// thresholds are unchanged.
-        #[arg(
-            long,
-            value_name = "FACTOR",
-            default_value_t = 1.0,
-            value_parser = parse_limit_scale
-        )]
-        limit_scale: f64,
-    },
+    /// This is the one text-only comparison; the default command compares the
+    /// selected evidence channels instead.
+    Flow(Box<FlowArgs>),
 
     /// Read an existing agent review bundle within an explicit byte budget.
     ///
@@ -455,6 +403,106 @@ pub struct ComparisonOptions<'a> {
     pub color: ColorChoice,
 }
 
+/// Arguments of `pdfdelta flow`.
+#[derive(Debug, clap::Args)]
+pub struct FlowArgs {
+    /// Path to the older/original PDF document (use '-' for standard input).
+    #[arg(value_name = "OLD_PDF")]
+    pub old: PathBuf,
+
+    /// Path to the newer/modified PDF document (use '-' for standard input).
+    #[arg(value_name = "NEW_PDF")]
+    pub new: PathBuf,
+
+    /// Write the native text JSON report to a file. A path ending in `.gz`
+    /// is written as gzip while it is produced.
+    #[arg(short = 'j', long, value_name = "PATH")]
+    pub json: Option<PathBuf>,
+
+    /// Explicitly select the default compact native text JSON report.
+    #[arg(long, requires = "json", conflicts_with = "full_json")]
+    pub compact_json: bool,
+
+    /// Include all per-glyph sources in the native text JSON report.
+    #[arg(long, requires = "json")]
+    pub full_json: bool,
+
+    /// Write the token-level flow diagnostic report (`pdfdelta-flow/1`) to a
+    /// file (gzip when it ends with `.gz`).
+    #[arg(long, value_name = "PATH")]
+    pub flow_json: Option<PathBuf>,
+
+    /// Write every token text to JSON Lines sidecars beside the flow
+    /// diagnostic report: `PATH.old-tokens.jsonl` and
+    /// `PATH.new-tokens.jsonl`, where a trailing `.gz` moves from `PATH` to
+    /// the sidecar names.
+    #[arg(long, requires = "flow_json")]
+    pub tokens: bool,
+
+    /// Include token geometry in the flow diagnostic report.
+    #[arg(long, requires = "flow_json")]
+    pub geometry: bool,
+
+    /// Create an agent review bundle: a manifest, per-case packets, and the
+    /// source PDFs, for bounded retrieval with `pdfdelta review`.
+    #[arg(long, value_name = "DIR")]
+    pub agent_review: Option<PathBuf>,
+
+    /// Maximum number of cases an agent review bundle may plan.
+    #[arg(
+        long,
+        value_name = "CASES",
+        default_value_t = pdfdelta_core::review::DEFAULT_AGENT_CASE_BUDGET,
+        value_parser = parse_agent_case_budget
+    )]
+    pub agent_case_budget: usize,
+
+    /// Write the human-readable report to a file instead of standard output.
+    #[arg(short = 'o', long, value_name = "PATH")]
+    pub output: Option<PathBuf>,
+
+    /// Write a phase-by-phase diagnostic trace to a new JSON file.
+    #[arg(long, value_name = "PATH")]
+    pub trace_json: Option<PathBuf>,
+
+    /// Suppress the human-readable report on standard output.
+    #[arg(short = 'q', long)]
+    pub quiet: bool,
+
+    /// Scale extraction resource limits by a factor of at least 1.
+    ///
+    /// This scales extraction count limits uniformly and the image worker
+    /// CPU and wall-clock budgets; parser limits and layout thresholds are
+    /// unchanged.
+    #[arg(
+        long,
+        value_name = "FACTOR",
+        default_value_t = 1.0,
+        value_parser = parse_limit_scale
+    )]
+    pub limit_scale: f64,
+
+    /// Read the old PDF password from a file.
+    #[arg(long, value_name = "PATH")]
+    pub old_password_file: Option<PathBuf>,
+
+    /// Read the new PDF password from a file.
+    #[arg(long, value_name = "PATH")]
+    pub new_password_file: Option<PathBuf>,
+
+    /// Assert an external font identity as `BASE_FONT=IDENTITY` for the old PDF.
+    #[arg(long, value_name = "BASE_FONT=IDENTITY")]
+    pub old_font_identity: Vec<String>,
+
+    /// Assert an external font identity as `BASE_FONT=IDENTITY` for the new PDF.
+    #[arg(long, value_name = "BASE_FONT=IDENTITY")]
+    pub new_font_identity: Vec<String>,
+
+    /// Reuse cached glyph extraction results stored under this directory.
+    #[arg(long, value_name = "DIR")]
+    pub extraction_cache_dir: Option<PathBuf>,
+}
+
 #[derive(Clone, Copy)]
 pub struct CompareCommand<'a> {
     pub old_path: Option<&'a Path>,
@@ -532,7 +580,7 @@ impl Command {
 mod tests {
     use clap::Parser;
 
-    use super::{Cli, ColorChoice, Command, ReviewCommand, ReviewDetail};
+    use super::{Cli, ColorChoice, Command, FlowArgs, ReviewCommand, ReviewDetail};
 
     #[test]
     fn agent_case_budget_defaults_and_is_explicitly_bounded() {
@@ -602,87 +650,69 @@ mod tests {
         );
     }
 
+    fn flow_args(arguments: &[&str]) -> Result<FlowArgs, clap::Error> {
+        let mut command = vec!["pdfdelta", "flow", "old.pdf", "new.pdf"];
+        command.extend(arguments);
+        match Cli::try_parse_from(command)?.command {
+            Some(Command::Flow(args)) => Ok(*args),
+            other => panic!("expected the flow subcommand, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parses_compact_json_flag() {
-        let cli = Cli::try_parse_from([
-            "pdfdelta",
-            "old.pdf",
-            "new.pdf",
-            "--native-text-only",
-            "--json",
-            "compact.json",
-            "--compact-json",
-        ])
-        .expect("compact native JSON arguments should parse");
-        assert!(cli.compact_json);
-        assert!(cli.native_text_only);
+        let flow = flow_args(&["--json", "compact.json", "--compact-json"])
+            .expect("compact native JSON arguments should parse");
+        assert!(flow.compact_json);
         assert_eq!(
-            cli.json.as_deref(),
+            flow.json.as_deref(),
             Some(std::path::Path::new("compact.json"))
         );
+        assert!(flow_args(&["--compact-json"]).is_err());
         assert!(Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--compact-json"]).is_err());
+    }
+
+    #[test]
+    fn native_json_defaults_to_compact_and_full_is_explicit() {
         assert!(
-            Cli::try_parse_from([
-                "pdfdelta",
-                "old.pdf",
-                "new.pdf",
-                "--native-text-only",
-                "--compact-json"
-            ])
-            .is_err()
+            !flow_args(&["--json", "report.json"])
+                .expect("default compact")
+                .full_json
         );
         assert!(
+            flow_args(&["--json", "report.json", "--full-json"])
+                .expect("full JSON")
+                .full_json
+        );
+        assert!(flow_args(&["--json", "r.json", "--full-json", "--compact-json"]).is_err());
+        assert!(flow_args(&["--full-json"]).is_err());
+        assert!(
             Cli::try_parse_from([
                 "pdfdelta",
                 "old.pdf",
                 "new.pdf",
-                "--json",
-                "compact.json",
-                "--compact-json"
+                "--full-json",
+                "-j",
+                "r.json"
             ])
             .is_err()
         );
     }
 
     #[test]
-    fn native_json_defaults_to_compact_and_full_is_explicit() {
-        let base = [
-            "pdfdelta",
-            "old.pdf",
-            "new.pdf",
-            "--native-text-only",
-            "--json",
-            "report.json",
-        ];
+    fn flow_diagnostic_report_options_need_their_report() {
+        let flow = flow_args(&["--flow-json", "flow.json", "--tokens", "--geometry"])
+            .expect("diagnostic report options should parse");
+        assert!(flow.tokens && flow.geometry);
+        assert!(flow_args(&["--tokens"]).is_err());
+        assert!(flow_args(&["--json", "r.json", "--geometry"]).is_err());
+    }
+
+    #[test]
+    fn the_text_only_comparison_has_one_spelling() {
         assert!(
-            !Cli::try_parse_from(base)
-                .expect("default compact")
-                .full_json
+            Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--native-text-only"]).is_err()
         );
-        let mut args = base.to_vec();
-        args.push("--full-json");
-        assert!(Cli::try_parse_from(&args).expect("full JSON").full_json);
-        args.push("--compact-json");
-        assert!(Cli::try_parse_from(args).is_err());
-        for args in [
-            vec![
-                "pdfdelta",
-                "old.pdf",
-                "new.pdf",
-                "--full-json",
-                "--json",
-                "r.json",
-            ],
-            vec![
-                "pdfdelta",
-                "old.pdf",
-                "new.pdf",
-                "--full-json",
-                "--native-text-only",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(args).is_err());
-        }
     }
 
     #[test]
@@ -867,35 +897,17 @@ mod tests {
 
     #[test]
     fn agent_review_pairs_with_the_native_text_contract_but_not_the_html_bundle() {
-        let native = Cli::try_parse_from([
-            "pdfdelta",
-            "old.pdf",
-            "new.pdf",
-            "--native-text-only",
-            "--agent-review",
-            "run",
-        ])
-        .expect("the native-text contract publishes its own bundle");
-        assert!(native.native_text_only);
+        let flow = flow_args(&["--agent-review", "run"])
+            .expect("the text-only comparison publishes its own bundle");
         assert_eq!(
-            native.agent_review.as_deref(),
+            flow.agent_review.as_deref(),
             Some(std::path::Path::new("run"))
         );
 
         // Two bundles in one run would publish into two destinations from one
         // comparison; the CLI refuses the combination outright.
-        assert!(
-            Cli::try_parse_from([
-                "pdfdelta",
-                "old.pdf",
-                "new.pdf",
-                "--review",
-                "a",
-                "--agent-review",
-                "b",
-            ])
-            .is_err()
-        );
+        assert!(flow_args(&["--agent-review", "run", "--review", "html"]).is_err());
+        assert!(Cli::try_parse_from(["pdfdelta", "old.pdf", "new.pdf", "--review",]).is_err());
     }
 
     #[test]
@@ -998,18 +1010,25 @@ mod tests {
     }
 
     #[test]
-    fn flow_options_parse_on_the_main_command() {
+    fn flow_options_parse_on_their_commands() {
         for arguments in [
             vec!["--review", "review"],
             vec!["--agent-review", "review"],
             vec!["--trace-json", "trace.json"],
-            vec!["--native-text-only", "--compact-json", "-j", "compact.json"],
-            vec!["--native-text-only", "--full-json", "-j", "full.json"],
-            vec!["--native-text-only", "--agent-review", "review"],
         ] {
             let mut command = vec!["pdfdelta", "old.pdf", "new.pdf"];
             command.extend(arguments);
-            Cli::try_parse_from(command).expect("flow option should parse");
+            Cli::try_parse_from(command).expect("comparison option should parse");
+        }
+        for arguments in [
+            vec!["--compact-json", "-j", "compact.json"],
+            vec!["--full-json", "-j", "full.json"],
+            vec!["--agent-review", "review"],
+            vec!["--trace-json", "trace.json", "-o", "report.txt", "-q"],
+            vec!["--old-password-file", "a", "--new-password-file", "b"],
+            vec!["--extraction-cache-dir", "cache", "--limit-scale", "2"],
+        ] {
+            flow_args(&arguments).expect("flow option should parse");
         }
     }
 }

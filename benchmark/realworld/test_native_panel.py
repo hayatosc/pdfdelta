@@ -196,7 +196,8 @@ class NativePanelTests(unittest.TestCase):
         pair = {"id": "pair", "old": {"path": "old.pdf"}, "new": {"path": "new.pdf"}}
         command = native_panel.capture_command(Path("pdfdelta"), self.root, pair,
                                                self.root / "report.json.gz")
-        self.assertIn("--native-text-only", command)
+        self.assertEqual(command[1], "flow")
+        self.assertIn("--json", command)
         self.assertNotIn("--engine", command)
 
     def test_missing_or_mismatched_input_never_runs_engine(self):

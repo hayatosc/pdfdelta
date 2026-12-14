@@ -116,7 +116,11 @@ fn cached_and_in_process_candidates_produce_identical_output() {
     let plain_run = run_flow(
         &old,
         &new,
-        &["--json", plain.to_str().expect("UTF-8 path"), "--tokens"],
+        &[
+            "--flow-json",
+            plain.to_str().expect("UTF-8 path"),
+            "--tokens",
+        ],
     );
     let cached_run = run_flow(
         &old,
@@ -124,7 +128,7 @@ fn cached_and_in_process_candidates_produce_identical_output() {
         &[
             "--limit-scale",
             "1.01",
-            "--json",
+            "--flow-json",
             cached.to_str().expect("UTF-8 path"),
             "--tokens",
         ],
@@ -169,7 +173,11 @@ fn token_and_geometry_output_require_a_json_report() {
             &[flag],
         );
         assert_eq!(output.status.code(), Some(2), "{flag}");
-        assert!(stderr(&output).contains("--json"), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("--flow-json"),
+            "{}",
+            stderr(&output)
+        );
         assert!(output.stdout.is_empty(), "{flag}: nothing is compared");
     }
 }
@@ -215,7 +223,7 @@ fn failed_candidate_builder_exits_two_without_a_report() {
         &[
             "--limit-scale",
             "1.01",
-            "--json",
+            "--flow-json",
             report.to_str().expect("UTF-8 path"),
         ],
         &[("PDFDELTA_FLOW_BUILD_FAIL", "1")],
@@ -236,7 +244,7 @@ fn changed_documents_exit_one_and_write_the_gzip_json_report() {
     let output = run_flow(
         &fixture("case3-typst", "old"),
         &fixture("case3-typst", "new"),
-        &["--json", report_path.to_str().expect("UTF-8 path")],
+        &["--flow-json", report_path.to_str().expect("UTF-8 path")],
     );
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -298,7 +306,7 @@ fn tokens_flag_includes_every_token_text() {
         &fixture("case3-typst", "old"),
         &fixture("case3-typst", "new"),
         &[
-            "--json",
+            "--flow-json",
             report_path.to_str().expect("UTF-8 path"),
             "--tokens",
         ],
@@ -330,7 +338,7 @@ fn cjk_changes_are_isolated_to_one_scalar() {
     let output = run_flow(
         &fixture("japanese-typst", "old"),
         &fixture("japanese-typst", "new"),
-        &["--json", report_path.to_str().expect("UTF-8 path")],
+        &["--flow-json", report_path.to_str().expect("UTF-8 path")],
     );
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));

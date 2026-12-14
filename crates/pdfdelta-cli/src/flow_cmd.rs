@@ -48,7 +48,7 @@ use crate::{
 /// `.<side>-tokens.jsonl` and `.gz` again when the report itself is compressed.
 /// Tokens stay out of the report object so a large corpus run can stream them
 /// without holding every token in memory.
-fn write_token_sidecars(
+pub(crate) fn write_token_sidecars(
     path: &Path,
     old: &TokenStream,
     new: &TokenStream,
@@ -558,7 +558,11 @@ pub(crate) fn load_cached_side(path: &Path) -> Result<OrderCandidates, DiffError
 ///
 /// Returns exit code `4` when the extracted side has image, issue, or
 /// glyph-name evidence that the compact cache does not represent.
-fn build_candidate_cache(path: &Path, output: &Path, limit_scale: f64) -> Result<u8, DiffError> {
+pub(crate) fn build_candidate_cache(
+    path: &Path,
+    output: &Path,
+    limit_scale: f64,
+) -> Result<u8, DiffError> {
     #[cfg(debug_assertions)]
     if std::env::var_os("PDFDELTA_FLOW_BUILD_FAIL").is_some() {
         return Err(DiffError::backend(
@@ -1421,112 +1425,6 @@ pub(crate) fn compare_prepared(
         old_source_cache,
         new_source_cache,
     })
-}
-
-/// Inputs for one standalone `pdfdelta flow` report.
-#[derive(Clone, Copy)]
-pub struct FlowRunOptions<'a> {
-    pub json_path: Option<&'a Path>,
-    pub include_tokens: bool,
-    pub include_geometry: bool,
-    pub limit_scale: f64,
-    pub color: bool,
-}
-
-/// Runs the standalone `flow` command.
-///
-/// Returns the process exit code: `0` when no content or move difference is
-/// detected and extraction, glyph conservation, and non-text paint checks are
-/// complete; `1` when a content or move difference is detected and neither side
-/// has broken extraction or incomplete glyph conservation (even if unexamined
-/// paint exists); and `3` when extraction or glyph conservation is broken or
-/// unexamined paint leaves an unchanged comparison incomplete. Fatal errors are
-/// returned as [`DiffError`] (mapped by the caller to exit code `2`).
-///
-/// # Errors
-///
-/// Returns a [`DiffError`] when an input cannot be read, parsed, or extracted,
-/// when the flow diff fails verification, or when the report cannot be written.
-pub fn run(
-    old_path: &Path,
-    new_path: &Path,
-    options: &FlowRunOptions<'_>,
-    writer: &mut impl Write,
-) -> Result<u8, DiffError> {
-    let FlowRunOptions {
-        json_path,
-        include_tokens,
-        include_geometry,
-        limit_scale,
-        color,
-    } = *options;
-    if let Some(output) = std::env::var_os("PDFDELTA_FLOW_BUILD_OUTPUT") {
-        let scale = std::env::var("PDFDELTA_FLOW_BUILD_SCALE")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(limit_scale);
-        return build_candidate_cache(old_path, Path::new(&output), scale);
-    }
-
-    let comparison = {
-        let _flow = crate::profile::span("flow_compare_flow");
-        compare_flow(
-            old_path,
-            new_path,
-            &FlowComparisonOptions {
-                limit_scale,
-                prepare_sides_parallel: !PreparationEstimate::measure(old_path, new_path)
-                    .needs_serial_sides(),
-                retain_sources: false,
-                retain_source_glyphs: false,
-                retain_input: false,
-                old_password: None,
-                new_password: None,
-                old_font_identities: &ExternalFontIdentities::default(),
-                new_font_identities: &ExternalFontIdentities::default(),
-                cache: None,
-            },
-            None,
-        )?
-    };
-    let detected = selects_difference(&comparison.stats);
-    let exit = crate::flow_exit::select(
-        detected,
-        comparison.text_broken_evidence(),
-        comparison.text_unexamined_evidence(),
-    );
-    let mut text = {
-        let _render = crate::profile::span("flow_render_text");
-        render_text(&comparison)
-    };
-    if exit.basis == "detected_with_unexamined_evidence" {
-        text.push('\n');
-        text.push_str(DETECTED_WITH_UNEXAMINED_NOTE);
-        text.push('\n');
-    }
-    let text = if color { paint_report(&text) } else { text };
-    writer
-        .write_all(text.as_bytes())
-        .map_err(|error| DiffError::backend(format!("failed to write flow report: {error}")))?;
-
-    if let Some(path) = json_path {
-        let _json = crate::profile::span("flow_json_report");
-        let report = json_report(&comparison, include_geometry, exit);
-        write_output_atomically(path, "flow report", |output| {
-            serde_json::to_writer(output, &report)
-                .map_err(|error| format!("failed to serialize flow report: {error}"))
-        })
-        .map_err(DiffError::backend)?;
-        if include_tokens {
-            write_token_sidecars(
-                path,
-                &comparison.old_side.stream,
-                &comparison.new_side.stream,
-            )?;
-        }
-    }
-
-    Ok(exit.code)
 }
 
 /// One line added when a detected difference coexists with unexamined evidence.
@@ -2761,7 +2659,7 @@ fn elided_tokens(tokens: &[pdfdelta_diff::Token]) -> String {
     }
 }
 
-fn json_report(
+pub(crate) fn json_report(
     comparison: &FlowComparison,
     include_geometry: bool,
     exit: crate::flow_exit::FlowExit,

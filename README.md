@@ -91,7 +91,7 @@ Common tasks:
 pdfdelta old.pdf new.pdf                        # compare text and form fields
 pdfdelta old.pdf new.pdf --channels text        # compare text only
 pdfdelta old.pdf new.pdf -j report.json         # also write a JSON report
-pdfdelta old.pdf new.pdf --native-text-only --full-json -j full.json.gz  # full flow sources
+pdfdelta flow old.pdf new.pdf --full-json -j full.json.gz  # full flow sources
 pdfdelta old.pdf new.pdf --trace-json trace.json # phase-by-phase trace
 pdfdelta old.pdf new.pdf --review review-out    # write a static HTML review
 pdfdelta -q old.pdf new.pdf; echo $?            # exit status only, for CI

@@ -15,5 +15,5 @@ These rules protect the shared host and repository; no check can catch them.
   pairs.
 - Benchmark captures, experiment logs, and notes stay out of git (the
   gitignored `benchmark/realworld/results/` is for captures). Store compressed
-  compact reports (`--native-text-only --json report.json.gz`), read large
+  compact reports (`pdfdelta flow --json report.json.gz`), read large
   reports with a streaming parser, and keep input hashes and provenance.

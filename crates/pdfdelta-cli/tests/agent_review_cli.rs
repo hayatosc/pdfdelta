@@ -776,17 +776,17 @@ fn the_native_text_contract_publishes_its_own_bundle() {
     let plain = directory.join("native-plain.json");
     let exported = directory.join("native-exported.json");
     let without = run(&[
+        "flow",
         old.to_str().expect("path"),
         new.to_str().expect("path"),
-        "--native-text-only",
         "--json",
         plain.to_str().expect("path"),
         "--quiet",
     ]);
     let comparison = run(&[
+        "flow",
         old.to_str().expect("path"),
         new.to_str().expect("path"),
-        "--native-text-only",
         "--agent-review",
         bundle.to_str().expect("path"),
         "--json",
@@ -1136,9 +1136,9 @@ fn a_contract_without_rasters_advertises_no_pictures_and_reports_them_missing() 
     let (old, new) = fixture(&directory);
     let bundle = directory.join("native-bundle");
     run(&[
+        "flow",
         old.to_str().expect("path"),
         new.to_str().expect("path"),
-        "--native-text-only",
         "--agent-review",
         bundle.to_str().expect("path"),
         "--quiet",
@@ -1687,9 +1687,9 @@ fn a_split_export_is_listable_showable_and_importable() {
 
     let exported = run_with_bundle_limit(
         &[
+            "flow",
             old.to_str().expect("path"),
             new.to_str().expect("path"),
-            "--native-text-only",
             "--agent-review",
             bundle.to_str().expect("path"),
             "--agent-case-budget",

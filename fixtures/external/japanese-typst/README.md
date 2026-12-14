@@ -74,4 +74,4 @@ rm /tmp/old_run1.pdf /tmp/old_run2.pdf /tmp/new_run1.pdf /tmp/new_run2.pdf
 - **Formatting Changes**: `0`
 - **Extraction Complete**: `true` on both `old` and `new`
 - **Extracted Glyphs**: Exactly 87 glyphs per side, all horizontal direction `(1.0, 0.0)`, all mapped Unicode scalars
-- **Text Channel Complete**: `true` (under `--native-text-only` or `--channels text`)
+- **Text Channel Complete**: `true` (under `pdfdelta flow` or `--channels text`)

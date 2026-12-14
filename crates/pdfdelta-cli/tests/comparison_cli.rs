@@ -410,11 +410,7 @@ fn replacement_exits_one() {
         ],
     );
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
@@ -448,7 +444,7 @@ fn replacement_report_renders_a_flow_change_entry() {
     );
 
     // Piped output defaults to `auto`, so no ANSI escapes may appear.
-    let output = run_default_engine(&old, &new, &["--native-text-only"]);
+    let output = run_text_only(&old, &new, &[]);
     let report = stdout(&output);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -479,11 +475,7 @@ fn line_wrap_only_exits_zero() {
     assert!(glyph_report.contains("text=\"A\""), "{glyph_report}");
     assert!(!glyph_report.contains("text=\" \""), "{glyph_report}");
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
@@ -672,11 +664,7 @@ fn page_break_only_exits_zero() {
     write_pdf_pages(&old, &[&[first, second, third, fourth]], 12);
     write_pdf_pages(&new, &[&[first, second], &[third, fourth]], 12);
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
@@ -707,11 +695,7 @@ fn paragraph_insertion_exits_one_with_one_change() {
         ],
     );
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
@@ -744,11 +728,7 @@ fn paragraph_deletion_exits_one_with_one_change() {
         ],
     );
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
@@ -1345,7 +1325,7 @@ fn stdin_supports_reading_old_pdf() {
 
     let old_bytes = fs::read(&old).expect("old PDF bytes should be readable");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg("-")
         .arg(&new)
         .stdin(std::process::Stdio::piped())
@@ -1417,7 +1397,7 @@ fn missing_old_input_is_reported_without_waiting_for_stdin() {
     let directory = TestDirectory::new();
     let trace = directory.join("trace.json");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg("--trace-json")
         .arg(&trace)
         .arg(directory.join("missing.pdf"))
@@ -1533,18 +1513,14 @@ fn externally_rendered_typst_case3_revision_pair_reports_exact_replacement() {
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
     let change = single_flow_change(&json, "replacement");
     assert_eq!(change["old_span"]["text"], "10");
     assert_eq!(change["new_span"]["text"], "20");
 
-    let text = run_default_engine(&old_pdf, &new_pdf, &["--native-text-only"]);
+    let text = run_text_only(&old_pdf, &new_pdf, &[]);
     assert_eq!(text.status.code(), Some(1), "{}", stderr(&text));
     assert!(
         stdout(&text).contains("content changes: 1"),
@@ -1581,10 +1557,13 @@ fn output_collisions_are_refused_before_any_pdf_is_read() {
     let garbage = directory.join("garbage.pdf");
     fs::write(&garbage, b"not a pdf").expect("garbage input");
     let report = directory.join("report.out");
-    for mode in [&[][..], &["--native-text-only"][..]] {
-        let mut arguments = mode.to_vec();
-        arguments.extend(["-j", path_text(&report), "-o", path_text(&report)]);
-        let output = run_default_engine(&garbage, &garbage, &arguments);
+    for mode in ["default", "flow"] {
+        let arguments = ["-j", path_text(&report), "-o", path_text(&report)];
+        let output = if mode == "flow" {
+            run_text_only(&garbage, &garbage, &arguments)
+        } else {
+            run_default_engine(&garbage, &garbage, &arguments)
+        };
         assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
         assert!(
             stderr(&output).contains("refusing text report output"),
@@ -1802,11 +1781,7 @@ fn externally_rendered_typst_japanese_revision_pair_reports_exact_replacement() 
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
     let change = single_flow_change(&json, "replacement");
@@ -1827,11 +1802,7 @@ fn externally_rendered_typst_japanese_case1_wrap_revision_pair_reports_zero_cont
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
     assert_eq!(json["report"]["summary"]["content_changes"], 0);
@@ -1851,11 +1822,7 @@ fn externally_rendered_typst_japanese_case2_pagebreak_revision_pair_reports_zero
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
     assert_eq!(json["report"]["summary"]["content_changes"], 0);
@@ -1877,11 +1844,7 @@ fn externally_rendered_typst_japanese_case4_case5_revision_pair_reports_exact_in
 
     let directory = TestDirectory::new();
     let forward = directory.join("forward.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&forward), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&forward), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let forward = read_json(&forward);
     let change = single_flow_change(&forward, "insertion");
@@ -1895,11 +1858,7 @@ fn externally_rendered_typst_japanese_case4_case5_revision_pair_reports_exact_in
     );
 
     let reverse = directory.join("reverse.json");
-    let output = run_default_engine(
-        &new_pdf,
-        &old_pdf,
-        &["--native-text-only", "-j", path_text(&reverse), "-q"],
-    );
+    let output = run_text_only(&new_pdf, &old_pdf, &["-j", path_text(&reverse), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let reverse = read_json(&reverse);
     let change = single_flow_change(&reverse, "deletion");
@@ -2007,6 +1966,7 @@ fn default_evidence_path_accepts_a_large_font_identity_table() {
 
 fn compare(old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pdfdelta"));
+    command.arg("flow");
     if extra_arguments
         .iter()
         .any(|arg| matches!(*arg, "--json" | "-j"))
@@ -2014,7 +1974,6 @@ fn compare(old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
         command.arg("--full-json");
     }
     command
-        .arg("--native-text-only")
         .arg(old)
         .arg(new)
         .args(extra_arguments)
@@ -2744,16 +2703,14 @@ fn flow_color_always_styles_native_and_multi_channel_reports() {
         ],
     );
     for native in [true, false] {
-        let extra = if native {
-            vec!["--native-text-only"]
-        } else {
-            vec![]
+        let run = |extra: &[&str]| {
+            if native {
+                run_text_only(&old, &new, extra)
+            } else {
+                run_default_engine(&old, &new, extra)
+            }
         };
-        let always = run_default_engine(
-            &old,
-            &new,
-            &[extra.as_slice(), &["--color", "always"]].concat(),
-        );
+        let always = run(&["--color", "always"]);
         assert_eq!(always.status.code(), Some(1), "{}", stderr(&always));
         assert!(
             stdout(&always).contains("\u{1b}["),
@@ -2761,11 +2718,7 @@ fn flow_color_always_styles_native_and_multi_channel_reports() {
             stdout(&always)
         );
 
-        let never = run_default_engine(
-            &old,
-            &new,
-            &[extra.as_slice(), &["--color", "never"]].concat(),
-        );
+        let never = run(&["--color", "never"]);
         assert_eq!(never.status.code(), Some(1), "{}", stderr(&never));
         assert!(
             !stdout(&never).contains("\u{1b}["),
@@ -2773,7 +2726,7 @@ fn flow_color_always_styles_native_and_multi_channel_reports() {
             stdout(&never)
         );
 
-        let auto = run_default_engine(&old, &new, &extra);
+        let auto = run(&[]);
         assert_eq!(auto.status.code(), Some(1), "{}", stderr(&auto));
         assert!(
             !stdout(&auto).contains("\u{1b}["),
@@ -3264,6 +3217,7 @@ fn external_vertical_text_preserves_evidence_across_page_moves_and_edits() {
 /// relative output-path spellings can be exercised.
 fn compare_in(directory: &Path, old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pdfdelta"));
+    command.arg("flow");
     if extra_arguments
         .iter()
         .any(|arg| matches!(*arg, "--json" | "-j"))
@@ -3271,7 +3225,6 @@ fn compare_in(directory: &Path, old: &Path, new: &Path, extra_arguments: &[&str]
         command.arg("--full-json");
     }
     command
-        .arg("--native-text-only")
         .arg(old)
         .arg(new)
         .args(extra_arguments)
@@ -3766,6 +3719,17 @@ fn image_only_fixture(path: &Path, rgb: [u8; 3]) {
     pdf.save(path).expect("image-only fixture");
 }
 
+/// Runs the text-only comparison, `pdfdelta flow`.
+fn run_text_only(old: &Path, new: &Path, extra: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg("flow")
+        .arg(old)
+        .arg(new)
+        .args(extra)
+        .output()
+        .expect("pdfdelta flow should run")
+}
+
 /// Runs the main command with its default channels.
 fn run_default_engine(old: &Path, new: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
@@ -3823,11 +3787,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     // Identical outlined content is complete: the paint inventory itself
     // certifies that the visible shapes did not change.
     let same_report = directory.join("outlined-same.json");
-    let output = run_default_engine(
-        &same,
-        &same,
-        &["--native-text-only", "-j", path_text(&same_report), "-q"],
-    );
+    let output = run_text_only(&same, &same, &["-j", path_text(&same_report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = read_json(&same_report);
     assert_eq!(report["report"]["engine"], "flow");
@@ -3839,11 +3799,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
 
     // Different outlines are unexamined text, not a silent "no change".
     let changed_report = directory.join("outlined-changed.json");
-    let output = run_default_engine(
-        &same,
-        &changed,
-        &["--native-text-only", "-j", path_text(&changed_report), "-q"],
-    );
+    let output = run_text_only(&same, &changed, &["-j", path_text(&changed_report), "-q"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&changed_report);
     assert_eq!(report["report"]["engine"], "flow");
@@ -3879,10 +3835,10 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
         append_content_stream(path, Stream::new(dictionary! {}, program.to_vec()));
     }
     let mixed_report = directory.join("mixed-outlined.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &mixed_old,
         &mixed_new,
-        &["--native-text-only", "-j", path_text(&mixed_report), "-q"],
+        &["-j", path_text(&mixed_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report = read_json(&mixed_report);
@@ -3896,15 +3852,10 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     write_pdf(&mixed_changed, &["Release 20 remains available"]);
     append_content_stream(&mixed_changed, Stream::new(dictionary! {}, other.to_vec()));
     let mixed_changed_report = directory.join("mixed-outlined-changed.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &mixed_old,
         &mixed_changed,
-        &[
-            "--native-text-only",
-            "-j",
-            path_text(&mixed_changed_report),
-            "-q",
-        ],
+        &["-j", path_text(&mixed_changed_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report = read_json(&mixed_changed_report);
@@ -3924,7 +3875,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
                 .as_str()
                 .is_some_and(|description| description.contains("non-text paint differs")))
     );
-    let text_output = run_default_engine(&mixed_old, &mixed_changed, &["--native-text-only"]);
+    let text_output = run_text_only(&mixed_old, &mixed_changed, &[]);
     assert_eq!(
         text_output.status.code(),
         Some(1),
@@ -3954,10 +3905,10 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
         ),
     );
     let broken_report = directory.join("mixed-broken.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &broken_old,
         &broken_new,
-        &["--native-text-only", "-j", path_text(&broken_report), "-q"],
+        &["-j", path_text(&broken_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&broken_report);
@@ -3989,22 +3940,13 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     outlined_fixture(&artifact_same, &artifact_program);
     outlined_fixture(&artifact_changed, &artifact_other);
     let artifact_report = directory.join("artifact-same.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &artifact_same,
         &artifact_same,
-        &[
-            "--native-text-only",
-            "-j",
-            path_text(&artifact_report),
-            "-q",
-        ],
+        &["-j", path_text(&artifact_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let output = run_default_engine(
-        &artifact_same,
-        &artifact_changed,
-        &["--native-text-only", "-q"],
-    );
+    let output = run_text_only(&artifact_same, &artifact_changed, &["-q"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
 
     // The multi-channel text route and the standalone flow command see the
@@ -4044,7 +3986,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
         .arg("flow")
         .arg(&same)
         .arg(&changed)
-        .arg("--json")
+        .arg("--flow-json")
         .arg(&flow_report)
         .output()
         .expect("standalone flow command");
@@ -4077,25 +4019,20 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     image_only_fixture(&image_same, [255, 0, 0]);
     image_only_fixture(&image_changed, [0, 0, 255]);
     let image_report = directory.join("image-same.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &image_same,
         &image_same,
-        &["--native-text-only", "-j", path_text(&image_report), "-q"],
+        &["-j", path_text(&image_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = read_json(&image_report);
     assert_eq!(report["report"]["summary"]["comparison_complete"], true);
 
     let image_changed_report = directory.join("image-changed.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &image_same,
         &image_changed,
-        &[
-            "--native-text-only",
-            "-j",
-            path_text(&image_changed_report),
-            "-q",
-        ],
+        &["-j", path_text(&image_changed_report), "-q"],
     );
     // A changed image is a detected flow difference (the image token changed)
     // plus unexamined paint, so the exit policy selects exit 1 while keeping the
@@ -4327,11 +4264,7 @@ fn flow_engine_acceptance_cases() {
         &new,
         &["A detailed release note", "remains stable across lines"],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&wrap_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&wrap_report), "-q"]);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -4375,11 +4308,7 @@ fn flow_engine_acceptance_cases() {
         ],
         12,
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&page_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&page_report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let page = read_gzip_json(&page_report);
     assert_eq!(page["report"]["engine"], "flow");
@@ -4405,11 +4334,7 @@ fn flow_engine_acceptance_cases() {
             "Closing context",
         ],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_gzip_json(&report);
     let change = single_flow_change(&json, "replacement");
@@ -4436,11 +4361,7 @@ fn flow_engine_acceptance_cases() {
             "Closing paragraph remains stable",
         ],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&insert_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&insert_report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let insert = read_gzip_json(&insert_report);
     let change = single_flow_change(&insert, "insertion");
@@ -4468,11 +4389,7 @@ fn flow_engine_acceptance_cases() {
             "Closing paragraph remains stable",
         ],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&delete_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&delete_report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let delete = read_gzip_json(&delete_report);
     let change = single_flow_change(&delete, "deletion");
@@ -4506,7 +4423,7 @@ fn full_json_uses_flow_when_engine_is_omitted() {
     );
     let report = directory.join("full.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg("--full-json")
         .arg("-j")
         .arg(&report)
@@ -4552,7 +4469,7 @@ fn flow_full_and_trace_on_line_wrap_acceptance_fixture() {
     let report = directory.join("acceptance-full.json.gz");
     let trace = directory.join("acceptance-full-trace.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["--native-text-only", "--full-json", "-j"])
+        .args(["flow", "--full-json", "-j"])
         .arg(&report)
         .arg("-q")
         .arg("--trace-json")
@@ -4587,21 +4504,11 @@ fn compact_json_is_a_flow_native_alias() {
     write_pdf(&new, &["A stable compact paragraph"]);
     let plain = directory.join("plain.json");
     let explicit = directory.join("explicit.json");
-    let first = run_default_engine(
+    let first = run_text_only(&old, &new, &["-j", path_text(&plain), "-q"]);
+    let second = run_text_only(
         &old,
         &new,
-        &["--native-text-only", "-j", path_text(&plain), "-q"],
-    );
-    let second = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--compact-json",
-            "-j",
-            path_text(&explicit),
-            "-q",
-        ],
+        &["--compact-json", "-j", path_text(&explicit), "-q"],
     );
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
@@ -4621,16 +4528,11 @@ fn flow_trace_reports_phases_without_changing_report_or_exit() {
     let plain = directory.join("plain.json");
     let traced = directory.join("traced.json");
     let trace = directory.join("trace.json");
-    let first = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&plain), "-q"],
-    );
-    let second = run_default_engine(
+    let first = run_text_only(&old, &new, &["-j", path_text(&plain), "-q"]);
+    let second = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-j",
             path_text(&traced),
             "-q",
@@ -4691,11 +4593,10 @@ fn flow_trace_reports_phases_without_changing_report_or_exit() {
     assert_eq!(channel["status"], "skipped");
     assert_eq!(channel["skip_reason"], "text_only");
 
-    let repeated = run_default_engine(
+    let repeated = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-j",
             path_text(&traced),
             "-q",
@@ -4721,7 +4622,7 @@ fn flow_trace_records_failure_and_skipped_phases() {
     let report = directory.join("trace-failure.json.gz");
     let trace = directory.join("trace-failure-trace.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["--native-text-only", "-q", "-j"])
+        .args(["flow", "-q", "-j"])
         .arg(&report)
         .arg("--trace-json")
         .arg(&trace)
@@ -4756,11 +4657,10 @@ fn flow_trace_reports_an_unsupported_input_from_the_error_class() {
     write_pdf(&new, &["A paragraph without a secret"]);
     let report = directory.join("trace-unsupported.json");
     let trace = directory.join("trace-unsupported-trace.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-q",
             "-j",
             path_text(&report),
@@ -4790,11 +4690,10 @@ fn flow_trace_reports_unresolved_extraction_from_the_issue_kind() {
     image_only_fixture(&new, [255, 0, 0]);
     let report = directory.join("trace-image.json");
     let trace = directory.join("trace-image-trace.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-q",
             "-j",
             path_text(&report),
@@ -4830,11 +4729,10 @@ fn flow_trace_reports_a_limit_exceeded_for_oversized_input() {
     write_pdf(&new, &["A paragraph within the input limit"]);
     let report = directory.join("trace-oversized.json");
     let trace = directory.join("trace-oversized-trace.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-q",
             "-j",
             path_text(&report),
@@ -5085,7 +4983,7 @@ fn full_flow_report_accounts_for_every_visible_glyph() {
     write_pdf(&new, &["A full report paragraph"]);
     let report = directory.join("full.json.gz");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["--native-text-only", "--full-json", "-j"])
+        .args(["flow", "--full-json", "-j"])
         .arg(&report)
         .arg("-q")
         .arg(&old)
@@ -5169,7 +5067,7 @@ fn flow_engine_supports_report_destinations_and_quiet() {
     let text = directory.join("default.txt");
     let report = directory.join("default.json.gz");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg(&old)
         .arg(&new)
         .args(["-q", "-o", path_text(&text), "-j", path_text(&report)])

@@ -1,6 +1,6 @@
 //! Native schema-13 adapter for the flow text engine.
 //!
-//! `--native-text-only` writes the compact native flow envelope. The report
+//! `pdfdelta flow --json` writes the compact native flow envelope. The report
 //! contains only what flow computed: token counts, extraction completeness,
 //! content/formatting/uncertain counts, the verified change script, formatting
 //! evidence, extraction issues, and layout-only counts. Assessment, candidate,
@@ -31,6 +31,10 @@ pub(crate) struct NativeFlowOptions<'a> {
     pub(crate) quiet: bool,
     pub(crate) color: bool,
     pub(crate) full_json: bool,
+    /// Destination of the token-level `pdfdelta-flow/1` diagnostic report.
+    pub(crate) flow_json_path: Option<&'a Path>,
+    pub(crate) include_tokens: bool,
+    pub(crate) include_geometry: bool,
     pub(crate) trace_json: Option<&'a Path>,
     pub(crate) agent_review_dir: Option<&'a Path>,
     /// Explicit case budget for an agent review bundle.
@@ -130,6 +134,21 @@ pub(crate) fn run(
                     .map_err(|error| format!("failed to serialize native flow report: {error}"))
             })
             .map_err(DiffError::backend)?;
+        }
+    }
+    if let Some(path) = options.flow_json_path {
+        let report = flow_cmd::json_report(&comparison, options.include_geometry, exit);
+        write_output_atomically(path, "flow report", |output| {
+            serde_json::to_writer(output, &report)
+                .map_err(|error| format!("failed to serialize flow report: {error}"))
+        })
+        .map_err(DiffError::backend)?;
+        if options.include_tokens {
+            flow_cmd::write_token_sidecars(
+                path,
+                &comparison.old_side.stream,
+                &comparison.new_side.stream,
+            )?;
         }
     }
     if let Some(directory) = options.agent_review_dir {

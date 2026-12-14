@@ -75,11 +75,11 @@ rm /tmp/old_run1.pdf /tmp/old_run2.pdf /tmp/new_run1.pdf /tmp/new_run2.pdf
 - **Content Changes**: Exactly `1` (`kind: "insertion"`, concatenated tokens: `"運用手順書を順次適用し、監視体制の強化と障害検知の自動化を進めます。"`, 1-based `pages: [1]`)
 - **Formatting Changes**: `0`
 - **Extraction Complete**: `true` on both sides
-- **Text Channel Complete**: `true` (under `--native-text-only` or `--channels text`)
+- **Text Channel Complete**: `true` (under `pdfdelta flow` or `--channels text`)
 
 ### Reverse Comparison (Case 5: `new.pdf` -> `old.pdf`)
 - **Process Exit Status**: `1`
 - **Content Changes**: Exactly `1` (`kind: "deletion"`, concatenated tokens: `"運用手順書を順次適用し、監視体制の強化と障害検知の自動化を進めます。"`, 1-based `pages: [1]`)
 - **Formatting Changes**: `0`
 - **Extraction Complete**: `true` on both sides
-- **Text Channel Complete**: `true` (under `--native-text-only` or `--channels text`)
+- **Text Channel Complete**: `true` (under `pdfdelta flow` or `--channels text`)

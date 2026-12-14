@@ -52,6 +52,99 @@ use crate::{
     inspect::inspect_document,
 };
 
+/// Runs `pdfdelta flow`, the text-only comparison.
+fn run_flow(flow: &args::FlowArgs, color: args::ColorChoice) -> Result<u8, DiffError> {
+    if let Some(output) = std::env::var_os("PDFDELTA_FLOW_BUILD_OUTPUT") {
+        let scale = std::env::var("PDFDELTA_FLOW_BUILD_SCALE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(flow.limit_scale);
+        return flow_cmd::build_candidate_cache(&flow.old, std::path::Path::new(&output), scale);
+    }
+    let old_password = crate::fs::read_side_password(flow.old_password_file.as_deref())?;
+    let new_password = crate::fs::read_side_password(flow.new_password_file.as_deref())?;
+    let old_fonts = crate::fs::parse_external_font_identities(&flow.old_font_identity)
+        .map_err(DiffError::backend)?;
+    let new_fonts = crate::fs::parse_external_font_identities(&flow.new_font_identity)
+        .map_err(DiffError::backend)?;
+    let cache = flow
+        .extraction_cache_dir
+        .as_deref()
+        .map(crate::extraction_cache::ExtractionCache::new);
+    // The text-only comparison writes the same report, text, trace, and
+    // bundle destinations as the default command, so it applies the same
+    // alias and collision checks before any PDF is read.
+    compare::validate_destinations(CompareCommand {
+        old_path: Some(&flow.old),
+        new_path: Some(&flow.new),
+        trace_path: flow.trace_json.as_deref(),
+        old_password_file: flow.old_password_file.as_deref(),
+        new_password_file: flow.new_password_file.as_deref(),
+        old_font_identities: &flow.old_font_identity,
+        new_font_identities: &flow.new_font_identity,
+        limit_scale: flow.limit_scale,
+        extraction_cache_dir: flow.extraction_cache_dir.as_deref(),
+        options: args::ComparisonOptions {
+            json_path: flow.json.as_deref(),
+            review_dir: None,
+            agent_review_dir: flow.agent_review.as_deref(),
+            limit_scale: flow.limit_scale,
+            output_path: flow.output.as_deref(),
+            quiet: flow.quiet,
+            color,
+        },
+    })?;
+    if let Some(flow_json) = flow.flow_json.as_deref() {
+        let others = [
+            flow.json.as_deref(),
+            flow.output.as_deref(),
+            flow.trace_json.as_deref(),
+            Some(flow.old.as_path()),
+            Some(flow.new.as_path()),
+        ];
+        if others.into_iter().flatten().any(|other| other == flow_json) {
+            return Err(DiffError::backend(format!(
+                "refusing to write the flow diagnostic report to {}: it names another input or output",
+                flow_json.display()
+            )));
+        }
+        if let Some(directory) = flow.agent_review.as_deref() {
+            crate::review::bundle::validate_destination(directory, &[Some(flow_json)])?;
+        }
+    }
+    // A report written to a file has no terminal to inspect, so `auto` stays
+    // plain there; stdout keeps the same auto/always/never contract.
+    let color = if flow.output.is_some() {
+        color == args::ColorChoice::Always
+    } else {
+        resolve_color(color)
+    };
+    flow_native::run(
+        &flow.old,
+        &flow.new,
+        &flow_native::NativeFlowOptions {
+            limit_scale: flow.limit_scale,
+            old_password: old_password.as_deref(),
+            new_password: new_password.as_deref(),
+            old_font_identities: &old_fonts,
+            new_font_identities: &new_fonts,
+            cache: cache.as_ref(),
+            json_path: flow.json.as_deref(),
+            output_path: flow.output.as_deref(),
+            quiet: flow.quiet,
+            color,
+            full_json: flow.full_json,
+            flow_json_path: flow.flow_json.as_deref(),
+            include_tokens: flow.tokens,
+            include_geometry: flow.geometry,
+            trace_json: flow.trace_json.as_deref(),
+            agent_review_dir: flow.agent_review.as_deref(),
+            agent_case_budget: flow.agent_case_budget,
+        },
+        &mut std::io::stdout(),
+    )
+}
+
 /// Answers one bounded query against an existing bundle.
 ///
 /// A successful read exits 0 whatever the original comparison concluded: the
@@ -204,36 +297,13 @@ fn main() -> ExitCode {
                 ExitCode::from(ExitStatus::ExecutionError.code())
             }
         },
-        Some(Command::Flow {
-            old,
-            new,
-            json,
-            tokens,
-            geometry,
-            limit_scale,
-        }) => {
-            let color = resolve_color(cli.color);
-            let stdout = io::stdout();
-            let mut stdout = stdout.lock();
-            match flow_cmd::run(
-                &old,
-                &new,
-                &flow_cmd::FlowRunOptions {
-                    json_path: json.as_deref(),
-                    include_tokens: tokens,
-                    include_geometry: geometry,
-                    limit_scale,
-                    color,
-                },
-                &mut stdout,
-            ) {
-                Ok(code) => ExitCode::from(code),
-                Err(error) => {
-                    report_fatal_error(&mut stderr, &error.to_string());
-                    ExitCode::from(ExitStatus::ExecutionError.code())
-                }
+        Some(Command::Flow(flow)) => match run_flow(&flow, cli.color) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                report_fatal_error(&mut stderr, &error.to_string());
+                ExitCode::from(ExitStatus::ExecutionError.code())
             }
-        }
+        },
         Some(Command::Review { action }) => review_query(action, &mut stderr),
         Some(Command::Completions { shell }) => {
             let mut cmd = Cli::command();
@@ -286,37 +356,7 @@ fn main() -> ExitCode {
                 // destinations, so they apply the same alias and collision
                 // checks, before any PDF is read.
                 compare::validate_destinations(command)?;
-                if cli.native_text_only {
-                    // A report written to a file has no terminal to inspect,
-                    // so `auto` stays plain there; stdout keeps the same
-                    // auto/always/never contract.
-                    let color = if cli.output.is_some() {
-                        cli.color == crate::args::ColorChoice::Always
-                    } else {
-                        resolve_color(cli.color)
-                    };
-                    flow_native::run(
-                        old,
-                        new,
-                        &flow_native::NativeFlowOptions {
-                            limit_scale: cli.limit_scale,
-                            old_password: old_password.as_deref(),
-                            new_password: new_password.as_deref(),
-                            old_font_identities: &old_fonts,
-                            new_font_identities: &new_fonts,
-                            cache: cache.as_ref(),
-                            json_path: cli.json.as_deref(),
-                            output_path: cli.output.as_deref(),
-                            quiet: cli.quiet,
-                            color,
-                            full_json: cli.full_json,
-                            trace_json: cli.trace_json.as_deref(),
-                            agent_review_dir: cli.agent_review.as_deref(),
-                            agent_case_budget: cli.agent_case_budget,
-                        },
-                        &mut std::io::stdout(),
-                    )
-                } else {
+                {
                     let channels: BTreeSet<_> =
                         cli.channels.iter().copied().map(Into::into).collect();
                     if let Some(path) = cli.trace_json.as_deref()

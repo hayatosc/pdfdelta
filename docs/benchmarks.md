@@ -291,7 +291,7 @@ follows at most five redirects, limits each PDF to 100 MiB, and validates both
 responses before publishing either cache file.
 
 The native panel driver (`native_panel.py`) fetches the frozen panel, verifies
-input hashes, runs the binary at `--native-text-only --limit-scale 1`, and records
+input hashes, runs `pdfdelta flow --limit-scale 1`, and records
 source commit/tree, binary and input hashes, command arguments, report hashes,
 elapsed time, memory peak, and OOM counters. It validates every report against
 the flow contract and writes summaries atomically. Output directories must be
@@ -309,7 +309,7 @@ is not automated.
 (`pdfdelta flow`) against the independent PyMuPDF oracle and the reviewed
 changes in `benchmark/realworld/expected/`. It reruns the release binary over
 the cached pairs and writes `summary.tsv` plus one compact JSON report per
-pair. The report itself must stay small; `--tokens` writes token text to
+pair from `--flow-json`. The report itself must stay small; `--tokens` writes token text to
 gzipped JSON Lines sidecars (`REPORT.old-tokens.jsonl.gz` and
 `REPORT.new-tokens.jsonl.gz`), which the evaluator streams line by line. It
 rejects a compressed report above 32 MiB instead of loading it.
@@ -850,7 +850,7 @@ the default and never builds those arrays.
 For new native captures, write the small artifact at the source:
 
 ```bash
-pdfdelta old.pdf new.pdf --native-text-only \
+pdfdelta flow old.pdf new.pdf \
   --limit-scale 1 --quiet --json report.compact.json.gz
 ```
 

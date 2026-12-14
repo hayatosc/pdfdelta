@@ -312,7 +312,7 @@ def run_pair(
                 "flow",
                 str(old),
                 str(new),
-                "--json",
+                "--flow-json",
                 str(report),
                 "--tokens",
             ],
@@ -413,7 +413,7 @@ def scan_side(
         raise ValueError(
             f"{report} has {len(geometry)} {side} geometry records for "
             f"{len(tokens)} tokens; rerun the pair with "
-            "`pdfdelta flow OLD NEW --json REPORT --tokens --geometry`"
+            "`pdfdelta flow OLD NEW --flow-json REPORT --tokens --geometry`"
         )
     kind_for_index = [None] * len(tokens)
     for start, end, kind in change_ranges(changes, side):

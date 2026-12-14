@@ -44,4 +44,4 @@ mise run bench-evaluate-rendered-yaml -- \
 - **Content Changes**: Exactly `1` `replacement` (`old_span.text: "10"` -> `new_span.text: "20"` inside `Release 10` -> `Release 20`, 1-based `pages: [1]`)
 - **Formatting Changes**: `0`
 - **Extraction Complete**: `true` on both `old` and `new`
-- **Text Channel Complete**: `true` (under `--native-text-only` or `--channels text`)
+- **Text Channel Complete**: `true` (under `pdfdelta flow` or `--channels text`)
