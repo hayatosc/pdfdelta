@@ -214,12 +214,17 @@ Limits: the script is token-level, so words are separated at spaces and
 punctuation, and one CJK scalar is one token. Extraction budgets default to
 the shared parser limits; `--limit-scale` raises the count limits and worker
 CPU/wall budgets for a document that legitimately needs more (the 3,100-page PostgreSQL manual needs
-scale 2). Above factor 1, each side is extracted and reconstructed in a child
-process and its candidate streams are cached in a private per-run directory
-(mode `0700`), so the second side's extraction does not overlap the first
-side's normalization buffers. The cache is a versioned binary format with
-token counts, lengths, and an FNV-1a checksum; the parent validates all of them
-before use. The directory is removed on success, on an error return, and when
+scale 2). Above factor 1, a run without a password file, external font
+identities, a review bundle, `--trace-json`, or `--extraction-cache-dir`
+extracts and reconstructs each side in a child process and caches its candidate
+streams in a private per-run directory (mode `0700`), so the second side's
+extraction does not overlap the first side's normalization buffers. When that
+path is not taken, or when either side carries image, extraction-issue, or
+glyph-name evidence that the compact cache does not represent, both sides are
+prepared in process: on separate threads while the page-count estimate is
+below the 3.4 GB flow budget, and one after the other above it. The cache is a
+versioned binary format with token counts, lengths, and an FNV-1a checksum;
+the parent validates all of them before use. The directory is removed on success, on an error return, and when
 the child fails. A child that exits non-zero or is killed aborts the command
 with exit `2` and never publishes a partial report. Flow comparisons reuse freed
 per-thread allocations through the bundled allocator (see the note below), so a
@@ -711,9 +716,11 @@ limits, and retained-raster budgets are unchanged.
 pdfdelta old.pdf new.pdf --limit-scale 16
 ```
 
-Page rasters are review context, never compared evidence: no report field
-depends on their pixels. A comparison that does not request a review bundle and
-whose inputs have no form widgets therefore does not rasterize pages at all.
+Page rasters are review context for the visual channel, never compared
+evidence there. Their only analytical consumer is the forms channel, whose
+widget appearance crops sample page pixels. A comparison that does not request
+a review bundle and whose inputs have no form widgets therefore does not
+rasterize pages at all.
 The visual channel then stays unexamined and every page records
 `page pixels were not rendered because no requested output compares page
 rasters`, instead of claiming a render. A document with form widgets, or a run

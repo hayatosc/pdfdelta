@@ -587,8 +587,10 @@ object renumbering alone does not change the hash; lossy recompression can.
 
 Pages are rendered at 72 dpi against white only when a requested output reads
 page pixels: a review bundle publishes them and widget appearance crops sample
-them. A plain report does not, so it does not rasterize pages and records an
-explicit "not rendered" reason on every page instead. Page rasters are context:
+them. A plain report of inputs without form widgets reads neither, so it does
+not rasterize pages and records an explicit "not rendered" reason on every page
+instead; acquired widgets still trigger rendering without a review bundle.
+Page rasters are context:
 the CLI does not emit full-page pixel masks as a second diff of native text,
 and composited-page proposals are disabled. A retained page raster is therefore
 a discovered visual source that no comparison consumes, so every page leaves
