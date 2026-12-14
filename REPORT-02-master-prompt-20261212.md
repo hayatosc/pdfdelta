@@ -314,7 +314,7 @@ The details are in `AUDIT-20261212.md`, "Round 3".
   - Open items in the AUDIT tables went from 22 to 13 `skipped (deferred)`
     rows. One new open item, C11, is recorded.
   - Python benchmark tests went from 65 to 67.
-  - `pdfdelta-cli` binary unit tests went from 124 to 127.
+  - `pdfdelta-cli` binary unit tests went from 125 to 127.
   - `pdfdelta-diff` lib tests went from 116 to 119.
 - **Untouched, as asked:** Q2–Q4 and P1, L2, D2, D3, D5.
 - **Not verified.**
