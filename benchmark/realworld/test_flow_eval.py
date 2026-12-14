@@ -9,9 +9,24 @@ alters the oracle previously moved the reported order agreement by up to 0.09,
 so this test pins the Phase N normalisation.
 """
 
+import gzip
+import json
+import pathlib
+import tempfile
 import unittest
 
 import flow_eval
+
+
+def write_report(directory: pathlib.Path, report: dict, tokens: dict) -> pathlib.Path:
+    path = directory / "pair.json.gz"
+    with gzip.open(path, "wt", encoding="utf-8") as stream:
+        json.dump(report, stream)
+    for side, texts in tokens.items():
+        with gzip.open(flow_eval.token_sidecar(path, side), "wt", encoding="utf-8") as stream:
+            for text in texts:
+                stream.write(json.dumps(text) + "\n")
+    return path
 
 
 class OracleTokenizerTests(unittest.TestCase):
@@ -77,6 +92,35 @@ class OracleTokenizerTests(unittest.TestCase):
         totals = flow_eval.kind_totals(changes)
         self.assertEqual(totals["layout_only_old"], 3)
         self.assertEqual(totals["move_new"], 2)
+
+
+
+class NgramDiagnosticTests(unittest.TestCase):
+    CHANGES = [{"kind": "replace", "old": [1, 2], "new": [1, 2]}]
+    TOKENS = {"old": ["a", "b", "c"], "new": ["a", "x", "c"]}
+
+    def test_a_report_without_geometry_is_refused_not_scored_as_zero(self):
+        with tempfile.TemporaryDirectory() as directory:
+            report = write_report(
+                pathlib.Path(directory), {"changes": self.CHANGES}, self.TOKENS
+            )
+            with self.assertRaisesRegex(ValueError, "--geometry"):
+                flow_eval.scan_side(report, "old", self.CHANGES, [], with_geometry=True)
+
+    def test_streamed_geometry_places_changed_tokens(self):
+        geometry = [
+            {"page": 1, "bounds": [0.0, 10.0, 5.0, 20.0], "text": text}
+            for text in self.TOKENS["old"]
+        ]
+        with tempfile.TemporaryDirectory() as directory:
+            report = write_report(
+                pathlib.Path(directory),
+                {"changes": self.CHANGES, "old_geometry": geometry},
+                self.TOKENS,
+            )
+            self.assertEqual(flow_eval.stream_changes(report), self.CHANGES)
+            scan = flow_eval.scan_side(report, "old", self.CHANGES, [], with_geometry=True)
+        self.assertEqual(scan["changed_records"], [("b", 1, 15.0)])
 
 
 if __name__ == "__main__":
