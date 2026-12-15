@@ -1856,21 +1856,23 @@ fn read_decisions_with_limit(
     use std::io::Read as _;
 
     let unreadable = |detail: String| QueryError::new("unreadable_decisions", detail);
-    // A symlink is refused as before; the type and size are then checked on
-    // the opened handle, so the file cannot be swapped for a FIFO or grow
-    // without bound between the check and the read.
-    let link = std::fs::symlink_metadata(path)
-        .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
-    let file = std::fs::File::open(path)
-        .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
-    let metadata = file
-        .metadata()
-        .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
-    if !link.is_file() || !metadata.is_file() {
-        return Err(unreadable(format!(
-            "{} is not a regular file",
-            path.display()
-        )));
+    let io_error = |error: std::io::Error| unreadable(format!("{}: {error}", path.display()));
+    let not_regular = || unreadable(format!("{} is not a regular file", path.display()));
+    if !std::fs::symlink_metadata(path).map_err(io_error)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // A replacement FIFO must not block open before we can check the handle.
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32);
+    }
+    let file = options.read(true).open(path).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(not_regular());
     }
     let mut bytes = Vec::new();
     std::io::Read::take(
@@ -2026,6 +2028,20 @@ pub(crate) fn emit(payload: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn decisions_fifo_without_a_writer_is_refused() {
+        use rustix::fs::{CWD, Mode, mkfifoat};
+
+        let path = std::env::temp_dir().join(format!("pdfdelta-fifo-{}", std::process::id()));
+        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).expect("create FIFO");
+        let result = read_decisions(&path);
+        std::fs::remove_file(path).expect("remove FIFO");
+        let error = result.expect_err("FIFO is not a decisions file");
+        assert_eq!(error.error, "unreadable_decisions");
+        assert!(error.detail.contains("not a regular file"));
+    }
 
     #[test]
     fn a_decisions_file_over_its_limit_is_refused_before_parsing() {
