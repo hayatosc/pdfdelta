@@ -68,7 +68,7 @@ rm /tmp/old_run1.pdf /tmp/old_run2.pdf /tmp/new_run1.pdf /tmp/new_run2.pdf
 
 ## Expected Outcome
 
-- **Process Exit Status**: `0` under `pdfdelta flow` or `--channels text` (`3` with `exit_basis: "unexamined_evidence"` under the default channels because page rasters are unexamined)
+- **Process Exit Status**: `0` with the default channels (`text,forms`), `pdfdelta flow`, or `--channels text`. Explicitly adding `visual` gives `3` (`unexamined_evidence`) because page rasters are not compared.
 - **Content Changes**: Exactly `0`
 - **Formatting Changes**: `0`
 - **Extraction Complete**: `true` on both `old` and `new`
