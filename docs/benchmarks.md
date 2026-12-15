@@ -377,7 +377,7 @@ never as zero coverage.
 report or either token sidecar differs by SHA-256 between runs. Use it as a
 determinism check on the flow engine, not as a timing measurement.
 
-`python3 -m unittest discover -s benchmark/realworld -p test_flow_eval.py`
+`uv run --no-project --with ijson python -m unittest discover -s benchmark/realworld -p test_flow_eval.py`
 pins the oracle tokenizer and `metric_token` normalisation. Those helpers are
 shared by the PyMuPDF order oracle; quote matching is separate and uses
 `split_token_edges`, so a quote-matching change cannot silently alter the
