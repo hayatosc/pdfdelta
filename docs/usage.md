@@ -74,6 +74,10 @@ main command uses the same engine for its text channel, and `flow` compares
 extracted text alone. Either input may be `-`. The global `--color` option
 styles the report.
 
+**Migration:** Replace the removed `--native-text-only` flag with `pdfdelta flow`.
+`flow --json` now writes the native report. For the token-level `pdfdelta-flow/1`
+report, switch to `--flow-json`. The `--engine` and `--strict` options were removed.
+
 | Option | Description |
 | --- | --- |
 | `-j, --json <PATH>` | Write the native text JSON report (compact by default); a `.gz` suffix produces gzip. |
@@ -114,7 +118,7 @@ The confidence, ambiguity, and `formatting_only` fields are additive within
 `flow` JSON keeps `reason` as the first reason and adds the `reasons` list, so
 the schema string remains compatible.
 
-`--json` contains the same summary, per-change token ranges and pages,
+`--flow-json` contains the same summary, per-change token ranges and pages,
 `touches_incomplete_page`, `touches_order_uncertain_page`,
 `touches_glyph_name_identity_page`, each change's `confidence`
 (`high`, `medium`, or `low`) and `ambiguity` reasons (`coarse_span`,
