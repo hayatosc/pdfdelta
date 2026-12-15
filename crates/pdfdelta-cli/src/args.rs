@@ -12,7 +12,7 @@ use pdfdelta_core::options::validate_limit_scale as validate_pipeline_limit_scal
     version,
     about = "Compare PDF content and relationships with explicit evidence coverage",
     long_about = "pdfdelta compares selected PDF evidence channels and retains unresolved regions.\n\
-                  The default contract includes text, visual content, forms, and relationships.\n\
+                  The default channels are text,forms. Use --channels to opt into visual and relations.\n\
                   Use `pdfdelta flow` to compare extracted text only.",
     args_conflicts_with_subcommands = true
 )]

@@ -85,6 +85,7 @@ fn comparison_limit_scale_is_available_and_never_lowers_defaults() {
         .expect("pdfdelta help should run");
     assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
     assert!(stdout(&help).contains("--limit-scale <FACTOR>"));
+    assert!(stdout(&help).contains("The default channels are text,forms."));
 }
 
 #[test]
