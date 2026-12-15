@@ -203,7 +203,9 @@ fn prepared_sides_match_in_process_preparation() {
     );
 }
 
-#[cfg(unix)]
+// APFS rejects non-UTF-8 names with EILSEQ, so the non-UTF-8 scratch directory
+// can only be created on Linux.
+#[cfg(target_os = "linux")]
 #[test]
 fn missing_flow_defers_large_pair_collection_without_reacquiring_native_evidence() {
     use std::os::unix::ffi::OsStrExt;
