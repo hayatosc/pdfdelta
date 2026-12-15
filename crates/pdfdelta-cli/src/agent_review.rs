@@ -2032,10 +2032,13 @@ mod tests {
     #[cfg(unix)]
     #[test]
     fn decisions_fifo_without_a_writer_is_refused() {
-        use rustix::fs::{CWD, Mode, mkfifoat};
-
         let path = std::env::temp_dir().join(format!("pdfdelta-fifo-{}", std::process::id()));
-        mkfifoat(CWD, &path, Mode::RUSR | Mode::WUSR).expect("create FIFO");
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
         let result = read_decisions(&path);
         std::fs::remove_file(path).expect("remove FIFO");
         let error = result.expect_err("FIFO is not a decisions file");
