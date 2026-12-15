@@ -163,6 +163,34 @@ fn cached_and_in_process_candidates_produce_identical_output() {
 }
 
 #[test]
+fn diagnostic_aliases_and_sidecar_collisions_publish_nothing() {
+    let old = fixture("case3-typst", "old");
+    for (flag, path) in [
+        ("-j", "./report.gz"),
+        ("-j", "report.new-tokens.jsonl.gz"),
+        ("-o", "report.old-tokens.jsonl.gz"),
+        ("--trace-json", "./report.old-tokens.jsonl.gz"),
+        ("--agent-review", "report.new-tokens.jsonl.gz"),
+    ] {
+        let directory = TestDirectory::new();
+        let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+            .current_dir(&directory.0)
+            .arg("flow")
+            .arg(&old)
+            .arg(&old)
+            .args(["--flow-json", "report.gz", "--tokens", flag, path])
+            .output()
+            .expect("pdfdelta flow should run");
+        assert_eq!(output.status.code(), Some(2), "{flag}: {}", stderr(&output));
+        assert_eq!(
+            fs::read_dir(&directory.0).expect("outputs").count(),
+            0,
+            "{flag} {path}"
+        );
+    }
+}
+
+#[test]
 fn token_and_geometry_output_require_a_json_report() {
     // Both flags only add JSON output; without a report they would be
     // silently ignored.

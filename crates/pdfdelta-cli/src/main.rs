@@ -95,21 +95,37 @@ fn run_flow(flow: &args::FlowArgs, color: args::ColorChoice) -> Result<u8, DiffE
         },
     })?;
     if let Some(flow_json) = flow.flow_json.as_deref() {
-        let others = [
+        let sidecars = flow
+            .tokens
+            .then(|| flow_cmd::token_sidecar_paths(flow_json));
+        let mut others = vec![
             flow.json.as_deref(),
             flow.output.as_deref(),
             flow.trace_json.as_deref(),
+            flow.extraction_cache_dir.as_deref(),
+            flow.old_password_file.as_deref(),
+            flow.new_password_file.as_deref(),
             Some(flow.old.as_path()),
             Some(flow.new.as_path()),
         ];
-        if others.into_iter().flatten().any(|other| other == flow_json) {
-            return Err(DiffError::backend(format!(
-                "refusing to write the flow diagnostic report to {}: it names another input or output",
-                flow_json.display()
-            )));
-        }
-        if let Some(directory) = flow.agent_review.as_deref() {
-            crate::review::bundle::validate_destination(directory, &[Some(flow_json)])?;
+        for path in std::iter::once(flow_json)
+            .chain(sidecars.iter().flatten().map(std::path::PathBuf::as_path))
+        {
+            for other in others.iter().flatten() {
+                if crate::fs::paths_refer_to_same_file(path, other, "flow output collision")
+                    .map_err(DiffError::backend)?
+                {
+                    return Err(DiffError::backend(format!(
+                        "refusing flow output {}: it names another input or output {}",
+                        path.display(),
+                        other.display()
+                    )));
+                }
+            }
+            if let Some(directory) = flow.agent_review.as_deref() {
+                crate::review::bundle::validate_destination(directory, &[Some(path)])?;
+            }
+            others.push(Some(path));
         }
     }
     // A report written to a file has no terminal to inspect, so `auto` stays

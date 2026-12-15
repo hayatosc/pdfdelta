@@ -53,8 +53,7 @@ pub(crate) fn write_token_sidecars(
     old: &TokenStream,
     new: &TokenStream,
 ) -> Result<(), DiffError> {
-    for (side, stream) in [("old", old), ("new", new)] {
-        let sidecar = token_sidecar_path(path, side);
+    for (sidecar, stream) in token_sidecar_paths(path).into_iter().zip([old, new]) {
         write_output_atomically(&sidecar, "flow token sidecar", |output| {
             for text in token_texts(stream) {
                 serde_json::to_writer(&mut *output, text)
@@ -71,7 +70,7 @@ pub(crate) fn write_token_sidecars(
 }
 
 /// Builds `<report without .gz>.<side>-tokens.jsonl[.gz]`.
-fn token_sidecar_path(path: &Path, side: &str) -> PathBuf {
+pub(crate) fn token_sidecar_paths(path: &Path) -> [PathBuf; 2] {
     let compressed = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
@@ -81,7 +80,8 @@ fn token_sidecar_path(path: &Path, side: &str) -> PathBuf {
         path.to_path_buf()
     };
     let suffix = if compressed { ".gz" } else { "" };
-    PathBuf::from(format!("{}.{side}-tokens.jsonl{suffix}", base.display()))
+    ["old", "new"]
+        .map(|side| PathBuf::from(format!("{}.{side}-tokens.jsonl{suffix}", base.display())))
 }
 
 /// Number of unchanged tokens shown on each side of a change.
