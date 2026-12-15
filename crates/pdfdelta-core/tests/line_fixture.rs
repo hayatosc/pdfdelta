@@ -390,6 +390,22 @@ fn keeps_orthogonal_directions_out_of_the_same_line() {
 }
 
 #[test]
+fn tall_glyph_finds_the_closest_line_across_compatible_direction_groups() {
+    let first = glyph(1, "A", 0, 0.0, 0.0, 5.0, 1.0, 10.0, 0.0);
+    let mut second = glyph(2, "B", 0, 0.0, 20.0, 5.0, 1.0, 10.0, 20.0);
+    second.direction.y = 1e-7;
+    let tall = glyph(3, "C", 0, 5.0, 0.0, 5.0, 100.0, 10.0, 20.0);
+    let document = Document::new(vec![first, second, tall]);
+    let lines = reconstruct_lines(&document, options()).expect("compatible directions");
+    assert_eq!(lines.len(), 2);
+    assert!(
+        lines
+            .iter()
+            .any(|line| line.glyphs == [GlyphId(2), GlyphId(3)])
+    );
+}
+
+#[test]
 fn accepts_negative_horizontal_writing_direction() {
     let mut horizontal = glyph(1, "A", 0, 0.0, 0.0, 5.0, 10.0, 10.0, 0.0);
     horizontal.direction = Vec2 { x: -1.0, y: 0.0 };

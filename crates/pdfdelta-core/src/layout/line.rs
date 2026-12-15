@@ -231,6 +231,7 @@ struct DirectionLines {
     direction: Vec2,
     cross_axis: Vec2,
     bucket_size: f64,
+    members: Vec<usize>,
     buckets: HashMap<i64, Vec<usize>>,
     /// Lines whose envelope covers too many buckets; always scored.
     wide: Vec<usize>,
@@ -312,11 +313,13 @@ impl CrossAxisIndex {
                     } else {
                         1.0
                     },
+                    members: Vec::new(),
                     buckets: HashMap::new(),
                     wide: Vec::new(),
                 });
                 self.groups.len() - 1
             });
+            self.groups[group].members.push(line);
             self.registered.push((group, Some((0, -1))));
             self.seen.push(usize::MAX);
         }
@@ -365,7 +368,6 @@ impl CrossAxisIndex {
         let Self {
             options: self_options,
             groups,
-            registered,
             seen,
             ..
         } = self;
@@ -375,7 +377,7 @@ impl CrossAxisIndex {
                 out.push(line);
             }
         };
-        for (group_index, group) in groups.iter().enumerate() {
+        for group in groups {
             // The same direction test rejects every line of the group in
             // `candidate_score`.
             if !directions_are_compatible(group.direction, glyph_direction)
@@ -388,10 +390,8 @@ impl CrossAxisIndex {
             let low = Self::bucket(group, glyph_interval.0.min(baseline));
             let high = Self::bucket(group, glyph_interval.1.max(baseline));
             if high.saturating_sub(low) >= MAX_INDEX_BUCKETS {
-                for (line, (line_group, _)) in registered.iter().enumerate() {
-                    if *line_group == group_index {
-                        take(line, out);
-                    }
+                for &line in &group.members {
+                    take(line, out);
                 }
                 continue;
             }
