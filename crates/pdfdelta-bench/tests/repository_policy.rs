@@ -67,25 +67,27 @@ fn read(relative: &Path) -> String {
         .unwrap_or_else(|error| panic!("cannot read {}: {error}", relative.display()))
 }
 
-/// Returns the workspace crates named in a manifest's `[dependencies]` table.
-fn workspace_dependencies(manifest: &str) -> Vec<String> {
-    let mut in_dependencies = false;
-    let mut names = Vec::new();
-    for line in manifest.lines().map(str::trim) {
-        if line.starts_with('[') {
-            in_dependencies = line == "[dependencies]";
-            continue;
-        }
-        if !in_dependencies {
-            continue;
-        }
-        let Some((name, _)) = line.split_once('=') else {
-            continue;
-        };
-        let name = name.trim().trim_end_matches(".workspace").to_owned();
-        names.push(name);
-    }
-    names
+fn production_dependencies(package: &serde_json::Value) -> impl Iterator<Item = &str> {
+    // Cargo flattens target tables and subtables and reports the original package
+    // name even for renamed dependencies. Tests may use otherwise forbidden crates.
+    package["dependencies"]
+        .as_array()
+        .expect("package dependencies")
+        .iter()
+        .filter(|dependency| dependency["kind"] != "dev")
+        .map(|dependency| dependency["name"].as_str().expect("dependency name"))
+}
+
+#[test]
+fn policy_includes_target_dependencies_but_not_dev_dependencies() {
+    let package = serde_json::json!({"dependencies": [
+        {"name": "lopdf", "kind": null, "target": "cfg(unix)"},
+        {"name": "clap", "kind": "dev", "target": "cfg(unix)"}
+    ]});
+    assert_eq!(
+        production_dependencies(&package).collect::<Vec<_>>(),
+        ["lopdf"]
+    );
 }
 
 #[test]
@@ -110,18 +112,39 @@ fn crates_depend_only_downward() {
         ),
         ("pdfdelta-bench", &["pdfdelta-core", "pdfdelta-diff"], &[]),
     ];
-    for (krate, allowed_workspace, forbidden) in rules {
-        let manifest = read(&Path::new("crates").join(krate).join("Cargo.toml"));
-        let dependencies = workspace_dependencies(&manifest);
-        for dependency in &dependencies {
+    let output = Command::new(env!("CARGO"))
+        .current_dir(workspace_root())
+        .args([
+            "metadata",
+            "--no-deps",
+            "--format-version=1",
+            "--locked",
+            "--offline",
+        ])
+        .output()
+        .expect("run cargo metadata");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let metadata: serde_json::Value =
+        serde_json::from_slice(&output.stdout).expect("Cargo metadata");
+    for &(krate, allowed_workspace, forbidden) in rules {
+        let package = metadata["packages"]
+            .as_array()
+            .expect("workspace packages")
+            .iter()
+            .find(|package| package["name"] == krate)
+            .expect("workspace crate");
+        for dependency in production_dependencies(package) {
             assert!(
-                !dependency.starts_with("pdfdelta-")
-                    || allowed_workspace.contains(&dependency.as_str()),
+                !dependency.starts_with("pdfdelta-") || allowed_workspace.contains(&dependency),
                 "{krate} must not depend on {dependency}: workspace crates depend only \
                  downward (core <- diff <- cli/bench)"
             );
             assert!(
-                !forbidden.contains(&dependency.as_str()),
+                !forbidden.contains(&dependency),
                 "{krate} must not depend on {dependency}"
             );
         }
