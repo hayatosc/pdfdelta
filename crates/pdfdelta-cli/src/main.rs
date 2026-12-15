@@ -372,9 +372,8 @@ fn main() -> ExitCode {
                     // process creation stays single-source.
                     // The flow peak and the evidence-collection peak have
                     // separate budgets: large inputs may still prepare both
-                    // flow sides at once, but collect evidence afterwards so
-                    // the stores and worker child do not overlap the flow
-                    // documents.
+                    // flow sides at once, but finish evidence afterwards so
+                    // image and render workers do not overlap the flow documents.
                     let preparation = channels
                         .contains(&pdfdelta_core::document::Channel::Text)
                         .then(|| {
@@ -415,7 +414,7 @@ fn main() -> ExitCode {
                             })
                             .transpose()?
                             .flatten();
-                    let (prepared_flow, prepared_evidence) = match prepared_pair {
+                    let (prepared_flow, mut prepared_evidence) = match prepared_pair {
                         Some((mut old_side, mut new_side)) => {
                             // Order selection reads one candidate state per side, so
                             // a side whose child could not build candidates prepares
@@ -437,6 +436,7 @@ fn main() -> ExitCode {
                     );
                     let (flow, collected) = std::thread::scope(|scope| {
                         let collection = overlap_collection.then(|| {
+                            let prepared_evidence = prepared_evidence.take();
                             let channels = &channels;
                             scope.spawn(move || match prepared_evidence {
                                 Some((old_side, new_side)) => {
@@ -528,6 +528,14 @@ fn main() -> ExitCode {
                     {
                         allocator::release_free_memory();
                     }
+                    // Missing candidates can defer collection without invalidating
+                    // the native stores. Finish them after releasing flow memory.
+                    let collected = match prepared_evidence {
+                        Some((old_side, new_side)) => {
+                            Some(prepared::finish_evidence(old_side, new_side, &channels)?)
+                        }
+                        None => collected,
+                    };
                     let result = compare::compare_documents_with_evidence(
                         flow_command,
                         &evidence_compare::EvidenceOptions {

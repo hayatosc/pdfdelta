@@ -203,6 +203,44 @@ fn prepared_sides_match_in_process_preparation() {
     );
 }
 
+#[cfg(unix)]
+#[test]
+fn missing_flow_defers_large_pair_collection_without_reacquiring_native_evidence() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = TestDirectory::new();
+    let input = directory.join("many-pages.pdf");
+    // 1,700 pages across both sides exceed the collection budget. A non-UTF-8
+    // scratch path lets the native jobs run but cannot carry flow cache paths.
+    let mut pages: Vec<&[&str]> = vec![&[]; 850];
+    pages[0] = &["A generic paragraph remains stable"];
+    write_pdf_pages(&input, &pages, 30);
+    let scratch = directory.0.join(std::ffi::OsStr::from_bytes(b"tmp-\xff"));
+    fs::create_dir(&scratch).expect("scratch directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env_remove("PDFDELTA_PREPARED_SIDES")
+        .env("PDFDELTA_TIMINGS", "1")
+        .env("TMPDIR", scratch)
+        .args(["--channels", "text"])
+        .arg(&input)
+        .arg(&input)
+        .output()
+        .expect("pdfdelta should run");
+    let timings = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{timings}");
+    assert!(timings.contains("flow_candidates"), "{timings}");
+    assert_eq!(
+        timings.matches("native_job_content").count(),
+        2,
+        "{timings}"
+    );
+    let flow = timings
+        .find("main_flow_comparison")
+        .expect("flow completed");
+    let finish = timings.find("render_pages").expect("evidence finished");
+    assert!(flow < finish, "{timings}");
+}
+
 #[test]
 fn stage_timings_do_not_change_the_outcome_when_stderr_is_closed() {
     let directory = TestDirectory::new();
