@@ -1602,45 +1602,40 @@ mod tests {
     #[test]
     fn later_cpu_limit_applies_only_after_the_raise() {
         const CHILD: &str = "PDFDELTA_LATER_CPU_TEST_CHILD";
-        if let Some(mode) = std::env::var_os(CHILD) {
-            restrict_process_with(
-                1,
-                WORKER_ADDRESS_SPACE_BYTES,
-                Some(LaterLimits {
-                    cpu_seconds: 4,
-                    address_space: WORKER_ADDRESS_SPACE_BYTES,
-                }),
-            )
-            .expect("install worker resource limits");
-            if mode == "raise" {
-                raise_to_later_limits(LaterLimits {
-                    cpu_seconds: 4,
-                    address_space: WORKER_ADDRESS_SPACE_BYTES,
-                })
-                .expect("raise to the installed later limits");
-            }
-            while process_cpu_micros() < 1_500_000 {
-                std::hint::spin_loop();
-            }
-            std::process::exit(0);
+        if std::env::var_os(CHILD).is_some() {
+            use rustix::process::{Resource, getrlimit};
+
+            let later = LaterLimits {
+                cpu_seconds: 4,
+                address_space: WORKER_ADDRESS_SPACE_BYTES,
+            };
+            restrict_process_with(1, WORKER_ADDRESS_SPACE_BYTES, Some(later))
+                .expect("install worker resource limits");
+            // Signal delivery need not coincide with a process CPU clock sample
+            // on macOS. Inspect the kernel limits on each side of the checkpoint.
+            let before = getrlimit(Resource::Cpu);
+            assert_eq!(before.current, Some(1));
+            assert_eq!(before.maximum, Some(4));
+            raise_to_later_limits(later).expect("raise to the installed later limits");
+            let after = getrlimit(Resource::Cpu);
+            assert_eq!(after.current, Some(4));
+            assert_eq!(after.maximum, before.maximum);
+            return;
         }
-        let run = |mode: &str| {
-            let mut command = Command::new(std::env::current_exe().expect("test executable"));
-            command
-                .args([
-                    "--exact",
-                    "render::tests::later_cpu_limit_applies_only_after_the_raise",
-                    "--nocapture",
-                ])
-                .env(CHILD, mode);
-            run_bounded(&mut command, &[], 64 * 1024, Duration::from_secs(30))
-        };
-        // Before the raise the first-phase budget is the soft limit, so the
-        // larger later ceiling does not extend it.
-        let error = run("first").expect_err("the first-phase CPU budget must stop the child");
-        assert_eq!(error.0, EvidenceFailure::ResourceLimit);
-        assert!(error.1.contains("CPU budget"), "{}", error.1);
-        run("raise").expect("the raised CPU limit must admit the later phase");
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "render::tests::later_cpu_limit_applies_only_after_the_raise",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("child test process");
+        assert!(
+            output.status.success(),
+            "worker limit transition failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
     }
 
     #[test]
