@@ -170,10 +170,10 @@ details.
   unresolved rather than compared.
 - Relationship comparison (links, footnotes) and form appearance checks are
   incomplete. The default channels are `text,forms`, whose verdicts can be
-  complete. The opt-in `visual` and `relations` channels exit `3`
-  (`unexamined_evidence`) even for identical documents with pages, because page
-  rasters are not compared and relation endpoints on tagged documents are not
-  established.
+  complete. Identical documents exit `3` (`unexamined_evidence`) if an
+  opt-in channel leaves evidence unexamined: `visual` does not compare page
+  rasters, and `relations` does not establish endpoints on tagged documents.
+  If both inputs prove no relation source exists, `relations` is complete.
 - Adjacent-block transpositions are reported as one move, preferring the
   smaller structural unit that is no less informative (a moved paragraph rather
   than a heading and its paragraph). A same-row transposition between

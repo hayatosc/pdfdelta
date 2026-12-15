@@ -413,13 +413,13 @@ detecting channel when it is not text.
 
 Exit `0` requires every selected channel to be complete. The default channels,
 `text,forms`, can be: an identical or purely reflowed document exits `0`. The
-opt-in `visual` and `relations` channels cannot complete yet for a document
-with pages: rendered page rasters are retained for review but not compared, so
-each rendered page leaves the visual inventory incomplete, and native relation
+`visual` and `relations` channels are opt-in. Rendered page rasters are retained
+for review but not compared, so each rendered page leaves the visual inventory
+incomplete. Native relation
 endpoints and semantic relationships are not established for a tagged
 document, so the relations channel stays unexamined (pairs where both inputs
-prove no relation source have a complete empty relations inventory). With
-either of them selected, an unchanged document with pages exits `3` with
+prove no relation source have a complete empty relations inventory). If a
+selected channel leaves evidence unexamined, an unchanged document exits `3` with
 `exit_basis: "unexamined_evidence"`, not `0`.
 
 In the channel pipeline, only established (typed) changes select exit `1`.

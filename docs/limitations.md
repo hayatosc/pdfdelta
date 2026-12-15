@@ -336,15 +336,14 @@ output space, bounded independently of existing comparisons.
   In the 36-pair real-world corpus, 35 pairs exit `1` through an intact text
   detection; only `mhlw-care-skills` stays exit `3` because its flow text
   extraction itself is broken.
-- The opt-in `visual` and `relations` channels cannot complete for a document
-  with pages yet, which is why the default channels are `text,forms`. Page
+- The default channels are `text,forms`; `visual` and `relations` are opt-in. Page
   rasters are review context and are not produced unless a requested output
   reads their pixels, so each page leaves the visual inventory incomplete (with
   an explicit "not rendered" reason for a plain comparison), and native relation
   endpoints and semantic relationships are not established for a tagged
   document, so relations stays unexamined; a pair where both inputs prove no
-  relation source has a complete empty inventory. With either channel
-  selected, an identical or purely reflowed document exits `3` with
+  relation source has a complete empty inventory. If a selected channel leaves evidence
+  unexamined, an identical or purely reflowed document exits `3` with
   `exit_basis: "unexamined_evidence"` and `comparison_complete: false`, not `0`.
 - A text extraction issue about a page whose only possible text is inside
   painted images is unexamined text evidence, not ignored: it cannot allow exit
@@ -626,8 +625,8 @@ because non-text paint or an image-only page was not examined, and 1/64 ends on
 broken evidence. On the 36-pair channel panel, measured with all four
 channels (the default before it became `text,forms`), 35 pairs detect a
 difference with incomplete evidence (exit `1`) and 1 ends on broken evidence
-(exit `3`); no pair reaches `comparison_complete`, because the visual and
-relations channels remain unexamined for real documents. The panel has not
+(exit `3`); no pair reaches `comparison_complete`, because visual evidence
+remains unexamined even when the relations inventory is complete. The panel has not
 been re-measured with the `text,forms` default. All pairs produced
 reports without timeout or OOM. These are completion counts, not accuracy or
 change-recall figures.

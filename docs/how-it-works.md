@@ -503,13 +503,12 @@ the content parser and never decodes image bytes.
 
 The default channels are `text,forms`: their verdicts can be complete, so an
 identical or purely reflowed document exits `0`. The `visual` and `relations`
-channels are opt-in because they cannot complete yet for a document with
-pages. Composited page rasters are review context and are not compared, so
+channels are opt-in. Composited page rasters are review context and are not compared, so
 every rendered page leaves the visual inventory incomplete. Native relation
 endpoints and semantic relationships are not established for a tagged
 document, so relations stays unexamined; a pair where both inputs prove no
-relation source has a complete empty relations inventory. Selecting either
-channel therefore makes an unchanged document exit `3` with
+relation source has a complete empty relations inventory. If a selected
+channel leaves evidence unexamined, an unchanged document exits `3` with
 `unexamined_evidence` rather than `0`.
 
 Text views remain correspondence context for relationships and structure, so
