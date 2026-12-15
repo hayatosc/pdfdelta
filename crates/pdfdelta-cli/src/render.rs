@@ -309,8 +309,8 @@ fn collect_with_budgets(
     let mut summary = RenderCpuSummary::default();
     // Page rendering dominates a multi-page comparison, and every page is an
     // independent child process. Pages are launched a chunk at a time and the
-    // document-level budgets are charged in page order afterwards, so the
-    // retained evidence is exactly what a sequential walk would have kept.
+    // deterministic budgets are charged in page order afterwards, as in a
+    // sequential walk. The wall-clock safety stop is sampled once per chunk.
     // Every launched child also charges the CPU it spent, which sizes later
     // batches even when the walk discards its result.
     let pages = store.pages.clone();
@@ -381,11 +381,8 @@ fn collect_with_budgets(
                     if let Some(outcome) = &outcome {
                         document_cpu.charge_outcome(outcome);
                     }
-                    // The checks below repeat the pre-launch order of the
-                    // sequential walk against the state the walk would have
-                    // had at this page. A page the walk would have rejected is
-                    // reported as that rejection and its result is discarded,
-                    // so launching it early changes no evidence.
+                    // Replay the raster and CPU checks in page order, but use
+                    // the same wall-clock sample as the launch decision.
                     let retained = retained_bytes.saturating_add(pixels * 3)
                         <= EvidenceLimits::default().max_raster_bytes;
                     if !retained {
@@ -606,9 +603,9 @@ struct PageLaunch<'a> {
     bytes: &'a [u8],
     password_supplied: bool,
     budgets: RenderBudgets,
-    /// Document elapsed time when the chunk started. The wall safety stop is
-    /// evaluated against it so the replay reaches the same decision after the
-    /// chunk finishes.
+    /// Document elapsed time sampled before spawning the chunk's workers.
+    /// Each relative timeout starts later, so replay can accept a raster
+    /// completed after the document wall-clock budget expires.
     elapsed: Duration,
     launchable: bool,
     /// Raster bytes retained before this chunk started. Once a page cannot fit
