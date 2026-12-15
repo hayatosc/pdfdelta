@@ -602,7 +602,7 @@ pub fn worker() -> Result<(), u8> {
     }
     // The job is known only after the bounded header, and the limits must be
     // installed before any untrusted body byte is read.
-    install_limits(request.flow.is_some())?;
+    install_limits(request.flow.is_some(), NATIVE_CPU_SECONDS)?;
     let mut bytes = Vec::new();
     let limit = ParseLimits::default().max_input_bytes;
     input
@@ -631,11 +631,22 @@ pub fn worker() -> Result<(), u8> {
 /// complete the native budgets are the soft limits, so a native acquisition
 /// that overruns them ends exactly as in a native-only worker; [`attach_flow`]
 /// raises them to [`FLOW_LIMITS`], which the hard limits bound.
-fn install_limits(flow: bool) -> Result<(), u8> {
+fn install_limits(flow: bool, native_cpu_seconds: u64) -> Result<(), u8> {
+    // Equal CPU limits on Linux deliver SIGKILL instead of SIGXCPU. Keep
+    // the native-only retry's soft budget unchanged and leave one second
+    // before the hard stop so the parent can identify CPU exhaustion.
+    let ceiling = if flow {
+        FLOW_LIMITS
+    } else {
+        crate::render::LaterLimits {
+            cpu_seconds: native_cpu_seconds.saturating_add(1),
+            address_space: NATIVE_ADDRESS_SPACE_BYTES,
+        }
+    };
     crate::render::restrict_process_with(
-        NATIVE_CPU_SECONDS,
+        native_cpu_seconds,
         NATIVE_ADDRESS_SPACE_BYTES,
-        flow.then_some(FLOW_LIMITS),
+        Some(ceiling),
     )
     .map_err(u8::from)
 }
@@ -843,6 +854,29 @@ mod tests {
         DecodedText, FontId, FontProgramHash, Glyph, GlyphCropStatus, GlyphId, GlyphPathClipStatus,
         GlyphProvenance, MarkedContent, Rect, TextRenderMode, Vec2, VectorLine, VectorLineId,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_only_cpu_exhaustion_remains_a_resource_limit() {
+        const CHILD: &str = "PDFDELTA_NATIVE_CPU_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            install_limits(false, 1).expect("install native-only limits");
+            loop {
+                std::hint::spin_loop();
+            }
+        }
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "native_worker::tests::native_only_cpu_exhaustion_remains_a_resource_limit",
+            ])
+            .env(CHILD, "1");
+        let error = crate::render::run_bounded(&mut command, &[], 4096, Duration::from_secs(30))
+            .expect_err("native-only worker should exhaust its CPU budget");
+        assert_eq!(error.0, EvidenceFailure::ResourceLimit, "{}", error.1);
+        assert_eq!(error.1, crate::render::WORKER_CPU_LIMIT_REASON);
+    }
 
     fn metadata() -> Acquisition {
         let mut store = EvidenceStore::from_native(
