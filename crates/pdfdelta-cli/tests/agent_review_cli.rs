@@ -382,15 +382,6 @@ fn exporting_a_flow_bundle_changes_neither_the_report_nor_the_exit_status() {
             }
         }
     }
-    eprintln!(
-        "plain keys {:?}\nexported keys {:?}",
-        plain["comparison"]["scopes"][0]["result"]
-            .as_object()
-            .map(|o| o.keys().cloned().collect::<Vec<_>>()),
-        exported["comparison"]["scopes"][0]["result"]
-            .as_object()
-            .map(|o| o.keys().cloned().collect::<Vec<_>>())
-    );
     // A field the report omits and a field it records as null carry the same
     // fact; compare the reports after dropping nulls so normalization choices
     // do not count as differences.
