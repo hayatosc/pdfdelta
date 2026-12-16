@@ -7947,6 +7947,58 @@ fn straight_polygon_clip_is_restored_by_nested_graphics_state() -> Result<()> {
 }
 
 #[test]
+fn a_failed_form_does_not_hide_a_later_unsupported_clip_gap() -> Result<()> {
+    // The form reports the clip gap and then fails, so its issues are
+    // replaced by the form failure. The same clip on the page afterwards,
+    // at the same operator index and so with the same reason, must still
+    // report its own gap.
+    const CLIP: &str = "0 0 200 200 re W n 20 20 m 100 20 l 100 50 l 60 50 l 60 100 l W n";
+    let mut pdf = LopdfDocument::with_version("1.7");
+    let font = base_font(&mut pdf);
+    let form = pdf.add_object(Stream::new(
+        dictionary! {
+            "Type" => "XObject",
+            "Subtype" => "Form",
+            "BBox" => vec![0.into(), 0.into(), 200.into(), 200.into()],
+            "Resources" => dictionary! {"Font"=>dictionary!{"F1"=>font}},
+        },
+        format!("0 g q {CLIP} BT /F1 10 Tf 1 0 0 1 40 40 Tm (I) Tj ET UnsupportedOperator")
+            .into_bytes(),
+    ));
+    let content = pdf.add_object(Stream::new(
+        dictionary! {},
+        format!("/Fm Do q {CLIP} BT /F1 10 Tf 1 0 0 1 40 40 Tm (J) Tj ET Q").into_bytes(),
+    ));
+    install_page(
+        &mut pdf,
+        content.into(),
+        Object::Dictionary(dictionary! {
+            "XObject"=>dictionary!{"Fm"=>form},
+            "Font"=>dictionary!{"F1"=>font},
+        }),
+        None,
+        None,
+    );
+    let outcome = extract_outcome(pdf, ExtractionLimits::default())?;
+    assert_eq!(mapped_text(outcome.document().items()), "J");
+    let gaps = outcome
+        .issues()
+        .iter()
+        .filter(|issue| {
+            matches!(
+                issue.scope(),
+                ExtractionScope::PageGlyphGap {
+                    paint_index: None,
+                    ..
+                }
+            )
+        })
+        .count();
+    assert_eq!(gaps, 1, "{:?}", outcome.issues());
+    Ok(())
+}
+
+#[test]
 fn unsupported_polygon_bound_uses_form_matrix_and_stays_local_to_the_form() -> Result<()> {
     let mut pdf = LopdfDocument::with_version("1.7");
     let font = base_font(&mut pdf);

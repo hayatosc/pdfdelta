@@ -403,7 +403,9 @@ fn attribute_issues(
         }
         match issue.channel {
             Channel::Text => {
-                if issue.reason.contains(IMAGE_TEXT_UNEXAMINED) {
+                // The image-only finding is the whole message; other
+                // messages may quote PDF-controlled names that contain it.
+                if issue.reason.starts_with(IMAGE_TEXT_UNEXAMINED) {
                     attributed.text.unexamined = true;
                 } else {
                     attributed.text.broken = true;
@@ -1002,6 +1004,26 @@ mod tests {
                 Channel::Text,
                 EvidenceFailure::Unresolved,
                 "PDF stream 1 0 R: FlateDecode stage 0 is malformed",
+            )],
+            &[],
+            &channels,
+        );
+        assert!(attributed.text.broken);
+        assert!(!attributed.text.unexamined);
+    }
+
+    #[test]
+    fn a_broken_text_issue_quoting_the_image_reason_stays_broken() {
+        // Issue messages can quote PDF-controlled names; only an issue that
+        // is the image-only finding itself is unexamined.
+        let channels = BTreeSet::from([Channel::Text]);
+        let mut attributed = Attributions::default();
+        attribute_issues(
+            &mut attributed,
+            &[issue(
+                Channel::Text,
+                EvidenceFailure::Unresolved,
+                &format!("font /{IMAGE_TEXT_UNEXAMINED} has a malformed Widths array"),
             )],
             &[],
             &channels,

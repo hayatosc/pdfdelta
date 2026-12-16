@@ -1657,7 +1657,35 @@ pub(crate) fn render(
         .map_err(|error| QueryError::new("invalid_destination", error.to_string()))?;
     bundle::create_directory(output)
         .map_err(|error| QueryError::new("invalid_destination", error.to_string()))?;
+    // The image paths and hashes are part of the answer, so the images are
+    // written first; any later refusal, including the output budget, removes
+    // the directory this call created so a retry can use the same path.
+    let answer = render_into(
+        &case_directory,
+        &case_manifest,
+        &stored,
+        &pages,
+        &manifest,
+        output,
+        cap,
+    );
+    if answer.is_err() {
+        let _ = std::fs::remove_dir_all(output);
+    }
+    answer
+}
 
+/// Writes a case's region images into the new `output` directory and
+/// encodes the answer.
+fn render_into(
+    case_directory: &Path,
+    case_manifest: &StoredManifest,
+    stored: &ReviewCase,
+    pages: &PageIndex,
+    manifest: &StoredManifest,
+    output: &Path,
+    cap: usize,
+) -> Result<Vec<u8>, QueryError> {
     let mut produced = Vec::new();
     let mut unavailable = Vec::new();
     let mut remaining = MAX_BYTES;
@@ -1675,7 +1703,7 @@ pub(crate) fn render(
             });
             continue;
         };
-        let raster = decode_page(&case_directory, &case_manifest, record)?;
+        let raster = decode_page(case_directory, case_manifest, record)?;
         let (bounds, purpose) = match region
             .bounds
             .and_then(|bounds| pixel_bounds(record, bounds))
@@ -1802,8 +1830,22 @@ const DECISION_SHAPE: &str = "expected an array of decisions, or an object with 
 /// in order rather than as one untagged union: a union reports only that no
 /// variant matched, which never names the field a decision is missing, and a
 /// host that has to repair its own submission cannot act on that.
+/// Largest decisions file `review import` reads.
+///
+/// The file comes from an external agent. 64 MiB allows about 512 bytes for
+/// each of the most cases one bundle can hold, and keeps the parsed value well
+/// inside the memory a single CLI process should use.
+const MAX_DECISIONS_BYTES: usize = 64 * 1024 * 1024;
+
 fn read_decisions(
     path: &Path,
+) -> Result<(Option<serde_json::Value>, Vec<AgentDecision>), QueryError> {
+    read_decisions_with_limit(path, MAX_DECISIONS_BYTES)
+}
+
+fn read_decisions_with_limit(
+    path: &Path,
+    limit: usize,
 ) -> Result<(Option<serde_json::Value>, Vec<AgentDecision>), QueryError> {
     let refuse = |error: serde_json::Error| {
         QueryError::new(
@@ -1811,24 +1853,40 @@ fn read_decisions(
             format!("{}: {error}; {DECISION_SHAPE}", path.display()),
         )
     };
-    let metadata = std::fs::symlink_metadata(path).map_err(|error| {
-        QueryError::new(
-            "unreadable_decisions",
-            format!("{}: {error}", path.display()),
-        )
-    })?;
-    if !metadata.is_file() {
-        return Err(QueryError::new(
-            "unreadable_decisions",
-            format!("{} is not a regular file", path.display()),
-        ));
+    use std::io::Read as _;
+
+    let unreadable = |detail: String| QueryError::new("unreadable_decisions", detail);
+    let io_error = |error: std::io::Error| unreadable(format!("{}: {error}", path.display()));
+    let not_regular = || unreadable(format!("{} is not a regular file", path.display()));
+    if !std::fs::symlink_metadata(path).map_err(io_error)?.is_file() {
+        return Err(not_regular());
     }
-    let bytes = std::fs::read(path).map_err(|error| {
-        QueryError::new(
-            "unreadable_decisions",
-            format!("{}: {error}", path.display()),
-        )
-    })?;
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    {
+        use rustix::fs::OFlags;
+        use std::os::unix::fs::OpenOptionsExt;
+
+        // A replacement FIFO must not block open before we can check the handle.
+        options.custom_flags((OFlags::NONBLOCK | OFlags::NOFOLLOW).bits() as i32);
+    }
+    let file = options.read(true).open(path).map_err(io_error)?;
+    if !file.metadata().map_err(io_error)?.is_file() {
+        return Err(not_regular());
+    }
+    let mut bytes = Vec::new();
+    std::io::Read::take(
+        file,
+        u64::try_from(limit).unwrap_or(u64::MAX).saturating_add(1),
+    )
+    .read_to_end(&mut bytes)
+    .map_err(|error| unreadable(format!("{}: {error}", path.display())))?;
+    if bytes.len() > limit {
+        return Err(unreadable(format!(
+            "{} exceeds the {limit}-byte limit for a decisions file",
+            path.display()
+        )));
+    }
     let submitted: serde_json::Value = serde_json::from_slice(&bytes).map_err(refuse)?;
     if submitted.is_array() {
         return Ok((None, serde_json::from_value(submitted).map_err(refuse)?));
@@ -1935,14 +1993,9 @@ pub(crate) fn import(
     });
     let encoded = serde_json::to_vec_pretty(&stored)
         .map_err(|error| QueryError::new("encoding_failed", error.to_string()))?;
-    crate::fs::write_output_atomically(output, "review result", |writer| {
-        writer
-            .write_all(&encoded)
-            .map_err(|error| format!("cannot write review result: {error}"))
-    })
-    .map_err(|error| QueryError::new("unwritable_output", error))?;
-
-    finish(
+    // The answer is checked against the budget before anything is published,
+    // so a refusal leaves the destination free for the suggested retry.
+    let answer = finish(
         serde_json::json!({
             "schema": pdfdelta_core::review::REVIEW_SCHEMA,
             "view": "import",
@@ -1952,7 +2005,14 @@ pub(crate) fn import(
             "counts": stored["counts"],
         }),
         cap,
-    )
+    )?;
+    crate::fs::write_output_atomically(output, "review result", |writer| {
+        writer
+            .write_all(&encoded)
+            .map_err(|error| format!("cannot write review result: {error}"))
+    })
+    .map_err(|error| QueryError::new("unwritable_output", error))?;
+    Ok(answer)
 }
 
 /// Writes one query answer to standard output.
@@ -1968,6 +2028,43 @@ pub(crate) fn emit(payload: &[u8]) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn decisions_fifo_without_a_writer_is_refused() {
+        let path = std::env::temp_dir().join(format!("pdfdelta-fifo-{}", std::process::id()));
+        let status = std::process::Command::new("mkfifo")
+            .args(["-m", "600"])
+            .arg(&path)
+            .status()
+            .expect("run mkfifo");
+        assert!(status.success(), "mkfifo failed: {status}");
+        let result = read_decisions(&path);
+        std::fs::remove_file(path).expect("remove FIFO");
+        let error = result.expect_err("FIFO is not a decisions file");
+        assert_eq!(error.error, "unreadable_decisions");
+        assert!(error.detail.contains("not a regular file"));
+    }
+
+    #[test]
+    fn a_decisions_file_over_its_limit_is_refused_before_parsing() {
+        let path = std::env::temp_dir().join(format!(
+            "pdfdelta-decisions-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        std::fs::write(&path, b"[]").expect("decisions fixture");
+        let fits = read_decisions_with_limit(&path, 2);
+        let over = read_decisions_with_limit(&path, 1);
+        std::fs::remove_file(&path).expect("decisions cleanup");
+        assert!(fits.expect("two bytes fit").1.is_empty());
+        let error = over.expect_err("two bytes do not fit one");
+        assert_eq!(error.error, "unreadable_decisions");
+        assert!(error.detail.contains("1-byte limit"), "{}", error.detail);
+    }
 
     fn envelope() -> serde_json::Value {
         serde_json::json!({ "schema": "agent-review/v1", "cases": [] })

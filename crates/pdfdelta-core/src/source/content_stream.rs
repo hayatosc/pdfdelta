@@ -1758,6 +1758,20 @@ impl<'a> Extraction<'a> {
                         for index in state.marked_stack.iter().flatten() {
                             self.marked_content[*index].complete = false;
                         }
+                        // A clip gap reported inside the failed invocation is
+                        // discarded with its issue, so the same clip later on
+                        // the page must be able to report it again.
+                        for issue in &self.issues[issue_start..] {
+                            if let ExtractionScope::PageGlyphGap {
+                                page: gap_page,
+                                paint_index: None,
+                                ..
+                            } = issue.scope()
+                            {
+                                self.unsupported_clip_reported
+                                    .remove(&(gap_page, issue.description().to_owned()));
+                            }
+                        }
                         self.issues.truncate(issue_start);
                         self.render_order = render_order;
                         // Partial effects of a failed invocation are replaced by

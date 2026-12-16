@@ -77,31 +77,29 @@ $ pdfdelta --channels text old.pdf new.pdf
 Document comparison: complete
 Typed changes: 1
 Inferred changes: 0
-Scope content changes (B; non-owning): 0
-Inferred scope changes (C; non-owning): 0
 Text: old 32/32, new 32/32 source references compared; complete
-...
 Text channel (flow): complete; 1 detected changes; 0 formatting-only changes
+
+1. replace old 1 -> new 1 [confidence: medium; ambiguity: numeric_only]
+   old: schedule details for the upcoming cycle . Release [10] remains available during the transition period . All
+   new: schedule details for the upcoming cycle . Release [20] remains available during the transition period . All
 ```
 
 Common tasks:
 
 ```bash
-pdfdelta old.pdf new.pdf                        # compare all default channels
+pdfdelta old.pdf new.pdf                        # compare text and form fields
 pdfdelta old.pdf new.pdf --channels text        # compare text only
 pdfdelta old.pdf new.pdf -j report.json         # also write a JSON report
-pdfdelta old.pdf new.pdf --native-text-only --full-json -j full.json.gz  # full flow sources
+pdfdelta flow old.pdf new.pdf --full-json -j full.json.gz  # full flow sources
 pdfdelta old.pdf new.pdf --trace-json trace.json # phase-by-phase trace
 pdfdelta old.pdf new.pdf --review review-out    # write a static HTML review
 pdfdelta -q old.pdf new.pdf; echo $?            # exit status only, for CI
 pdfdelta inspect document.pdf --glyphs          # show extracted glyph evidence
 ```
 
-The text channel always uses the flow engine. `--engine flow` is accepted for
-compatibility and is a no-op; `--engine proof` exits `2` with a message naming
-the flow replacements. Old proof review bundles remain readable with
-`pdfdelta review list/show/render/import`. `--compact-json`, `--full-json`,
-`--trace-json`, `--review`, and `--agent-review` are flow capabilities.
+The text channel always uses the flow engine. Old proof review bundles remain
+readable with `pdfdelta review list/show/render/import`.
 
 For documents that are mostly continuous prose, `pdfdelta flow` reports a
 single token-level script that ignores line wrapping and page breaks:
@@ -171,10 +169,11 @@ details.
   multi-column, right-to-left, and non-horizontal layouts often end up
   unresolved rather than compared.
 - Relationship comparison (links, footnotes) and form appearance checks are
-  incomplete. Because rendered page rasters are review context and relation
-  endpoints on tagged documents are not established, the default channels report
-  exit `3` (`unexamined_evidence`) even for identical or purely reflowed
-  documents; use `--channels text` or `--native-text-only` for the text verdict.
+  incomplete. The default channels are `text,forms`, whose verdicts can be
+  complete. Identical documents exit `3` (`unexamined_evidence`) if an
+  opt-in channel leaves evidence unexamined: `visual` does not compare page
+  rasters, and `relations` does not establish endpoints on tagged documents.
+  If both inputs prove no relation source exists, `relations` is complete.
 - Adjacent-block transpositions are reported as one move, preferring the
   smaller structural unit that is no less informative (a moved paragraph rather
   than a heading and its paragraph). A same-row transposition between
@@ -206,7 +205,6 @@ The full list is in [`docs/limitations.md`](docs/limitations.md).
 | [`docs/limitations.md`](docs/limitations.md) | Known gaps and unsupported inputs |
 | [`docs/agent-review.md`](docs/agent-review.md) | Agent review bundle contract |
 | [`docs/benchmarks.md`](docs/benchmarks.md) | Acceptance tests and benchmark tooling |
-| [`docs/SPEC.md`](docs/SPEC.md) | Technical specification and design contracts |
 
 ## Project layout
 
@@ -220,8 +218,7 @@ crates/pdfdelta-bench   Benchmark and evaluation tooling (pdfbench)
 ## Contributing
 
 Contributions are welcome. See [`CONTRIBUTING.md`](CONTRIBUTING.md) for the
-development setup and quality checks, and [`AGENTS.md`](AGENTS.md) for the
-architecture rules.
+development setup and quality checks.
 
 ## License
 

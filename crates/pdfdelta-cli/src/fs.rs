@@ -126,7 +126,7 @@ pub fn read_limited_typed(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, In
             path.display().to_string()
         };
         return Err(InputReadError::LimitExceeded {
-            message: format!("cannot read {target}: PDF input exceeds the {max_bytes}-byte limit"),
+            message: format!("cannot read {target}: input exceeds the {max_bytes}-byte limit"),
         });
     }
     Ok(bytes)
@@ -134,6 +134,18 @@ pub fn read_limited_typed(path: &Path, max_bytes: usize) -> Result<Arc<[u8]>, In
 
 pub fn read_password_file(path: &Path) -> Result<String, String> {
     read_password_file_typed(path).map_err(|error| error.to_string())
+}
+
+/// Reads one side's optional password file as a comparison error.
+///
+/// An oversized file is a resource limit, like an oversized PDF, rather than
+/// a backend failure.
+pub(crate) fn read_side_password(path: Option<&Path>) -> Result<Option<String>, DiffError> {
+    path.map(read_password_file_typed)
+        .transpose()
+        .map_err(|error| {
+            input_read_diff_error(error, "password file bytes", MAX_PASSWORD_FILE_BYTES)
+        })
 }
 
 /// Reads one password file with a typed outcome.
@@ -627,6 +639,28 @@ mod tests {
         std::fs::remove_file(path).expect("password fixture should be removed");
 
         assert!(error.contains("password file"), "{error}");
+    }
+
+    #[test]
+    fn an_oversized_password_file_is_a_resource_limit() {
+        let path = std::env::temp_dir().join(format!(
+            "pdfdelta-password-limit-test-{}",
+            std::process::id()
+        ));
+        std::fs::write(&path, vec![b'a'; MAX_PASSWORD_FILE_BYTES + 1])
+            .expect("oversized password fixture");
+        let error = super::read_side_password(Some(&path))
+            .expect_err("oversized password should be rejected");
+        std::fs::remove_file(path).expect("password fixture should be removed");
+
+        assert_eq!(error.class(), pdfdelta_diff::ErrorClass::LimitExceeded);
+        let message = error.to_string();
+        assert!(message.contains("password file"), "{message}");
+        assert!(!message.contains("PDF input"), "{message}");
+        assert_eq!(
+            super::read_side_password(None).expect("no password file"),
+            None
+        );
     }
 
     #[test]

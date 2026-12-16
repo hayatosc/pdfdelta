@@ -65,9 +65,6 @@ more unchanged pieces.
 `pdfdelta` has one text engine: the token-stream flow engine. Extraction and
 layout reconstruction are shared with the other channels, and the flow
 engine turns their comparison-visible glyphs into one verified token script.
-`--engine flow` is the default and is accepted as a compatibility no-op;
-the removed `--engine proof` value exits `2` instead of running a second
-engine.
 
 ### Extraction
 
@@ -504,16 +501,15 @@ instead of allowing the renderer's full-size RGBA conversion to abort the
 child. The XObject preflight reads only image dictionaries; inline scanning uses
 the content parser and never decodes image bytes.
 
-Exit `0` is not reachable with the default channels for a document with pages
-yet. Composited page rasters are review context and are not compared, so every
-rendered page leaves the visual inventory incomplete. Native relation endpoints
-and semantic relationships are not established for a tagged document, so
-relations stays unexamined; a pair where both inputs prove no relation source
-has a complete empty relations inventory. An identical or purely reflowed
-document therefore exits `3` with
-`unexamined_evidence` rather than `0`. `--channels text`, `--channels
-text,forms`, and `--native-text-only` select the channels whose verdict is
-established and exit `0` when those channels are complete and unchanged.
+The default channels are `text,forms`: their verdicts can be complete, so an
+identical or purely reflowed document exits `0`. The `visual` and `relations`
+channels are opt-in. Composited page rasters are review context and are not compared, so
+every rendered page leaves the visual inventory incomplete. Native relation
+endpoints and semantic relationships are not established for a tagged
+document, so relations stays unexamined; a pair where both inputs prove no
+relation source has a complete empty relations inventory. If a selected
+channel leaves evidence unexamined, an unchanged document exits `3` with
+`unexamined_evidence` rather than `0`.
 
 Text views remain correspondence context for relationships and structure, so
 their accepted correspondences still map relation endpoints. Their local
@@ -587,8 +583,10 @@ object renumbering alone does not change the hash; lossy recompression can.
 
 Pages are rendered at 72 dpi against white only when a requested output reads
 page pixels: a review bundle publishes them and widget appearance crops sample
-them. A plain report does not, so it does not rasterize pages and records an
-explicit "not rendered" reason on every page instead. Page rasters are context:
+them. A plain report of inputs without form widgets reads neither, so it does
+not rasterize pages and records an explicit "not rendered" reason on every page
+instead; acquired widgets still trigger rendering without a review bundle.
+Page rasters are context:
 the CLI does not emit full-page pixel masks as a second diff of native text,
 and composited-page proposals are disabled. A retained page raster is therefore
 a discovered visual source that no comparison consumes, so every page leaves

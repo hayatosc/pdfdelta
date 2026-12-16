@@ -579,7 +579,21 @@ fn unique_ngram_runs<const N: usize>(
     }
 
     let mut runs: Vec<AnchorRun> = Vec::with_capacity(anchors.len());
+    // The left extension is unconditional and the right one stops only at
+    // positions fixed by the streams, so an anchor whose n-gram lies inside a
+    // run already extended on its diagonal yields that same run (which the
+    // dedup below would drop). Anchors arrive in ascending new order, so only
+    // the last run of each diagonal can contain the next anchor; skipping
+    // them keeps a large identical gap linear instead of quadratic.
+    let mut last_run: HashMap<usize, (usize, usize)> = HashMap::new();
     for &(old_anchor, new_anchor) in &anchors {
+        let diagonal = old_anchor + new.len() - new_anchor;
+        if last_run
+            .get(&diagonal)
+            .is_some_and(|&(start, end)| start <= old_anchor && old_anchor + N <= end)
+        {
+            continue;
+        }
         let mut start_old = old_anchor;
         let mut start_new = new_anchor;
         // A repeated token immediately before a run is anchored by the equal
@@ -607,6 +621,7 @@ fn unique_ngram_runs<const N: usize>(
             end_old += 1;
             end_new += 1;
         }
+        last_run.insert(diagonal, (start_old, end_old));
         runs.push(AnchorRun {
             old: start_old,
             new: start_new,

@@ -47,10 +47,119 @@ static WORKER_ALLOCATOR: worker_allocator::WorkerAllocator = worker_allocator::W
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 use crate::{
-    args::{Cli, Command, CompareCommand, Engine, resolve_color},
+    args::{Cli, Command, CompareCommand, resolve_color},
     compare::{ExitStatus, report_fatal_error},
     inspect::inspect_document,
 };
+
+/// Runs `pdfdelta flow`, the text-only comparison.
+fn run_flow(flow: &args::FlowArgs, color: args::ColorChoice) -> Result<u8, DiffError> {
+    if let Some(output) = std::env::var_os("PDFDELTA_FLOW_BUILD_OUTPUT") {
+        let scale = std::env::var("PDFDELTA_FLOW_BUILD_SCALE")
+            .ok()
+            .and_then(|value| value.parse().ok())
+            .unwrap_or(flow.limit_scale);
+        return flow_cmd::build_candidate_cache(&flow.old, std::path::Path::new(&output), scale);
+    }
+    let old_password = crate::fs::read_side_password(flow.old_password_file.as_deref())?;
+    let new_password = crate::fs::read_side_password(flow.new_password_file.as_deref())?;
+    let old_fonts = crate::fs::parse_external_font_identities(&flow.old_font_identity)
+        .map_err(DiffError::backend)?;
+    let new_fonts = crate::fs::parse_external_font_identities(&flow.new_font_identity)
+        .map_err(DiffError::backend)?;
+    let cache = flow
+        .extraction_cache_dir
+        .as_deref()
+        .map(crate::extraction_cache::ExtractionCache::new);
+    // The text-only comparison writes the same report, text, trace, and
+    // bundle destinations as the default command, so it applies the same
+    // alias and collision checks before any PDF is read.
+    compare::validate_destinations(CompareCommand {
+        old_path: Some(&flow.old),
+        new_path: Some(&flow.new),
+        trace_path: flow.trace_json.as_deref(),
+        old_password_file: flow.old_password_file.as_deref(),
+        new_password_file: flow.new_password_file.as_deref(),
+        old_font_identities: &flow.old_font_identity,
+        new_font_identities: &flow.new_font_identity,
+        limit_scale: flow.limit_scale,
+        extraction_cache_dir: flow.extraction_cache_dir.as_deref(),
+        options: args::ComparisonOptions {
+            json_path: flow.json.as_deref(),
+            review_dir: None,
+            agent_review_dir: flow.agent_review.as_deref(),
+            limit_scale: flow.limit_scale,
+            output_path: flow.output.as_deref(),
+            quiet: flow.quiet,
+            color,
+        },
+    })?;
+    if let Some(flow_json) = flow.flow_json.as_deref() {
+        let sidecars = flow
+            .tokens
+            .then(|| flow_cmd::token_sidecar_paths(flow_json));
+        let mut others = vec![
+            flow.json.as_deref(),
+            flow.output.as_deref(),
+            flow.trace_json.as_deref(),
+            flow.extraction_cache_dir.as_deref(),
+            flow.old_password_file.as_deref(),
+            flow.new_password_file.as_deref(),
+            Some(flow.old.as_path()),
+            Some(flow.new.as_path()),
+        ];
+        for path in std::iter::once(flow_json)
+            .chain(sidecars.iter().flatten().map(std::path::PathBuf::as_path))
+        {
+            for other in others.iter().flatten() {
+                if crate::fs::paths_refer_to_same_file(path, other, "flow output collision")
+                    .map_err(DiffError::backend)?
+                {
+                    return Err(DiffError::backend(format!(
+                        "refusing flow output {}: it names another input or output {}",
+                        path.display(),
+                        other.display()
+                    )));
+                }
+            }
+            if let Some(directory) = flow.agent_review.as_deref() {
+                crate::review::bundle::validate_destination(directory, &[Some(path)])?;
+            }
+            others.push(Some(path));
+        }
+    }
+    // A report written to a file has no terminal to inspect, so `auto` stays
+    // plain there; stdout keeps the same auto/always/never contract.
+    let color = if flow.output.is_some() {
+        color == args::ColorChoice::Always
+    } else {
+        resolve_color(color)
+    };
+    flow_native::run(
+        &flow.old,
+        &flow.new,
+        &flow_native::NativeFlowOptions {
+            limit_scale: flow.limit_scale,
+            old_password: old_password.as_deref(),
+            new_password: new_password.as_deref(),
+            old_font_identities: &old_fonts,
+            new_font_identities: &new_fonts,
+            cache: cache.as_ref(),
+            json_path: flow.json.as_deref(),
+            output_path: flow.output.as_deref(),
+            quiet: flow.quiet,
+            color,
+            full_json: flow.full_json,
+            flow_json_path: flow.flow_json.as_deref(),
+            include_tokens: flow.tokens,
+            include_geometry: flow.geometry,
+            trace_json: flow.trace_json.as_deref(),
+            agent_review_dir: flow.agent_review.as_deref(),
+            agent_case_budget: flow.agent_case_budget,
+        },
+        &mut std::io::stdout(),
+    )
+}
 
 /// Answers one bounded query against an existing bundle.
 ///
@@ -109,8 +218,20 @@ fn review_query<W: Write>(action: args::ReviewCommand, diagnostics: &mut W) -> E
     }
 }
 
-/// Explains that the proof engine was removed and names its replacements.
-const PROOF_ENGINE_REMOVED: &str = "the proof engine was removed; use the flow engine (the default or `--engine flow`) with `--trace-json`, `--compact-json`, `--full-json`, `--review`, or `--agent-review`, or use `pdfdelta flow` for a token-stream report";
+/// Whether evidence collection runs while the flow engine compares text.
+///
+/// Prepared evidence no longer waits for a native worker child, so finishing
+/// it can overlap a flow phase that reads only prepared candidates. When those
+/// candidates are missing, the flow phase extracts both sides in process, and
+/// the in-process memory gate `collect_together` applies as on the in-process
+/// path.
+const fn overlap_collection(
+    prepared_evidence: bool,
+    prepared_flow: bool,
+    collect_together: bool,
+) -> bool {
+    (prepared_evidence && prepared_flow) || collect_together
+}
 
 fn main() -> ExitCode {
     allocator::configure();
@@ -125,10 +246,6 @@ fn main() -> ExitCode {
     // worker thread that writes a diagnostic while this thread waits to join
     // it, which deadlocks: the lock is only re-entrant for this thread.
     let mut stderr = io::stderr();
-    if cli.engine == Some(Engine::Proof) {
-        report_fatal_error(&mut stderr, PROOF_ENGINE_REMOVED);
-        return ExitCode::from(ExitStatus::ExecutionError.code());
-    }
     match cli.command {
         Some(Command::TextEnvelope {
             input,
@@ -211,36 +328,13 @@ fn main() -> ExitCode {
                 ExitCode::from(ExitStatus::ExecutionError.code())
             }
         },
-        Some(Command::Flow {
-            old,
-            new,
-            json,
-            tokens,
-            geometry,
-            limit_scale,
-        }) => {
-            let color = resolve_color(cli.color);
-            let stdout = io::stdout();
-            let mut stdout = stdout.lock();
-            match flow_cmd::run(
-                &old,
-                &new,
-                &flow_cmd::FlowRunOptions {
-                    json_path: json.as_deref(),
-                    include_tokens: tokens,
-                    include_geometry: geometry,
-                    limit_scale,
-                    color,
-                },
-                &mut stdout,
-            ) {
-                Ok(code) => ExitCode::from(code),
-                Err(error) => {
-                    report_fatal_error(&mut stderr, &error.to_string());
-                    ExitCode::from(ExitStatus::ExecutionError.code())
-                }
+        Some(Command::Flow(flow)) => match run_flow(&flow, cli.color) {
+            Ok(code) => ExitCode::from(code),
+            Err(error) => {
+                report_fatal_error(&mut stderr, &error.to_string());
+                ExitCode::from(ExitStatus::ExecutionError.code())
             }
-        }
+        },
         Some(Command::Review { action }) => review_query(action, &mut stderr),
         Some(Command::Completions { shell }) => {
             let mut cmd = Cli::command();
@@ -279,18 +373,8 @@ fn main() -> ExitCode {
                 let new = cli.new.as_deref().ok_or_else(|| {
                     DiffError::backend("cannot compare PDFs: NEW_PDF is required")
                 })?;
-                let old_password = cli
-                    .old_password_file
-                    .as_deref()
-                    .map(crate::fs::read_password_file)
-                    .transpose()
-                    .map_err(DiffError::backend)?;
-                let new_password = cli
-                    .new_password_file
-                    .as_deref()
-                    .map(crate::fs::read_password_file)
-                    .transpose()
-                    .map_err(DiffError::backend)?;
+                let old_password = crate::fs::read_side_password(cli.old_password_file.as_deref())?;
+                let new_password = crate::fs::read_side_password(cli.new_password_file.as_deref())?;
                 let old_fonts = crate::fs::parse_external_font_identities(&cli.old_font_identity)
                     .map_err(DiffError::backend)?;
                 let new_fonts = crate::fs::parse_external_font_identities(&cli.new_font_identity)
@@ -299,41 +383,11 @@ fn main() -> ExitCode {
                     .extraction_cache_dir
                     .as_deref()
                     .map(crate::extraction_cache::ExtractionCache::new);
-                if cli.native_text_only {
-                    // The native path writes the same report, text, trace, and
-                    // bundle destinations as the shared-evidence path, so it
-                    // applies the same alias and collision checks.
-                    compare::validate_destinations(command)?;
-                    // A report written to a file has no terminal to inspect,
-                    // so `auto` stays plain there; stdout keeps the same
-                    // auto/always/never contract.
-                    let color = if cli.output.is_some() {
-                        cli.color == crate::args::ColorChoice::Always
-                    } else {
-                        resolve_color(cli.color)
-                    };
-                    flow_native::run(
-                        old,
-                        new,
-                        &flow_native::NativeFlowOptions {
-                            limit_scale: cli.limit_scale,
-                            old_password: old_password.as_deref(),
-                            new_password: new_password.as_deref(),
-                            old_font_identities: &old_fonts,
-                            new_font_identities: &new_fonts,
-                            cache: cache.as_ref(),
-                            json_path: cli.json.as_deref(),
-                            output_path: cli.output.as_deref(),
-                            quiet: cli.quiet,
-                            color,
-                            full_json: cli.full_json,
-                            trace_json: cli.trace_json.as_deref(),
-                            agent_review_dir: cli.agent_review.as_deref(),
-                            agent_case_budget: cli.agent_case_budget,
-                        },
-                        &mut std::io::stdout(),
-                    )
-                } else {
+                // Both paths write the same report, text, trace, and bundle
+                // destinations, so they apply the same alias and collision
+                // checks, before any PDF is read.
+                compare::validate_destinations(command)?;
+                {
                     let channels: BTreeSet<_> =
                         cli.channels.iter().copied().map(Into::into).collect();
                     if let Some(path) = cli.trace_json.as_deref()
@@ -357,9 +411,8 @@ fn main() -> ExitCode {
                     // process creation stays single-source.
                     // The flow peak and the evidence-collection peak have
                     // separate budgets: large inputs may still prepare both
-                    // flow sides at once, but collect evidence afterwards so
-                    // the stores and worker child do not overlap the flow
-                    // documents.
+                    // flow sides at once, but finish evidence afterwards so
+                    // image and render workers do not overlap the flow documents.
                     let preparation = channels
                         .contains(&pdfdelta_core::document::Channel::Text)
                         .then(|| {
@@ -400,7 +453,7 @@ fn main() -> ExitCode {
                             })
                             .transpose()?
                             .flatten();
-                    let (prepared_flow, prepared_evidence) = match prepared_pair {
+                    let (prepared_flow, mut prepared_evidence) = match prepared_pair {
                         Some((mut old_side, mut new_side)) => {
                             // Order selection reads one candidate state per side, so
                             // a side whose child could not build candidates prepares
@@ -415,12 +468,14 @@ fn main() -> ExitCode {
                         }
                         None => (None, None),
                     };
-                    // Prepared evidence no longer waits for a native worker child,
-                    // so the image and render channels can always overlap the flow
-                    // phase; the in-process path keeps its memory gate.
-                    let overlap_collection = prepared_evidence.is_some() || collect_together;
+                    let overlap_collection = overlap_collection(
+                        prepared_evidence.is_some(),
+                        prepared_flow.is_some(),
+                        collect_together,
+                    );
                     let (flow, collected) = std::thread::scope(|scope| {
                         let collection = overlap_collection.then(|| {
+                            let prepared_evidence = prepared_evidence.take();
                             let channels = &channels;
                             scope.spawn(move || match prepared_evidence {
                                 Some((old_side, new_side)) => {
@@ -512,6 +567,14 @@ fn main() -> ExitCode {
                     {
                         allocator::release_free_memory();
                     }
+                    // Missing candidates can defer collection without invalidating
+                    // the native stores. Finish them after releasing flow memory.
+                    let collected = match prepared_evidence {
+                        Some((old_side, new_side)) => {
+                            Some(prepared::finish_evidence(old_side, new_side, &channels)?)
+                        }
+                        None => collected,
+                    };
                     let result = compare::compare_documents_with_evidence(
                         flow_command,
                         &evidence_compare::EvidenceOptions {
@@ -608,5 +671,19 @@ fn main() -> ExitCode {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::overlap_collection;
+
+    #[test]
+    fn missing_prepared_flow_keeps_the_in_process_collection_gate() {
+        assert!(overlap_collection(true, true, false));
+        assert!(!overlap_collection(true, false, false));
+        assert!(overlap_collection(true, false, true));
+        assert!(!overlap_collection(false, false, false));
+        assert!(overlap_collection(false, false, true));
     }
 }

@@ -11,12 +11,13 @@ const MAX_TOKENS: usize = 8_192;
 /// Inputs larger than 64 KiB are ignored. Each byte becomes one single-scalar
 /// token, so the two halves exercise deletion, insertion, replacement, move,
 /// and layout-only classification without a parser or extractor in the loop.
-/// A successful diff must replay through the same verified script contract as
+/// Every diff must replay through the same verified script contract as
 /// production input.
 ///
 /// # Panics
 ///
-/// Panics if a successful diff violates its token or change accounting.
+/// Panics if the produced script fails verification, or if the diff violates
+/// its token or change accounting.
 #[doc(hidden)]
 pub fn fuzz_text_comparison(input: &[u8]) {
     if input.len() > MAX_INPUT_BYTES || input.len() < 2 {
@@ -28,8 +29,11 @@ pub fn fuzz_text_comparison(input: &[u8]) {
     }
     let old = tokens(left);
     let new = tokens(right);
-    let Ok(diff) = diff(&old, &new) else {
-        return;
+    // `diff` fails only when its own script does not replay, which is the
+    // engine invariant this target exists to check.
+    let diff = match diff(&old, &new) {
+        Ok(diff) => diff,
+        Err(error) => panic!("produced script failed verification: {error}"),
     };
     let stats = diff.stats();
     assert_eq!(stats.old_tokens, old.len());

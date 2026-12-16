@@ -15,6 +15,10 @@ use std::{
 use lopdf::{Document, Object, Stream, dictionary};
 use serde_json::Value;
 
+/// Every channel the main command can compare, selected explicitly by tests
+/// of the opt-in visual and relations channels.
+const ALL_CHANNELS: &str = "text,visual,forms,relations";
+
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 /// Removes object members whose value is null.
@@ -378,15 +382,6 @@ fn exporting_a_flow_bundle_changes_neither_the_report_nor_the_exit_status() {
             }
         }
     }
-    eprintln!(
-        "plain keys {:?}\nexported keys {:?}",
-        plain["comparison"]["scopes"][0]["result"]
-            .as_object()
-            .map(|o| o.keys().cloned().collect::<Vec<_>>()),
-        exported["comparison"]["scopes"][0]["result"]
-            .as_object()
-            .map(|o| o.keys().cloned().collect::<Vec<_>>())
-    );
     // A field the report omits and a field it records as null carry the same
     // fact; compare the reports after dropping nulls so normalization choices
     // do not count as differences.
@@ -564,6 +559,8 @@ fn an_incomplete_comparison_still_publishes_a_readable_bundle() {
     // recording that other selected evidence remains unexamined; the bundle is
     // still usable and carries the same verdict.
     let comparison = run(&[
+        "--channels",
+        ALL_CHANNELS,
         old.to_str().expect("path"),
         new.to_str().expect("path"),
         "--agent-review",
@@ -770,17 +767,17 @@ fn the_native_text_contract_publishes_its_own_bundle() {
     let plain = directory.join("native-plain.json");
     let exported = directory.join("native-exported.json");
     let without = run(&[
+        "flow",
         old.to_str().expect("path"),
         new.to_str().expect("path"),
-        "--native-text-only",
         "--json",
         plain.to_str().expect("path"),
         "--quiet",
     ]);
     let comparison = run(&[
+        "flow",
         old.to_str().expect("path"),
         new.to_str().expect("path"),
-        "--native-text-only",
         "--agent-review",
         bundle.to_str().expect("path"),
         "--json",
@@ -1130,9 +1127,9 @@ fn a_contract_without_rasters_advertises_no_pictures_and_reports_them_missing() 
     let (old, new) = fixture(&directory);
     let bundle = directory.join("native-bundle");
     run(&[
+        "flow",
         old.to_str().expect("path"),
         new.to_str().expect("path"),
-        "--native-text-only",
         "--agent-review",
         bundle.to_str().expect("path"),
         "--quiet",
@@ -1196,7 +1193,11 @@ fn decisions_file(
 fn exported_bundle(directory: &TestDirectory, name: &str) -> PathBuf {
     let (old, new) = fixture(directory);
     let bundle = directory.join(name);
+    // All channels, so the bundle carries unexamined visual and relation
+    // cases besides the text change.
     run(&[
+        "--channels",
+        ALL_CHANNELS,
         old.to_str().expect("path"),
         new.to_str().expect("path"),
         "--agent-review",
@@ -1234,6 +1235,95 @@ fn first_case(bundle: &Path) -> String {
         .as_str()
         .expect("a case")
         .to_owned()
+}
+
+#[test]
+fn a_render_refused_for_its_budget_leaves_nothing_behind() {
+    // The refusal names the budget to retry with; leftover output would make
+    // that retry fail because the destination already exists.
+    let directory = TestDirectory::new();
+    let bundle = exported_bundle(&directory, "bundle");
+    let listed = run(&[
+        "review",
+        "list",
+        bundle.to_str().expect("path"),
+        "--max-output-bytes",
+        "16384",
+    ]);
+    let mut refused_any = false;
+    for case in json(&listed)["cases"].as_array().expect("cases") {
+        let case = case["case"].as_str().expect("case id");
+        let output = directory.join(&format!("images-{case}"));
+        let render = |budget: &str| {
+            run(&[
+                "review",
+                "render",
+                bundle.to_str().expect("path"),
+                "--case",
+                case,
+                "--output",
+                output.to_str().expect("path"),
+                "--max-output-bytes",
+                budget,
+            ])
+        };
+        let refused = render("512");
+        if refused.status.code() == Some(0) {
+            fs::remove_dir_all(&output).expect("small answer output");
+            continue;
+        }
+        let error = json(&refused);
+        assert_eq!(error["error"], "budget_too_small", "{error}");
+        assert!(!output.exists(), "{case}: refused render left output");
+        let required = error["required_bytes"].as_u64().expect("required bytes");
+        let retried = render(&required.to_string());
+        assert_eq!(retried.status.code(), Some(0), "{}", stderr(&retried));
+        refused_any = true;
+    }
+    assert!(refused_any, "no case produced an answer above 512 bytes");
+}
+
+#[test]
+fn an_import_refused_for_its_budget_leaves_nothing_behind() {
+    let directory = TestDirectory::new();
+    let bundle = exported_bundle(&directory, "bundle");
+    let case = first_case(&bundle);
+    let decisions = decisions_file(
+        &directory,
+        "decisions.json",
+        &bundle,
+        &[serde_json::json!({
+            "case_id": case,
+            "status": "undetermined",
+            "rationale": "The retained evidence does not settle this.",
+            "limitations": [],
+        })],
+    );
+    // A long output path makes the answer exceed the smallest budget.
+    let nested = directory.join(&"n".repeat(200)).join("m".repeat(200));
+    fs::create_dir_all(&nested).expect("nested output directory");
+    let output = nested.join("reviewed.json");
+    let import = |budget: &str| {
+        run(&[
+            "review",
+            "import",
+            bundle.to_str().expect("path"),
+            "--decisions",
+            decisions.to_str().expect("path"),
+            "--output",
+            output.to_str().expect("path"),
+            "--max-output-bytes",
+            budget,
+        ])
+    };
+    let refused = import("512");
+    let error = json(&refused);
+    assert_eq!(error["error"], "budget_too_small", "{error}");
+    assert!(!output.exists(), "refused import left its output");
+    let required = error["required_bytes"].as_u64().expect("required bytes");
+    let retried = import(&required.to_string());
+    assert_eq!(retried.status.code(), Some(0), "{}", stderr(&retried));
+    assert!(output.is_file());
 }
 
 #[test]
@@ -1588,9 +1678,9 @@ fn a_split_export_is_listable_showable_and_importable() {
 
     let exported = run_with_bundle_limit(
         &[
+            "flow",
             old.to_str().expect("path"),
             new.to_str().expect("path"),
-            "--native-text-only",
             "--agent-review",
             bundle.to_str().expect("path"),
             "--agent-case-budget",

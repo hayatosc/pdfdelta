@@ -7,6 +7,8 @@
 //! stages the caller records.
 
 use std::{
+    fmt,
+    io::Write as _,
     sync::OnceLock,
     time::{Duration, Instant},
 };
@@ -53,28 +55,43 @@ fn record(name: &str, elapsed: Duration, detail: Option<&str>) {
         )
     });
     match detail {
-        Some(detail) => eprintln!("[timings] {name:<32} {millis:>10.1} ms{memory}  {detail}"),
-        None => eprintln!("[timings] {name:<32} {millis:>10.1} ms{memory}"),
+        Some(detail) => emit(format_args!(
+            "[timings] {name:<32} {millis:>10.1} ms{memory}  {detail}"
+        )),
+        None => emit(format_args!(
+            "[timings] {name:<32} {millis:>10.1} ms{memory}"
+        )),
     }
 }
 
+/// Writes one diagnostic line to stderr, ignoring write failures.
+///
+/// `eprintln!` panics when stderr cannot be written, and diagnostics must never
+/// change a comparison's outcome or exit code.
+fn emit(line: fmt::Arguments<'_>) {
+    let _ = writeln!(std::io::stderr().lock(), "{line}");
+}
+
 /// Returns `(resident, peak resident)` KiB of this process on Linux.
+///
+/// Both values come from one read of `/proc/self/status`, which reports KiB
+/// on every page size, unlike the page counts in `/proc/self/statm`.
 #[cfg(target_os = "linux")]
 fn resident_kib() -> Option<(u64, u64)> {
-    let rss = std::fs::read_to_string("/proc/self/statm")
-        .ok()?
-        .split_whitespace()
-        .nth(1)?
-        .parse::<u64>()
-        .ok()?
-        .saturating_mul(4);
-    let peak = std::fs::read_to_string("/proc/self/status")
-        .ok()?
-        .lines()
-        .find_map(|line| line.strip_prefix("VmHWM:"))
-        .and_then(|value| value.split_whitespace().next())
-        .and_then(|value| value.parse::<u64>().ok())?;
-    Some((rss, peak))
+    parse_status_kib(&std::fs::read_to_string("/proc/self/status").ok()?)
+}
+
+/// Extracts `VmRSS` and `VmHWM` from `/proc/<pid>/status` text.
+#[cfg(any(target_os = "linux", test))]
+fn parse_status_kib(status: &str) -> Option<(u64, u64)> {
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|line| line.strip_prefix(name))
+            .and_then(|value| value.split_whitespace().next())
+            .and_then(|value| value.parse::<u64>().ok())
+    };
+    Some((field("VmRSS:")?, field("VmHWM:")?))
 }
 
 /// Other platforms have no portable resident-set probe.
@@ -86,7 +103,7 @@ fn resident_kib() -> Option<(u64, u64)> {
 /// Prints one diagnostic note when stage timings are enabled.
 pub(crate) fn note(name: &str, detail: &str) {
     if enabled() {
-        eprintln!("[timings] {name:<32} {detail}");
+        emit(format_args!("[timings] {name:<32} {detail}"));
     }
 }
 
@@ -96,5 +113,17 @@ pub(crate) fn span(name: &'static str) -> Span {
         name,
         detail: None,
         start: Instant::now(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_status_kib;
+
+    #[test]
+    fn status_fields_are_read_in_kib() {
+        let status = "Name:\tpdfdelta\nVmHWM:\t  524288 kB\nVmRSS:\t  262144 kB\n";
+        assert_eq!(parse_status_kib(status), Some((262_144, 524_288)));
+        assert_eq!(parse_status_kib("VmRSS:\t1 kB\n"), None);
     }
 }

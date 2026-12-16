@@ -11,6 +11,10 @@ use lopdf::{
 };
 use serde_json::Value;
 
+/// Every channel the main command can compare, selected explicitly by tests
+/// of the opt-in visual and relations channels.
+const ALL_CHANNELS: &str = "text,visual,forms,relations";
+
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory(PathBuf);
@@ -81,6 +85,7 @@ fn comparison_limit_scale_is_available_and_never_lowers_defaults() {
         .expect("pdfdelta help should run");
     assert_eq!(help.status.code(), Some(0), "{}", stderr(&help));
     assert!(stdout(&help).contains("--limit-scale <FACTOR>"));
+    assert!(stdout(&help).contains("The default channels are text,forms."));
 }
 
 #[test]
@@ -114,6 +119,9 @@ fn scaled_limit_scale_reaches_the_render_and_image_budgets() {
     assert_eq!(trace["resource_limits"]["image_wall_seconds"], 900);
 }
 
+// The preparation override is honored only by builds with debug assertions;
+// elsewhere both runs would take the same path and compare nothing.
+#[cfg(debug_assertions)]
 #[test]
 fn prepared_sides_match_in_process_preparation() {
     let directory = TestDirectory::new();
@@ -150,14 +158,34 @@ fn prepared_sides_match_in_process_preparation() {
 
     // One extraction per side runs the flow candidates and the native evidence
     // in one bounded child; the in-process path extracts each side twice.
-    let prepared = run_default_engine(&old, &new, &["-j", path_text(&prepared_report), "-q"]);
-    let in_process = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .env("PDFDELTA_PREPARED_SIDES", "0")
-        .arg(&old)
-        .arg(&new)
-        .args(["-j", path_text(&in_process_report), "-q"])
-        .output()
-        .expect("pdfdelta should run");
+    // Stage timings show which path ran: only in-process preparation builds
+    // flow candidates in this process; a worker's stderr is discarded.
+    let run = |report: &Path, prepared_sides: Option<&str>| {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_pdfdelta"));
+        command.env_remove("PDFDELTA_PREPARED_SIDES");
+        if let Some(value) = prepared_sides {
+            command.env("PDFDELTA_PREPARED_SIDES", value);
+        }
+        command
+            .env("PDFDELTA_TIMINGS", "1")
+            .arg(&old)
+            .arg(&new)
+            .args(["-j", path_text(report), "-q"])
+            .output()
+            .expect("pdfdelta should run")
+    };
+    let prepared = run(&prepared_report, None);
+    let in_process = run(&in_process_report, Some("0"));
+    assert!(
+        !stderr(&prepared).contains("flow_candidates"),
+        "{}",
+        stderr(&prepared)
+    );
+    assert!(
+        stderr(&in_process).contains("flow_candidates"),
+        "{}",
+        stderr(&in_process)
+    );
 
     assert_eq!(prepared.status.code(), Some(1), "{}", stderr(&prepared));
     assert_eq!(
@@ -180,6 +208,71 @@ fn prepared_sides_match_in_process_preparation() {
     );
 }
 
+// APFS rejects non-UTF-8 names with EILSEQ, so the non-UTF-8 scratch directory
+// can only be created on Linux.
+#[cfg(target_os = "linux")]
+#[test]
+fn missing_flow_defers_large_pair_collection_without_reacquiring_native_evidence() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let directory = TestDirectory::new();
+    let input = directory.join("many-pages.pdf");
+    // 1,700 pages across both sides exceed the collection budget. A non-UTF-8
+    // scratch path lets the native jobs run but cannot carry flow cache paths.
+    let mut pages: Vec<&[&str]> = vec![&[]; 850];
+    pages[0] = &["A generic paragraph remains stable"];
+    write_pdf_pages(&input, &pages, 30);
+    let scratch = directory.0.join(std::ffi::OsStr::from_bytes(b"tmp-\xff"));
+    fs::create_dir(&scratch).expect("scratch directory");
+    let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env_remove("PDFDELTA_PREPARED_SIDES")
+        .env("PDFDELTA_TIMINGS", "1")
+        .env("TMPDIR", scratch)
+        .args(["--channels", "text"])
+        .arg(&input)
+        .arg(&input)
+        .output()
+        .expect("pdfdelta should run");
+    let timings = stderr(&output);
+    assert_eq!(output.status.code(), Some(0), "{timings}");
+    assert!(timings.contains("flow_candidates"), "{timings}");
+    assert_eq!(
+        timings.matches("native_job_content").count(),
+        2,
+        "{timings}"
+    );
+    let flow = timings
+        .find("main_flow_comparison")
+        .expect("flow completed");
+    let finish = timings.find("render_pages").expect("evidence finished");
+    assert!(flow < finish, "{timings}");
+}
+
+#[test]
+fn stage_timings_do_not_change_the_outcome_when_stderr_is_closed() {
+    let directory = TestDirectory::new();
+    let old = directory.join("old.pdf");
+    let new = directory.join("new.pdf");
+    write_pdf(&old, &["Opening paragraph establishes context"]);
+    write_pdf(&new, &["Opening paragraph establishes relation"]);
+    let report = directory.join("report.json");
+
+    // Every timing line fails with a broken pipe; diagnostics must not turn
+    // that into a panic or a different exit code.
+    let (reader, writer) = std::io::pipe().expect("stderr pipe");
+    drop(reader);
+    let status = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env("PDFDELTA_TIMINGS", "1")
+        .arg(&old)
+        .arg(&new)
+        .args(["-j", path_text(&report), "-q"])
+        .stderr(writer)
+        .status()
+        .expect("pdfdelta should run");
+    assert_eq!(status.code(), Some(1));
+    assert!(report.exists());
+}
+
 #[test]
 fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
     let directory = TestDirectory::new();
@@ -192,6 +285,8 @@ fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
     // A scratch directory that cannot be created must not fail the comparison:
     // the sides are prepared in process instead.
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .env_remove("PDFDELTA_PREPARED_SIDES")
+        .env("PDFDELTA_TIMINGS", "1")
         .env("TMPDIR", directory.join("missing").join("scratch"))
         .arg(&old)
         .arg(&new)
@@ -199,6 +294,11 @@ fn unusable_scratch_directory_falls_back_to_in_process_preparation() {
         .output()
         .expect("pdfdelta should run");
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(
+        stderr(&output).contains("prepared_sides_unavailable"),
+        "{}",
+        stderr(&output)
+    );
     assert_eq!(read_json(&report)["typed_changes"], 1);
 }
 
@@ -406,17 +506,7 @@ fn replacement_exits_one() {
         ],
     );
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--strict",
-            "-j",
-            path_text(&report),
-            "-q",
-        ],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
@@ -450,7 +540,7 @@ fn replacement_report_renders_a_flow_change_entry() {
     );
 
     // Piped output defaults to `auto`, so no ANSI escapes may appear.
-    let output = run_default_engine(&old, &new, &["--native-text-only"]);
+    let output = run_text_only(&old, &new, &[]);
     let report = stdout(&output);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -481,17 +571,7 @@ fn line_wrap_only_exits_zero() {
     assert!(glyph_report.contains("text=\"A\""), "{glyph_report}");
     assert!(!glyph_report.contains("text=\" \""), "{glyph_report}");
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--strict",
-            "-j",
-            path_text(&report),
-            "-q",
-        ],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
@@ -623,11 +703,6 @@ fn encrypted_comparison_reports_a_wrong_password_as_unsupported_without_leaking_
         .find(|phase| phase["status"] == "failed")
         .expect("failed phase");
     assert_eq!(failed["error"]["kind"], "unsupported", "{trace}");
-
-    let mut strict_arguments = arguments.to_vec();
-    strict_arguments.push("--strict");
-    let strict_output = compare(&old, &new, &strict_arguments);
-    assert_eq!(strict_output.status.code(), Some(2));
 }
 
 #[test]
@@ -685,17 +760,7 @@ fn page_break_only_exits_zero() {
     write_pdf_pages(&old, &[&[first, second, third, fourth]], 12);
     write_pdf_pages(&new, &[&[first, second], &[third, fourth]], 12);
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--strict",
-            "-j",
-            path_text(&report),
-            "-q",
-        ],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
@@ -726,17 +791,7 @@ fn paragraph_insertion_exits_one_with_one_change() {
         ],
     );
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--strict",
-            "-j",
-            path_text(&report),
-            "-q",
-        ],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
@@ -769,17 +824,7 @@ fn paragraph_deletion_exits_one_with_one_change() {
         ],
     );
 
-    let output = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--strict",
-            "-j",
-            path_text(&report),
-            "-q",
-        ],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
 
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
@@ -971,16 +1016,16 @@ fn malformed_type0_extraction_reports_without_false_changes() {
     );
 
     let report_path = directory.join("unresolved.json");
-    let strict_output = compare(
+    let reported_output = compare(
         &complete,
         &malformed,
-        &["--strict", "-q", "-j", path_text(&report_path)],
+        &["-q", "-j", path_text(&report_path)],
     );
     assert_eq!(
-        strict_output.status.code(),
+        reported_output.status.code(),
         Some(3),
         "{}",
-        stderr(&strict_output)
+        stderr(&reported_output)
     );
     let report = read_json(&report_path);
     let report = &report["report"];
@@ -1031,16 +1076,12 @@ fn localized_page_tree_gap_preserves_known_change_and_reports_boundary() {
         stderr(&default_output)
     );
 
-    let strict_output = compare(
-        &old,
-        &new,
-        &["--strict", "-q", "-j", path_text(&report_path)],
-    );
+    let reported_output = compare(&old, &new, &["-q", "-j", path_text(&report_path)]);
     assert_eq!(
-        strict_output.status.code(),
+        reported_output.status.code(),
         Some(3),
         "{}",
-        stderr(&strict_output)
+        stderr(&reported_output)
     );
     let report = read_json(&report_path);
     let report = &report["report"];
@@ -1371,30 +1412,6 @@ fn stdin_collision_fails_with_informative_error() {
 }
 
 #[test]
-fn proof_engine_selection_exits_two_with_replacements() {
-    let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["old.pdf", "new.pdf", "--engine", "proof"])
-        .output()
-        .expect("pdfdelta should run");
-    assert_eq!(output.status.code(), Some(2));
-    let error = stderr(&output);
-    assert!(error.contains("proof engine was removed"), "{error}");
-    for replacement in [
-        "--trace-json",
-        "--compact-json",
-        "--full-json",
-        "--review",
-        "--agent-review",
-        "pdfdelta flow",
-    ] {
-        assert!(
-            error.contains(replacement),
-            "missing {replacement}: {error}"
-        );
-    }
-}
-
-#[test]
 fn stdin_supports_reading_old_pdf() {
     let directory = TestDirectory::new();
     let old = directory.join("old.pdf");
@@ -1404,7 +1421,7 @@ fn stdin_supports_reading_old_pdf() {
 
     let old_bytes = fs::read(&old).expect("old PDF bytes should be readable");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg("-")
         .arg(&new)
         .stdin(std::process::Stdio::piped())
@@ -1476,7 +1493,7 @@ fn missing_old_input_is_reported_without_waiting_for_stdin() {
     let directory = TestDirectory::new();
     let trace = directory.join("trace.json");
     let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg("--trace-json")
         .arg(&trace)
         .arg(directory.join("missing.pdf"))
@@ -1592,24 +1609,259 @@ fn externally_rendered_typst_case3_revision_pair_reports_exact_replacement() {
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
     let change = single_flow_change(&json, "replacement");
     assert_eq!(change["old_span"]["text"], "10");
     assert_eq!(change["new_span"]["text"], "20");
 
-    let text = run_default_engine(&old_pdf, &new_pdf, &["--native-text-only"]);
+    let text = run_text_only(&old_pdf, &new_pdf, &[]);
     assert_eq!(text.status.code(), Some(1), "{}", stderr(&text));
     assert!(
         stdout(&text).contains("content changes: 1"),
         "{}",
         stdout(&text)
     );
+}
+
+#[test]
+fn channel_report_lists_the_changed_text() {
+    let fixture_dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../fixtures/external/case3-typst");
+    for arguments in [&[][..], &["--channels", "text"][..]] {
+        let output = run_default_engine(
+            &fixture_dir.join("old.pdf"),
+            &fixture_dir.join("new.pdf"),
+            arguments,
+        );
+        assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+        let report = stdout(&output);
+        assert!(
+            report.contains("old: schedule details for the upcoming cycle . Release [10]")
+                && report.contains("new: schedule details for the upcoming cycle . Release [20]"),
+            "{arguments:?}: {report}"
+        );
+    }
+}
+
+#[test]
+fn output_collisions_are_refused_before_any_pdf_is_read() {
+    // The refusal must not wait for a comparison that can take minutes; an
+    // unparsable input proves that nothing was read first.
+    let directory = TestDirectory::new();
+    let garbage = directory.join("garbage.pdf");
+    fs::write(&garbage, b"not a pdf").expect("garbage input");
+    let report = directory.join("report.out");
+    for mode in ["default", "flow"] {
+        let arguments = ["-j", path_text(&report), "-o", path_text(&report)];
+        let output = if mode == "flow" {
+            run_text_only(&garbage, &garbage, &arguments)
+        } else {
+            run_default_engine(&garbage, &garbage, &arguments)
+        };
+        assert_eq!(output.status.code(), Some(2), "{}", stderr(&output));
+        assert!(
+            stderr(&output).contains("refusing text report output"),
+            "{mode:?}: {}",
+            stderr(&output)
+        );
+    }
+}
+
+#[test]
+fn default_command_reports_no_change_for_reflowed_documents() {
+    // The line-wrap and page-break release cases must be decidable without
+    // options: exit 0, not "unexamined" because of opt-in channels.
+    for case in ["case1-japanese-typst", "case2-japanese-typst"] {
+        let fixture_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../fixtures/external")
+            .join(case);
+        let output = run_default_engine(
+            &fixture_dir.join("old.pdf"),
+            &fixture_dir.join("new.pdf"),
+            &[],
+        );
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{case}: {}{}",
+            stdout(&output),
+            stderr(&output)
+        );
+    }
+}
+
+fn external_fixture(case: &str) -> (PathBuf, PathBuf) {
+    let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/external")
+        .join(case);
+    (directory.join("old.pdf"), directory.join("new.pdf"))
+}
+
+fn channel_verdicts(json: &Value) -> Vec<(String, bool)> {
+    json["channel_verdicts"]
+        .as_array()
+        .expect("channel verdicts")
+        .iter()
+        .map(|verdict| {
+            (
+                verdict["channel"].as_str().expect("channel").to_owned(),
+                verdict["detected"].as_bool().expect("detected"),
+            )
+        })
+        .collect()
+}
+
+#[test]
+fn default_channels_are_text_and_forms_and_decide_identical_input() {
+    // Text and forms are the default: identical input is decided (exit 0)
+    // and the report never mentions the opt-in visual or relation channels.
+    let (old, _) = external_fixture("case3-typst");
+    let directory = TestDirectory::new();
+    let report = directory.join("identical.json");
+    let output = run_default_engine(&old, &old, &["-j", path_text(&report)]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("Document comparison: complete\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nText: ") && text.contains("\nForms: "),
+        "{text}"
+    );
+    assert!(
+        !text.contains("Visual") && !text.contains("Relations"),
+        "{text}"
+    );
+    let json = read_json(&report);
+    assert_eq!(json["comparison_complete"], true);
+    assert_eq!(json["exit_basis"], "complete_unchanged");
+    assert_eq!(
+        channel_verdicts(&json),
+        [("text".to_owned(), false), ("forms".to_owned(), false)]
+    );
+
+    // Opting into every channel keeps the old contract: the relation and
+    // visual channels cannot be decided here, so the same input exits 3.
+    let output = run_default_engine(&old, &old, &["--channels", ALL_CHANNELS]);
+    assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.starts_with("Document comparison: incomplete\n"),
+        "{text}"
+    );
+    assert!(
+        text.contains("\nVisual: ") && text.contains("\nRelations: "),
+        "{text}"
+    );
+}
+
+#[test]
+fn default_report_publishes_the_same_change_list_to_every_destination() {
+    let (old, new) = external_fixture("case3-typst");
+    let directory = TestDirectory::new();
+    let written = directory.join("report.txt");
+    let report = directory.join("report.json");
+    let printed = run_default_engine(&old, &new, &[]);
+    assert_eq!(printed.status.code(), Some(1), "{}", stderr(&printed));
+    let output = run_default_engine(
+        &old,
+        &new,
+        &["-o", path_text(&written), "-j", path_text(&report)],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert_eq!(
+        fs::read_to_string(&written).expect("text report"),
+        stdout(&printed)
+    );
+    assert!(
+        stdout(&printed).contains("\n1. replace old 1 -> new 1"),
+        "{}",
+        stdout(&printed)
+    );
+    let json = read_json(&report);
+    assert_eq!(json["difference_status"], "detected");
+    assert_eq!(
+        channel_verdicts(&json),
+        [("text".to_owned(), true), ("forms".to_owned(), false)]
+    );
+
+    // Quiet mode keeps the exit status and prints nothing.
+    let quiet = run_default_engine(&old, &new, &["-q"]);
+    assert_eq!(quiet.status.code(), Some(1), "{}", stderr(&quiet));
+    assert!(quiet.stdout.is_empty(), "{}", stdout(&quiet));
+}
+
+#[test]
+fn default_report_shows_japanese_replacement_insertion_and_deletion_text() {
+    let (old, new) = external_fixture("japanese-typst");
+    let output = run_default_engine(&old, &new, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\n1. replace old 1 -> new 1"), "{text}");
+    assert!(
+        text.contains("old: す る 概 要 で す 。 第 [10] 版")
+            && text.contains("new: す る 概 要 で す 。 第 [20] 版"),
+        "{text}"
+    );
+
+    let inserted = "[運 用 手 順 書 を 順 次 適 用 し 、 監 視 体 制 の 強 化 と 障 害 検 知 の 自 動 化 を 進 め ま す 。]";
+    let (old, new) = external_fixture("case4-case5-japanese-typst");
+    let output = run_default_engine(&old, &new, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\n1. insert old none -> new 1\n"), "{text}");
+    assert!(
+        text.contains(&format!("new: 関 す る 概 要 で す 。 {inserted}")),
+        "{text}"
+    );
+
+    // Swapping the inputs turns the insertion into the matching deletion.
+    let output = run_default_engine(&new, &old, &[]);
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(text.contains("\n1. delete old 1 -> new none\n"), "{text}");
+    assert!(
+        text.contains(&format!("old: 関 す る 概 要 で す 。 {inserted}")),
+        "{text}"
+    );
+}
+
+#[test]
+fn default_report_lists_reflow_only_as_formatting_not_as_a_change() {
+    let (old, new) = external_fixture("case1-japanese-typst");
+    let output = run_default_engine(&old, &new, &[]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let text = stdout(&output);
+    assert!(
+        text.contains(
+            "Text channel (flow): complete; 0 detected changes; 1 formatting-only changes"
+        ),
+        "{text}"
+    );
+    assert!(text.contains("\nformatting-only: 1\n"), "{text}");
+    assert!(!text.contains("\n1. "), "{text}");
+}
+
+#[test]
+fn channel_report_omits_issues_of_unselected_channels() {
+    let old = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../fixtures/external/case3-typst")
+        .join("old.pdf");
+    let output = run_default_engine(&old, &old, &["--channels", "text"]);
+    assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.starts_with("Document comparison: complete"),
+        "{report}"
+    );
+    assert!(!report.contains("Unresolved"), "{report}");
+    // Scope observations are rare and never select the exit; zero counts
+    // would only add jargon to every report.
+    assert!(report.contains("\nTyped changes: 0\n"), "{report}");
+    assert!(!report.contains("non-owning"), "{report}");
 }
 
 #[test]
@@ -1625,11 +1877,7 @@ fn externally_rendered_typst_japanese_revision_pair_reports_exact_replacement() 
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_json(&report);
     let change = single_flow_change(&json, "replacement");
@@ -1650,11 +1898,7 @@ fn externally_rendered_typst_japanese_case1_wrap_revision_pair_reports_zero_cont
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
     assert_eq!(json["report"]["summary"]["content_changes"], 0);
@@ -1674,11 +1918,7 @@ fn externally_rendered_typst_japanese_case2_pagebreak_revision_pair_reports_zero
 
     let directory = TestDirectory::new();
     let report = directory.join("report.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let json = read_json(&report);
     assert_eq!(json["report"]["summary"]["content_changes"], 0);
@@ -1700,11 +1940,7 @@ fn externally_rendered_typst_japanese_case4_case5_revision_pair_reports_exact_in
 
     let directory = TestDirectory::new();
     let forward = directory.join("forward.json");
-    let output = run_default_engine(
-        &old_pdf,
-        &new_pdf,
-        &["--native-text-only", "-j", path_text(&forward), "-q"],
-    );
+    let output = run_text_only(&old_pdf, &new_pdf, &["-j", path_text(&forward), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let forward = read_json(&forward);
     let change = single_flow_change(&forward, "insertion");
@@ -1718,11 +1954,7 @@ fn externally_rendered_typst_japanese_case4_case5_revision_pair_reports_exact_in
     );
 
     let reverse = directory.join("reverse.json");
-    let output = run_default_engine(
-        &new_pdf,
-        &old_pdf,
-        &["--native-text-only", "-j", path_text(&reverse), "-q"],
-    );
+    let output = run_text_only(&new_pdf, &old_pdf, &["-j", path_text(&reverse), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let reverse = read_json(&reverse);
     let change = single_flow_change(&reverse, "deletion");
@@ -1830,6 +2062,7 @@ fn default_evidence_path_accepts_a_large_font_identity_table() {
 
 fn compare(old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pdfdelta"));
+    command.arg("flow");
     if extra_arguments
         .iter()
         .any(|arg| matches!(*arg, "--json" | "-j"))
@@ -1837,7 +2070,6 @@ fn compare(old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
         command.arg("--full-json");
     }
     command
-        .arg("--native-text-only")
         .arg(old)
         .arg(new)
         .args(extra_arguments)
@@ -1846,7 +2078,7 @@ fn compare(old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
 }
 
 #[test]
-fn default_contract_retains_image_evidence_without_claiming_complete_coverage() {
+fn all_channels_contract_retains_image_evidence_without_claiming_complete_coverage() {
     let directory = TestDirectory::new();
     let input = directory.join("image.pdf");
     let report = directory.join("document.json");
@@ -1903,6 +2135,7 @@ fn default_contract_retains_image_evidence_without_claiming_complete_coverage() 
         assert_eq!(text["new_inventory_complete"], false);
     }
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(["--channels", ALL_CHANNELS])
         .arg(&input)
         .arg(&input)
         .arg("--json")
@@ -2008,6 +2241,7 @@ fn default_contract_retains_image_evidence_without_claiming_complete_coverage() 
 
         // Equal dimensions and page counts cannot substitute for source identity.
         let mut child = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+            .args(["--channels", ALL_CHANNELS])
             .args(["render-page", "0", "1", "72", "72", "4294967295", "0"])
             .stdin(std::process::Stdio::piped())
             .stdout(std::process::Stdio::piped())
@@ -2424,14 +2658,14 @@ fn default_channels_no_detection_with_broken_forms_is_exit_three() {
 }
 
 #[test]
-fn default_channels_forms_only_change_still_exits_one() {
+fn all_channels_forms_only_change_still_exits_one() {
     let directory = TestDirectory::new();
     let old = directory.join("forms-only-old.pdf");
     let new = directory.join("forms-only-new.pdf");
     stored_fields_fixture(&old, &[("revenue", "100"), ("profit", "20")]);
     stored_fields_fixture(&new, &[("revenue", "120"), ("profit", "20")]);
     let report = directory.join("forms-only.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     // Identical text and no broken evidence: the forms value change is a
     // detected difference even though visual evidence stays unexamined.
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
@@ -2477,7 +2711,7 @@ fn flow_engine_non_text_channels_do_not_use_proof_text_as_exit_evidence() {
     stored_fields_fixture(&old, &[("revenue", "100")]);
     stored_fields_fixture(&new, &[("revenue", "120")]);
     let report = directory.join("forms-channel.json");
-    let output = run_flow_engine(
+    let output = run_default_engine(
         &old,
         &new,
         &[
@@ -2517,7 +2751,7 @@ fn flow_engine_without_text_does_not_report_a_proof_text_detection() {
     write_pdf(&old, &["Release 10 remains available"]);
     write_pdf(&new, &["Release 20 remains available"]);
     let report = directory.join("text-context.json");
-    let output = run_flow_engine(
+    let output = run_default_engine(
         &old,
         &new,
         &[
@@ -2565,16 +2799,14 @@ fn flow_color_always_styles_native_and_multi_channel_reports() {
         ],
     );
     for native in [true, false] {
-        let extra = if native {
-            vec!["--native-text-only"]
-        } else {
-            vec![]
+        let run = |extra: &[&str]| {
+            if native {
+                run_text_only(&old, &new, extra)
+            } else {
+                run_default_engine(&old, &new, extra)
+            }
         };
-        let always = run_default_engine(
-            &old,
-            &new,
-            &[extra.as_slice(), &["--color", "always"]].concat(),
-        );
+        let always = run(&["--color", "always"]);
         assert_eq!(always.status.code(), Some(1), "{}", stderr(&always));
         assert!(
             stdout(&always).contains("\u{1b}["),
@@ -2582,11 +2814,7 @@ fn flow_color_always_styles_native_and_multi_channel_reports() {
             stdout(&always)
         );
 
-        let never = run_default_engine(
-            &old,
-            &new,
-            &[extra.as_slice(), &["--color", "never"]].concat(),
-        );
+        let never = run(&["--color", "never"]);
         assert_eq!(never.status.code(), Some(1), "{}", stderr(&never));
         assert!(
             !stdout(&never).contains("\u{1b}["),
@@ -2594,7 +2822,7 @@ fn flow_color_always_styles_native_and_multi_channel_reports() {
             stdout(&never)
         );
 
-        let auto = run_default_engine(&old, &new, &extra);
+        let auto = run(&[]);
         assert_eq!(auto.status.code(), Some(1), "{}", stderr(&auto));
         assert!(
             !stdout(&auto).contains("\u{1b}["),
@@ -3017,6 +3245,7 @@ fn external_vertical_text_preserves_evidence_across_page_moves_and_edits() {
         let directory = TestDirectory::new();
         let destination = directory.join("report.json");
         let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+            .args(["--channels", ALL_CHANNELS])
             .arg(&old)
             .arg(fixtures.join(format!("{name}.pdf")))
             .arg("--json")
@@ -3084,6 +3313,7 @@ fn external_vertical_text_preserves_evidence_across_page_moves_and_edits() {
 /// relative output-path spellings can be exercised.
 fn compare_in(directory: &Path, old: &Path, new: &Path, extra_arguments: &[&str]) -> Output {
     let mut command = Command::new(env!("CARGO_BIN_EXE_pdfdelta"));
+    command.arg("flow");
     if extra_arguments
         .iter()
         .any(|arg| matches!(*arg, "--json" | "-j"))
@@ -3091,7 +3321,6 @@ fn compare_in(directory: &Path, old: &Path, new: &Path, extra_arguments: &[&str]
         command.arg("--full-json");
     }
     command
-        .arg("--native-text-only")
         .arg(old)
         .arg(new)
         .args(extra_arguments)
@@ -3474,14 +3703,21 @@ fn write_pdf_with_structure(path: &Path, lines: &[&str], structure_root: Option<
     document.save(path).expect("fixture PDF should serialize");
 }
 
-fn run_default_report(old: &Path, new: &Path, report: &Path) -> Output {
+fn run_all_channels(old: &Path, new: &Path, extra: &[&str]) -> Output {
+    let mut arguments = vec!["--channels", ALL_CHANNELS];
+    arguments.extend_from_slice(extra);
+    run_default_engine(old, new, &arguments)
+}
+
+fn run_all_channels_report(old: &Path, new: &Path, report: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(["--channels", ALL_CHANNELS])
         .arg(old)
         .arg(new)
         .arg("--json")
         .arg(report)
         .output()
-        .expect("default comparison CLI")
+        .expect("all-channel comparison CLI")
 }
 
 fn positioned_words(text: &str) -> String {
@@ -3579,18 +3815,18 @@ fn image_only_fixture(path: &Path, rgb: [u8; 3]) {
     pdf.save(path).expect("image-only fixture");
 }
 
-fn run_flow_engine(old: &Path, new: &Path, extra: &[&str]) -> Output {
+/// Runs the text-only comparison, `pdfdelta flow`.
+fn run_text_only(old: &Path, new: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--engine")
         .arg("flow")
         .arg(old)
         .arg(new)
         .args(extra)
         .output()
-        .expect("pdfdelta flow engine should run")
+        .expect("pdfdelta flow should run")
 }
 
-/// Runs the main command without `--engine` so the default selection is under test.
+/// Runs the main command with its default channels.
 fn run_default_engine(old: &Path, new: &Path, extra: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
         .arg(old)
@@ -3647,11 +3883,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     // Identical outlined content is complete: the paint inventory itself
     // certifies that the visible shapes did not change.
     let same_report = directory.join("outlined-same.json");
-    let output = run_default_engine(
-        &same,
-        &same,
-        &["--native-text-only", "-j", path_text(&same_report), "-q"],
-    );
+    let output = run_text_only(&same, &same, &["-j", path_text(&same_report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = read_json(&same_report);
     assert_eq!(report["report"]["engine"], "flow");
@@ -3663,11 +3895,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
 
     // Different outlines are unexamined text, not a silent "no change".
     let changed_report = directory.join("outlined-changed.json");
-    let output = run_default_engine(
-        &same,
-        &changed,
-        &["--native-text-only", "-j", path_text(&changed_report), "-q"],
-    );
+    let output = run_text_only(&same, &changed, &["-j", path_text(&changed_report), "-q"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&changed_report);
     assert_eq!(report["report"]["engine"], "flow");
@@ -3703,10 +3931,10 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
         append_content_stream(path, Stream::new(dictionary! {}, program.to_vec()));
     }
     let mixed_report = directory.join("mixed-outlined.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &mixed_old,
         &mixed_new,
-        &["--native-text-only", "-j", path_text(&mixed_report), "-q"],
+        &["-j", path_text(&mixed_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report = read_json(&mixed_report);
@@ -3720,15 +3948,10 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     write_pdf(&mixed_changed, &["Release 20 remains available"]);
     append_content_stream(&mixed_changed, Stream::new(dictionary! {}, other.to_vec()));
     let mixed_changed_report = directory.join("mixed-outlined-changed.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &mixed_old,
         &mixed_changed,
-        &[
-            "--native-text-only",
-            "-j",
-            path_text(&mixed_changed_report),
-            "-q",
-        ],
+        &["-j", path_text(&mixed_changed_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report = read_json(&mixed_changed_report);
@@ -3748,7 +3971,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
                 .as_str()
                 .is_some_and(|description| description.contains("non-text paint differs")))
     );
-    let text_output = run_default_engine(&mixed_old, &mixed_changed, &["--native-text-only"]);
+    let text_output = run_text_only(&mixed_old, &mixed_changed, &[]);
     assert_eq!(
         text_output.status.code(),
         Some(1),
@@ -3778,10 +4001,10 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
         ),
     );
     let broken_report = directory.join("mixed-broken.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &broken_old,
         &broken_new,
-        &["--native-text-only", "-j", path_text(&broken_report), "-q"],
+        &["-j", path_text(&broken_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&broken_report);
@@ -3813,22 +4036,13 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     outlined_fixture(&artifact_same, &artifact_program);
     outlined_fixture(&artifact_changed, &artifact_other);
     let artifact_report = directory.join("artifact-same.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &artifact_same,
         &artifact_same,
-        &[
-            "--native-text-only",
-            "-j",
-            path_text(&artifact_report),
-            "-q",
-        ],
+        &["-j", path_text(&artifact_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
-    let output = run_default_engine(
-        &artifact_same,
-        &artifact_changed,
-        &["--native-text-only", "-q"],
-    );
+    let output = run_text_only(&artifact_same, &artifact_changed, &["-q"]);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
 
     // The multi-channel text route and the standalone flow command see the
@@ -3868,7 +4082,7 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
         .arg("flow")
         .arg(&same)
         .arg(&changed)
-        .arg("--json")
+        .arg("--flow-json")
         .arg(&flow_report)
         .output()
         .expect("standalone flow command");
@@ -3901,25 +4115,20 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
     image_only_fixture(&image_same, [255, 0, 0]);
     image_only_fixture(&image_changed, [0, 0, 255]);
     let image_report = directory.join("image-same.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &image_same,
         &image_same,
-        &["--native-text-only", "-j", path_text(&image_report), "-q"],
+        &["-j", path_text(&image_report), "-q"],
     );
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let report = read_json(&image_report);
     assert_eq!(report["report"]["summary"]["comparison_complete"], true);
 
     let image_changed_report = directory.join("image-changed.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &image_same,
         &image_changed,
-        &[
-            "--native-text-only",
-            "-j",
-            path_text(&image_changed_report),
-            "-q",
-        ],
+        &["-j", path_text(&image_changed_report), "-q"],
     );
     // A changed image is a detected flow difference (the image token changed)
     // plus unexamined paint, so the exit policy selects exit 1 while keeping the
@@ -3948,14 +4157,14 @@ fn flow_paint_inventory_guards_outlined_text_and_images() {
 }
 
 #[test]
-fn default_channels_report_unexamined_visual_evidence_without_detected_change() {
+fn all_channels_report_unexamined_visual_evidence_without_detected_change() {
     let directory = TestDirectory::new();
     let old = directory.join("identical-old.pdf");
     let new = directory.join("identical-new.pdf");
     write_pdf(&old, &["A generic paragraph remains stable"]);
     write_pdf(&new, &["A generic paragraph remains stable"]);
     let report = directory.join("identical-default.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     // The native text channel is complete; the visual channel retains page
     // rasters without certifying renderer coverage, so the default channels
     // are unexamined rather than broken.
@@ -3983,7 +4192,7 @@ fn untagged_pair_reports_a_complete_empty_relation_inventory() {
     write_pdf(&old, &["A generic paragraph remains stable"]);
     write_pdf(&new, &["A generic paragraph remains stable"]);
 
-    let output = run_default_report(&old, &new, &report);
+    let output = run_all_channels_report(&old, &new, &report);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&report);
     assert_eq!(report["comparison"]["relation_inventory"], "complete_empty");
@@ -4028,7 +4237,7 @@ fn a_single_tagged_source_keeps_relations_unexamined() {
         })),
     );
 
-    let output = run_default_report(&old, &new, &report);
+    let output = run_all_channels_report(&old, &new, &report);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&report);
     assert!(report["comparison"].get("relation_inventory").is_none());
@@ -4065,7 +4274,7 @@ fn an_unreadable_structure_root_remains_broken_relation_evidence() {
         })),
     );
 
-    let output = run_default_report(&old, &new, &report);
+    let output = run_all_channels_report(&old, &new, &report);
     assert_eq!(output.status.code(), Some(3), "{}", stderr(&output));
     let report = read_json(&report);
     assert!(report["comparison"].get("relation_inventory").is_none());
@@ -4087,7 +4296,7 @@ fn tagged_structure_key_obligations_are_unexamined_not_broken() {
     assert!(old.exists() && new.exists(), "vendored fixture must exist");
     let directory = TestDirectory::new();
     let report = directory.join("tagged-default.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     // The Typst structure tree has no element IDs. The resulting key
     // obligation records missing membership, not examined-and-untrustworthy
     // evidence, so the line-wrap-only pair exits 3 as unexamined.
@@ -4123,7 +4332,7 @@ fn tagged_structure_key_obligations_do_not_block_a_text_detection() {
     assert!(old.exists() && new.exists(), "vendored fixture must exist");
     let directory = TestDirectory::new();
     let report = directory.join("tagged-replacement.json");
-    let output = run_default_engine(&old, &new, &["-j", path_text(&report), "-q"]);
+    let output = run_all_channels(&old, &new, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let report = read_json(&report);
     assert_eq!(report["exit_basis"], "detected_with_unexamined_evidence");
@@ -4151,11 +4360,7 @@ fn flow_engine_acceptance_cases() {
         &new,
         &["A detailed release note", "remains stable across lines"],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&wrap_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&wrap_report), "-q"]);
     assert_eq!(
         output.status.code(),
         Some(0),
@@ -4199,11 +4404,7 @@ fn flow_engine_acceptance_cases() {
         ],
         12,
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&page_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&page_report), "-q"]);
     assert_eq!(output.status.code(), Some(0), "{}", stderr(&output));
     let page = read_gzip_json(&page_report);
     assert_eq!(page["report"]["engine"], "flow");
@@ -4229,11 +4430,7 @@ fn flow_engine_acceptance_cases() {
             "Closing context",
         ],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let json = read_gzip_json(&report);
     let change = single_flow_change(&json, "replacement");
@@ -4260,11 +4457,7 @@ fn flow_engine_acceptance_cases() {
             "Closing paragraph remains stable",
         ],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&insert_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&insert_report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let insert = read_gzip_json(&insert_report);
     let change = single_flow_change(&insert, "insertion");
@@ -4292,11 +4485,7 @@ fn flow_engine_acceptance_cases() {
             "Closing paragraph remains stable",
         ],
     );
-    let output = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&delete_report), "-q"],
-    );
+    let output = run_text_only(&old, &new, &["-j", path_text(&delete_report), "-q"]);
     assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
     let delete = read_gzip_json(&delete_report);
     let change = single_flow_change(&delete, "deletion");
@@ -4330,7 +4519,7 @@ fn full_json_uses_flow_when_engine_is_omitted() {
     );
     let report = directory.join("full.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .arg("--native-text-only")
+        .arg("flow")
         .arg("--full-json")
         .arg("-j")
         .arg(&report)
@@ -4376,7 +4565,7 @@ fn flow_full_and_trace_on_line_wrap_acceptance_fixture() {
     let report = directory.join("acceptance-full.json.gz");
     let trace = directory.join("acceptance-full-trace.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["--native-text-only", "--full-json", "-j"])
+        .args(["flow", "--full-json", "-j"])
         .arg(&report)
         .arg("-q")
         .arg("--trace-json")
@@ -4411,21 +4600,11 @@ fn compact_json_is_a_flow_native_alias() {
     write_pdf(&new, &["A stable compact paragraph"]);
     let plain = directory.join("plain.json");
     let explicit = directory.join("explicit.json");
-    let first = run_default_engine(
+    let first = run_text_only(&old, &new, &["-j", path_text(&plain), "-q"]);
+    let second = run_text_only(
         &old,
         &new,
-        &["--native-text-only", "-j", path_text(&plain), "-q"],
-    );
-    let second = run_default_engine(
-        &old,
-        &new,
-        &[
-            "--native-text-only",
-            "--compact-json",
-            "-j",
-            path_text(&explicit),
-            "-q",
-        ],
+        &["--compact-json", "-j", path_text(&explicit), "-q"],
     );
     assert_eq!(first.status.code(), Some(0), "{}", stderr(&first));
     assert_eq!(second.status.code(), Some(0), "{}", stderr(&second));
@@ -4445,16 +4624,11 @@ fn flow_trace_reports_phases_without_changing_report_or_exit() {
     let plain = directory.join("plain.json");
     let traced = directory.join("traced.json");
     let trace = directory.join("trace.json");
-    let first = run_default_engine(
-        &old,
-        &new,
-        &["--native-text-only", "-j", path_text(&plain), "-q"],
-    );
-    let second = run_default_engine(
+    let first = run_text_only(&old, &new, &["-j", path_text(&plain), "-q"]);
+    let second = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-j",
             path_text(&traced),
             "-q",
@@ -4515,11 +4689,10 @@ fn flow_trace_reports_phases_without_changing_report_or_exit() {
     assert_eq!(channel["status"], "skipped");
     assert_eq!(channel["skip_reason"], "text_only");
 
-    let repeated = run_default_engine(
+    let repeated = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-j",
             path_text(&traced),
             "-q",
@@ -4545,7 +4718,7 @@ fn flow_trace_records_failure_and_skipped_phases() {
     let report = directory.join("trace-failure.json.gz");
     let trace = directory.join("trace-failure-trace.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["--native-text-only", "-q", "-j"])
+        .args(["flow", "-q", "-j"])
         .arg(&report)
         .arg("--trace-json")
         .arg(&trace)
@@ -4580,11 +4753,10 @@ fn flow_trace_reports_an_unsupported_input_from_the_error_class() {
     write_pdf(&new, &["A paragraph without a secret"]);
     let report = directory.join("trace-unsupported.json");
     let trace = directory.join("trace-unsupported-trace.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-q",
             "-j",
             path_text(&report),
@@ -4614,11 +4786,10 @@ fn flow_trace_reports_unresolved_extraction_from_the_issue_kind() {
     image_only_fixture(&new, [255, 0, 0]);
     let report = directory.join("trace-image.json");
     let trace = directory.join("trace-image-trace.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-q",
             "-j",
             path_text(&report),
@@ -4654,11 +4825,10 @@ fn flow_trace_reports_a_limit_exceeded_for_oversized_input() {
     write_pdf(&new, &["A paragraph within the input limit"]);
     let report = directory.join("trace-oversized.json");
     let trace = directory.join("trace-oversized-trace.json");
-    let output = run_default_engine(
+    let output = run_text_only(
         &old,
         &new,
         &[
-            "--native-text-only",
             "-q",
             "-j",
             path_text(&report),
@@ -4909,7 +5079,7 @@ fn full_flow_report_accounts_for_every_visible_glyph() {
     write_pdf(&new, &["A full report paragraph"]);
     let report = directory.join("full.json.gz");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-        .args(["--native-text-only", "--full-json", "-j"])
+        .args(["flow", "--full-json", "-j"])
         .arg(&report)
         .arg("-q")
         .arg(&old)
@@ -4990,41 +5160,24 @@ fn flow_engine_supports_report_destinations_and_quiet() {
             "Closing context",
         ],
     );
-    for (label, extra, flow) in [
-        ("flow", vec!["--engine", "flow"], true),
-        ("default", Vec::new(), true),
-    ] {
-        let text = directory.join(&format!("{label}.txt"));
-        let report = directory.join(&format!("{label}.json.gz"));
-        let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
-            .arg("--native-text-only")
-            .args(extra)
-            .arg(&old)
-            .arg(&new)
-            .args(["-q", "-o", path_text(&text), "-j", path_text(&report)])
-            .output()
-            .expect("native comparison");
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{label}: {}",
-            stderr(&output)
-        );
-        assert!(output.stdout.is_empty(), "{label} quiet stdout");
-        assert_eq!(
-            fs::read_to_string(&text)
-                .expect("text report")
-                .contains("flow summary"),
-            flow,
-            "{label} text report"
-        );
-        assert!(report.is_file(), "{label} JSON report");
-        let json = read_gzip_json(&report);
-        assert_eq!(
-            json["report"].get("engine").and_then(Value::as_str),
-            flow.then_some("flow")
-        );
-    }
+    let text = directory.join("default.txt");
+    let report = directory.join("default.json.gz");
+    let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .arg("flow")
+        .arg(&old)
+        .arg(&new)
+        .args(["-q", "-o", path_text(&text), "-j", path_text(&report)])
+        .output()
+        .expect("native comparison");
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    assert!(output.stdout.is_empty(), "quiet stdout");
+    assert!(
+        fs::read_to_string(&text)
+            .expect("text report")
+            .contains("flow summary")
+    );
+    let json = read_gzip_json(&report);
+    assert_eq!(json["report"]["engine"], "flow");
 }
 
 #[test]
@@ -5048,37 +5201,25 @@ fn flow_engine_channels_text_uses_flow_and_keeps_channel_report() {
             "Closing context",
         ],
     );
-    for (label, explicit) in [("flow", true), ("default", false)] {
-        let report = directory.join(&format!("channels-{label}.json"));
-        let arguments = ["--channels", "text", "-j", path_text(&report), "-q"];
-        let output = if explicit {
-            run_flow_engine(&old, &new, &arguments)
-        } else {
-            run_default_engine(&old, &new, &arguments)
-        };
-        assert_eq!(
-            output.status.code(),
-            Some(1),
-            "{label}: {}",
-            stderr(&output)
-        );
-        let json = read_json(&report);
-        assert_eq!(json["engine"], "flow", "{label}");
-        assert_eq!(json["comparison_complete"], true, "{label}");
-        assert_eq!(json["flow_text"]["complete"], true, "{label}");
-        assert_eq!(
-            json["flow_text"]["summary"]["content_changes"], 1,
-            "{label}"
-        );
-        assert!(
-            json["coverage"]
-                .as_array()
-                .expect("coverage")
-                .iter()
-                .any(|coverage| coverage["channel"] == "text" && coverage["complete"] == true),
-            "{label}"
-        );
-    }
+    let report = directory.join("channels.json");
+    let output = run_default_engine(
+        &old,
+        &new,
+        &["--channels", "text", "-j", path_text(&report), "-q"],
+    );
+    assert_eq!(output.status.code(), Some(1), "{}", stderr(&output));
+    let json = read_json(&report);
+    assert_eq!(json["engine"], "flow");
+    assert_eq!(json["comparison_complete"], true);
+    assert_eq!(json["flow_text"]["complete"], true);
+    assert_eq!(json["flow_text"]["summary"]["content_changes"], 1);
+    assert!(
+        json["coverage"]
+            .as_array()
+            .expect("coverage")
+            .iter()
+            .any(|coverage| coverage["channel"] == "text" && coverage["complete"] == true),
+    );
 }
 
 /// Replaces text inside a fixture's single content stream.
@@ -5227,7 +5368,7 @@ fn flow_engine_publishes_review_bundles_without_changing_the_exit() {
     write_pdf(&new, &["A generic paragraph remains stable"]);
     let agent = directory.join("agent-review");
     let html = directory.join("html-review");
-    let agent_output = run_flow_engine(
+    let agent_output = run_default_engine(
         &old,
         &new,
         &[
@@ -5238,7 +5379,7 @@ fn flow_engine_publishes_review_bundles_without_changing_the_exit() {
             "-q",
         ],
     );
-    let html_output = run_flow_engine(
+    let html_output = run_default_engine(
         &old,
         &new,
         &["--channels", "text", "--review", path_text(&html), "-q"],

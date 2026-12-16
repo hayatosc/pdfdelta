@@ -41,6 +41,8 @@ one TSV row per pair plus corpus totals. It also measures
 The main report is small and is read with ``json.load`` after a compressed-size
 check; token texts live in ``*.{old,new}-tokens.jsonl[.gz]`` sidecars and are
 read line by line, so no report ever has to be held in memory whole.
+``--ngrams`` needs a report written with ``--geometry`` and streams it with
+``ijson`` (add ``--with ijson`` to the command below).
 
 Usage:
     uv run --no-project --with pymupdf python -I flow_eval.py \
@@ -214,10 +216,29 @@ def read_tokens(report: pathlib.Path, side: str) -> list[str]:
         return [json.loads(line) for line in stream]
 
 
-def load_geometry(report: pathlib.Path, side: str) -> list[dict] | None:
-    """Read geometry only for diagnostic n-gram runs, ignoring report size."""
-    data = read_report(report, limit=False)
-    return data.get(f"{side}_geometry")
+def _stream_items(report: pathlib.Path, prefix: str):
+    """Yield the items of one top-level report array without loading the rest.
+
+    Geometry makes a report large, so the n-gram diagnostic streams it with
+    ijson (a ``native-panel-requirements.txt`` dependency) instead of
+    ``json.load``; the main evaluation never needs it.
+    """
+    import ijson
+
+    with gzip.open(report, "rb") as stream:
+        yield from ijson.items(stream, f"{prefix}.item", use_float=True)
+
+
+def stream_changes(report: pathlib.Path) -> list[dict]:
+    return list(_stream_items(report, "changes"))
+
+
+def load_geometry(report: pathlib.Path, side: str) -> list[tuple[int, list | None]]:
+    """Stream one side's ``(page, bounds)`` per token for diagnostic runs."""
+    return [
+        (item["page"], item.get("bounds"))
+        for item in _stream_items(report, f"{side}_geometry")
+    ]
 
 
 def load_bag(path: pathlib.Path) -> dict[str, dict]:
@@ -291,7 +312,7 @@ def run_pair(
                 "flow",
                 str(old),
                 str(new),
-                "--json",
+                "--flow-json",
                 str(report),
                 "--tokens",
             ],
@@ -339,13 +360,29 @@ def _next_non_numeric(tokens: list[str], index: int) -> str:
     return ""
 
 
+# Change kinds whose spans keep their text (the report spells kinds with
+# hyphens); they are not content changes.
+TEXT_PRESERVING_KINDS = frozenset({"layout-only", "reading-order"})
+
+
 def change_ranges(changes: list[dict], side: str) -> list[tuple[int, int, str]]:
     key = "old" if side == "old" else "new"
     return [
         (change[key][0], change[key][1], change["kind"])
         for change in changes
-        if change["kind"] != "layout_only" and change[key][0] != change[key][1]
+        if change["kind"] not in TEXT_PRESERVING_KINDS
+        and change[key][0] != change[key][1]
     ]
+
+
+def kind_totals(changes: list[dict]) -> collections.Counter:
+    """Token counts per change kind and side, keyed like ``layout_only_old``."""
+    totals = collections.Counter()
+    for change in changes:
+        kind = change["kind"].replace("-", "_")
+        totals[f"{kind}_old"] += change["old"][1] - change["old"][0]
+        totals[f"{kind}_new"] += change["new"][1] - change["new"][0]
+    return totals
 
 
 def covered_fraction(indices: list[int], changes: list[dict], side: str) -> float:
@@ -370,6 +407,14 @@ def scan_side(
 ) -> dict:
     tokens = read_tokens(report, side)
     geometry = load_geometry(report, side) if with_geometry else None
+    if geometry is not None and len(geometry) != len(tokens):
+        # A report written without --geometry has no positions; scoring it
+        # would print zero changed tokens instead of failing.
+        raise ValueError(
+            f"{report} has {len(geometry)} {side} geometry records for "
+            f"{len(tokens)} tokens; rerun the pair with "
+            "`pdfdelta flow OLD NEW --flow-json REPORT --tokens --geometry`"
+        )
     kind_for_index = [None] * len(tokens)
     for start, end, kind in change_ranges(changes, side):
         if side == "old" and kind not in {"delete", "replace"}:
@@ -386,10 +431,9 @@ def scan_side(
         for index, text in enumerate(tokens):
             if kind_for_index[index] is None:
                 continue
-            item = geometry[index]
-            bounds = item.get("bounds")
+            page, bounds = geometry[index]
             relative_y = (bounds[1] + bounds[3]) / 2 if bounds else 0.0
-            changed_records.append((text, item["page"], relative_y))
+            changed_records.append((text, page, relative_y))
     move_key = "old" if side == "old" else "new"
     prev: dict[int, str | None] = {}
     next_: dict[int, str | None] = {}
@@ -798,10 +842,7 @@ def evaluate(
     changes = data["changes"]
     furniture = data.get("furniture", {})
     moves = [change for change in changes if change["kind"] == "move"]
-    totals = collections.Counter()
-    for change in changes:
-        totals[f"{change['kind']}_old"] += change["old"][1] - change["old"][0]
-        totals[f"{change['kind']}_new"] += change["new"][1] - change["new"][0]
+    totals = kind_totals(changes)
     old_scan = scan_side(
         report, "old", changes, expected, furniture_sequences(furniture, "old")
     )
@@ -1011,8 +1052,7 @@ COLUMNS = [
 
 
 def dump_ngrams(pair: str, report: pathlib.Path, top: int) -> None:
-    data = read_report(report, limit=False)
-    changes = data["changes"]
+    changes = stream_changes(report)
     old_scan = scan_side(report, "old", changes, [], with_geometry=True)
     new_scan = scan_side(report, "new", changes, [])
     cancellable = old_scan["changed"] & new_scan["changed"]

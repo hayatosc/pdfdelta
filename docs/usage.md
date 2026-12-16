@@ -37,9 +37,7 @@ pdfdelta old.pdf new.pdf --color always        # force ANSI color
 
 | Option | Description |
 | --- | --- |
-| `--channels <LIST>` | Channels to compare: `text`, `visual`, `forms`, `relations`, `presentation`. Default: `text,visual,forms,relations`. |
-| `--engine <ENGINE>` | Text-diff engine for the main command. `flow` is the only engine and is the default; it is accepted for compatibility and is a no-op. `proof` was removed and exits `2` with a message naming the flow replacements. |
-| `--native-text-only` | Use the native-glyph text pipeline with compact JSON by default; `--full-json` selects the flow full report. Cannot be combined with `--channels` or `--review`. |
+| `--channels <LIST>` | Channels to compare: `text`, `visual`, `forms`, `relations`, `presentation`. Default: `text,forms`. |
 | `-o, --output <PATH>` | Write the human-readable report to a new file instead of stdout. |
 | `-j, --json <PATH>` | Write the JSON report to a new file; a `.gz` suffix produces gzip. |
 | `--trace-json <PATH>` | Write a phase-by-phase diagnostic flow trace. |
@@ -52,11 +50,9 @@ pdfdelta old.pdf new.pdf --color always        # force ANSI color
 | `--extraction-cache-dir <DIR>` | Reuse cached glyph extraction results. |
 | `--old-password-file`, `--new-password-file` | Read a side's password from a file. |
 | `--old-font-identity`, `--new-font-identity` | Assert an external font identity as `BASE_FONT=IDENTITY`. |
-| `-s, --strict` | Accepted for compatibility; it does not change the comparison. |
 
-`--compact-json` is an explicit alias for the default compact flow native
-report. `--full-json` selects the flow full report with per-token source
-provenance. Both require `--native-text-only` and `--json`.
+The text-only comparison is the `flow` subcommand below; the main command
+compares the selected channels.
 
 All file outputs (`-o`, `-j`, `--trace-json`, `--review`, `--agent-review`)
 refuse to replace an existing path. Reports are published atomically, which
@@ -66,22 +62,33 @@ filesystems the command exits `2` without publishing.
 ## Flow diff
 
 ```text
-pdfdelta flow <OLD_PDF> <NEW_PDF> [--json <PATH>] [--tokens] [--geometry] [--limit-scale <FACTOR>]
+pdfdelta flow [OPTIONS] <OLD_PDF> <NEW_PDF>
 ```
 
 `flow` compares the two documents as one token stream reconstructed from their
 layout blocks. It ignores line-wrap and page-break changes, and reports a single
 script of `replace`, `insert`, `delete`, `move`, `reading-order`, and
 `layout-only` changes. Use
-it when reviewing reflowed prose. The main command uses the same engine for its
-text channel; the standalone command exposes the token-level report directly. The global `--color` option styles this report with the same
-conventions as the main flow text output.
+it when reviewing reflowed prose. This is the one text-only comparison: the
+main command uses the same engine for its text channel, and `flow` compares
+extracted text alone. Either input may be `-`. The global `--color` option
+styles the report.
+
+**Migration:** Replace the removed `--native-text-only` flag with `pdfdelta flow`.
+`flow --json` now writes the native report. For the token-level `pdfdelta-flow/1`
+report, switch to `--flow-json`. The `--engine` and `--strict` options were removed.
 
 | Option | Description |
 | --- | --- |
-| `--json <PATH>` | Write the `pdfdelta-flow/1` JSON report; a `.gz` suffix produces gzip. |
-| `--tokens` | Also write token text to JSON Lines sidecars (`PATH.old-tokens.jsonl[.gz]`, `PATH.new-tokens.jsonl[.gz]`). |
-| `--geometry` | Include per-token page and bounding box in the JSON report. |
+| `-j, --json <PATH>` | Write the native text JSON report (compact by default); a `.gz` suffix produces gzip. |
+| `--compact-json` | Requires `--json`. Explicitly select the default compact report. |
+| `--full-json` | Requires `--json`. Write the full report with per-token source provenance. |
+| `--flow-json <PATH>` | Write the token-level `pdfdelta-flow/1` diagnostic report; a `.gz` suffix produces gzip. |
+| `--tokens` | Requires `--flow-json`. Also write token text to JSON Lines sidecars (`PATH.old-tokens.jsonl`, `PATH.new-tokens.jsonl`); for a `PATH` ending in `.gz`, the `.gz` moves to the end of each sidecar name (`r.json.gz` gives `r.json.old-tokens.jsonl.gz`). |
+| `--geometry` | Requires `--flow-json`. Include per-token page and bounding box in that report. |
+| `-o, --output <PATH>`, `-q, --quiet`, `--trace-json <PATH>` | As for the main command. |
+| `--agent-review <DIR>`, `--agent-case-budget <CASES>` | Write an agent review bundle, as for the main command. |
+| `--extraction-cache-dir <DIR>`, `--old-password-file`, `--new-password-file`, `--old-font-identity`, `--new-font-identity` | As for the main command. |
 | `--limit-scale <FACTOR>` | Scale extraction count limits and image worker CPU/wall budgets by a factor of at least 1. Parser limits and layout thresholds are unchanged. |
 
 Text output opens with a `flow summary` block: old and new token totals, equal
@@ -111,7 +118,7 @@ The confidence, ambiguity, and `formatting_only` fields are additive within
 `flow` JSON keeps `reason` as the first reason and adds the `reasons` list, so
 the schema string remains compatible.
 
-`--json` contains the same summary, per-change token ranges and pages,
+`--flow-json` contains the same summary, per-change token ranges and pages,
 `touches_incomplete_page`, `touches_order_uncertain_page`,
 `touches_glyph_name_identity_page`, each change's `confidence`
 (`high`, `medium`, or `low`) and `ambiguity` reasons (`coarse_span`,
@@ -214,12 +221,17 @@ Limits: the script is token-level, so words are separated at spaces and
 punctuation, and one CJK scalar is one token. Extraction budgets default to
 the shared parser limits; `--limit-scale` raises the count limits and worker
 CPU/wall budgets for a document that legitimately needs more (the 3,100-page PostgreSQL manual needs
-scale 2). Above factor 1, each side is extracted and reconstructed in a child
-process and its candidate streams are cached in a private per-run directory
-(mode `0700`), so the second side's extraction does not overlap the first
-side's normalization buffers. The cache is a versioned binary format with
-token counts, lengths, and an FNV-1a checksum; the parent validates all of them
-before use. The directory is removed on success, on an error return, and when
+scale 2). Above factor 1, a run without a password file, external font
+identities, a review bundle, `--trace-json`, or `--extraction-cache-dir`
+extracts and reconstructs each side in a child process and caches its candidate
+streams in a private per-run directory (mode `0700`), so the second side's
+extraction does not overlap the first side's normalization buffers. When that
+path is not taken, or when either side carries image, extraction-issue, or
+glyph-name evidence that the compact cache does not represent, both sides are
+prepared in process: on separate threads while the page-count estimate is
+below the 3.4 GB flow budget, and one after the other above it. The cache is a
+versioned binary format with token counts, lengths, and an FNV-1a checksum;
+the parent validates all of them before use. The directory is removed on success, on an error return, and when
 the child fails. A child that exits non-zero or is killed aborts the command
 with exit `2` and never publishes a partial report. Flow comparisons reuse freed
 per-thread allocations through the bundled allocator (see the note below), so a
@@ -238,22 +250,17 @@ channel coverage for a complete evidence claim.
 
 ```bash
 pdfdelta flow old.pdf new.pdf
-pdfdelta flow old.pdf new.pdf --json flow.json.gz --tokens
-pdfdelta flow old.pdf new.pdf --geometry --json flow.json
-pdfdelta flow old.pdf new.pdf --limit-scale 2 --json flow.json.gz
+pdfdelta flow old.pdf new.pdf -q -j report.json.gz
+pdfdelta flow old.pdf new.pdf --flow-json flow.json.gz --tokens
+pdfdelta flow old.pdf new.pdf --geometry --flow-json flow.json
+pdfdelta flow old.pdf new.pdf --limit-scale 2 --flow-json flow.json.gz
 ```
 
 ## Engine compatibility
 
 There is one text engine: the token-stream flow engine. It supplies the text
 channel; visual, forms, relations, and presentation keep their existing
-implementations. `--engine flow` is accepted for compatibility and is a no-op,
-because flow is already the default.
-
-`--engine proof` was removed. The option is still parsed only so the process
-can reject it with exit `2` and a stable message naming the flow replacements
-(`--trace-json`, `--compact-json`, `--full-json`, `--review`, `--agent-review`,
-and the standalone `pdfdelta flow` report). No output is written.
+implementations.
 
 Reports carry `"engine": "flow"` (inside the native compact envelope and in
 the multi-channel report) whenever flow runs, including a run whose selected
@@ -264,8 +271,8 @@ with `pdfdelta review list/show/render/import`.
 
 `pdfdelta OLD.pdf NEW.pdf` keeps the multi-channel report and supplies its
 **text channel** from the flow engine. Non-text channels keep their current
-implementations. `--native-text-only` keeps the compact native schema-13
-envelope and writes the flow text result there instead.
+implementations. `pdfdelta flow` writes the flow text result to the compact
+native schema-13 envelope instead.
 
 | flow change | existing report field |
 | --- | --- |
@@ -315,10 +322,12 @@ search. Stored form-field text still produces `text_mask` for the changed local
 value pair.
 
 `--review` and `--agent-review` project flow's own token evidence.
-`--trace-json`, `--compact-json`, and `--full-json` are flow capabilities.
-`-o`, `-j` (including `.gz`), `-q`, `--color`, `-s`, `--limit-scale`, password
-files, font identities, `--extraction-cache-dir`, `--channels`, and
-`--native-text-only` are supported. `--color always` styles the report with
+`--trace-json` is a flow capability; `--compact-json` and `--full-json`
+belong to `pdfdelta flow`.
+`-o`, `-j` (including `.gz`), `-q`, `--color`, `--limit-scale`, password
+files, font identities, `--extraction-cache-dir`, and `--channels` are
+supported; `pdfdelta flow` takes the same options except `--channels` and
+`--review`. `--color always` styles the report with
 its ANSI conventions, `--color never` disables them, and the default `auto`
 styles only a terminal.
 
@@ -359,6 +368,7 @@ comparison does not spend correspondence budgets on unrelated body text.
 
 ```bash
 pdfdelta old.pdf new.pdf --channels text          # text only
+pdfdelta old.pdf new.pdf --channels text,forms,visual,relations  # every channel
 pdfdelta old.pdf new.pdf --channels text,visual   # text and image changes
 pdfdelta old.pdf new.pdf --channels visual        # image changes only
 ```
@@ -401,18 +411,16 @@ even when the comparison is incomplete. Check `exit_basis` and
 when a detected difference coexists with incomplete evidence, naming the
 detecting channel when it is not text.
 
-Exit `0` requires every selected channel to be complete. With the default
-channels that is not reachable yet for a document with pages: rendered page
-rasters are retained for review but not compared, so each rendered page leaves
-the visual inventory incomplete, and native relation endpoints and semantic
-relationships are not established for a tagged document, so the relations
-channel stays unexamined (pairs where both inputs prove no relation source have
-a complete empty relations inventory). An identical or purely reflowed document
-with pages therefore exits `3` with
-`exit_basis: "unexamined_evidence"`, not `0`. Select the channels whose
-verdict you need: `--channels text` and `--native-text-only` exit `0` when the
-text evidence is complete and unchanged, and `--channels text,forms` adds the
-saved-field verdict without the visual and relation gaps.
+Exit `0` requires every selected channel to be complete. The default channels,
+`text,forms`, can be: an identical or purely reflowed document exits `0`. The
+`visual` and `relations` channels are opt-in. Rendered page rasters are retained
+for review but not compared, so each rendered page leaves the visual inventory
+incomplete. Native relation
+endpoints and semantic relationships are not established for a tagged
+document, so the relations channel stays unexamined (pairs where both inputs
+prove no relation source have a complete empty relations inventory). If a
+selected channel leaves evidence unexamined, an unchanged document exits `3` with
+`exit_basis: "unexamined_evidence"`, not `0`.
 
 In the channel pipeline, only established (typed) changes select exit `1`.
 Inferred changes, which depend on an interpretation such as a reconstructed
@@ -428,12 +436,13 @@ In CI, `pdfdelta -q old.pdf new.pdf` gives an exit-status-only check.
 
 The default channel report lists typed and inferred change counts, per-channel
 coverage (discovered versus compared source references on each side), and every
-unresolved region with its reason. Flow text changes are listed in
-`flow_text.changes`, in the HTML review, and in the `--native-text-only` text
-report. Long values and entry counts are bounded with
-explicit truncation markers.
+unresolved region of a selected channel with its reason. After the
+`Text channel (flow)` line it lists the flow text changes in the same numbered
+form as `pdfdelta flow` (the JSON report has them in
+`flow_text.changes`). Long values and entry counts are bounded with explicit
+truncation markers.
 
-With `--native-text-only`, the report is the flow summary followed by one
+With `pdfdelta flow`, the report is the flow summary followed by one
 numbered entry per detected change:
 
 ```text
@@ -464,8 +473,8 @@ markers.
 ### JSON report
 
 `-j PATH` writes a typed JSON report that is independent of presentation
-options. The default channel pipeline writes report version 3; the
-`--native-text-only` flow pipeline defaults to the compact flow envelope
+options. The default channel pipeline writes report version 3;
+`pdfdelta flow` defaults to the compact flow envelope
 described below. Add `--full-json` for the flow full report with per-token
 source provenance.
 
@@ -501,13 +510,13 @@ comparison, not full visual or text coverage.
 For benchmark captures and diagnostic review, emit compact JSON directly:
 
 ```bash
-pdfdelta old.pdf new.pdf --native-text-only -q -j report.json.gz
+pdfdelta flow old.pdf new.pdf -q -j report.json.gz
 ```
 
 Flow native JSON output defaults to compact. `--compact-json` is an explicit
 alias for that default and produces byte-identical output. Use `--full-json` to
-add per-token source provenance (the flow full report). Both flags require
-`--native-text-only` and `--json` and cannot be combined. The default writes a
+add per-token source provenance (the flow full report). Both flags belong to
+`pdfdelta flow`, require `--json`, and cannot be combined. The default writes a
 `pdfdelta-native-compact` envelope with `artifact_version: 3`,
 `source_schema_version: 13`, and the native semantic report under `report`.
 Comparison, exit status, and full text are unchanged.
@@ -528,7 +537,7 @@ version-2/schema-11 flow artifacts and the historical version-1 proof-era
 
 ### Flow full report
 
-`--native-text-only --full-json -j report.json.gz` writes the
+`pdfdelta flow --full-json -j report.json.gz` writes the
 `pdfdelta-native-full` envelope (`artifact_version: 2`, source schema 13). The
 `report` object is the compact flow report plus:
 
@@ -555,8 +564,8 @@ in-memory full report. Full reports are still much larger than compact reports:
 the largest ten pairs of the 64-pair native panel produced 609.7 MB of gzip in
 total. The temporary side cache is about the size of the `token_sources` records
 and is removed when the comparison ends. Capture with a stated output budget and
-delete captures when they are no longer needed. `--full-json` requires
-`--native-text-only` and `--json`.
+delete captures when they are no longer needed. `--full-json` belongs to
+`pdfdelta flow` and requires `--json`.
 
 ### Diagnostic trace
 
@@ -634,7 +643,7 @@ The destination must not exist. Output is bounded to 512 MiB, 1,024 page
 previews, and 20 million source-location work units; a failure may leave an
 incomplete directory without `index.html`. Review output never changes the
 comparison result or exit code. It remains unavailable with
-`--native-text-only`, because the HTML bundle publishes page previews and the
+`pdfdelta flow`, because the HTML bundle publishes page previews and the
 shared evidence store, which the native flow adapter does not retain; use
 `--agent-review` for a native flow bundle.
 
@@ -651,11 +660,11 @@ pdfdelta review import review-run --decisions answers.json --output assessed.jso
 An agent review bundle turns each unresolved decision into a case packet that a
 calling agent can read back in bounded pieces. Every response is complete JSON
 inside the requested byte budget; records that do not fit are reached through a
-cursor. `review import` validates external answers and stores them separately
-from the engine's result. Exporting a bundle changes no comparison field,
+cursor. `review import` validates external answers (a regular file of at most
+64 MiB) and stores them separately from the engine's result. Exporting a bundle changes no comparison field,
 coverage count, or exit status.
 
-`--agent-review` works with the default channels and with `--native-text-only`,
+`--agent-review` works with the default channels and with `pdfdelta flow`,
 but not together with `--review`. It publishes flow evidence; existing proof
 bundles remain queryable. A path whose first component is literally `review`
 must be written as `./review`. The full contract is in
@@ -711,9 +720,11 @@ limits, and retained-raster budgets are unchanged.
 pdfdelta old.pdf new.pdf --limit-scale 16
 ```
 
-Page rasters are review context, never compared evidence: no report field
-depends on their pixels. A comparison that does not request a review bundle and
-whose inputs have no form widgets therefore does not rasterize pages at all.
+Page rasters are review context for the visual channel, never compared
+evidence there. Their only analytical consumer is the forms channel, whose
+widget appearance crops sample page pixels. A comparison that does not request
+a review bundle and whose inputs have no form widgets therefore does not
+rasterize pages at all.
 The visual channel then stays unexamined and every page records
 `page pixels were not rendered because no requested output compares page
 rasters`, instead of claiming a render. A document with form widgets, or a run
@@ -743,7 +754,7 @@ content, exit codes, or limits. Use it to find the slow stage of one comparison:
 PDFDELTA_TIMINGS=1 pdfdelta old.pdf new.pdf -j report.json -o report.txt
 ```
 
-Builds for Linux and non-macOS Unix targets use the bundled mimalloc allocator,
+Builds for every target except macOS use the bundled mimalloc allocator,
 which recycles short-lived per-glyph and per-token blocks across threads without
 per-arena contention. macOS keeps a counting allocator because that platform
 does not enforce the worker address-space ceiling.

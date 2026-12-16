@@ -60,6 +60,12 @@ const FLOW_ADDRESS_SPACE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 /// Wall-clock safety stop for the flow part: five times its CPU budget, so the
 /// deterministic CPU budget still expires first at a low CPU quota.
 const FLOW_TIMEOUT: Duration = Duration::from_secs(5 * FLOW_CPU_SECONDS);
+/// Ceilings a worker that builds flow candidates raises its limits to once its
+/// native acquisition is complete.
+const FLOW_LIMITS: crate::render::LaterLimits = crate::render::LaterLimits {
+    cpu_seconds: NATIVE_CPU_SECONDS + FLOW_CPU_SECONDS,
+    address_space: NATIVE_ADDRESS_SPACE_BYTES + FLOW_ADDRESS_SPACE_BYTES,
+};
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -468,7 +474,9 @@ fn invoke(
         // A worker that also builds flow candidates can die in that optional
         // phase after its native evidence was complete. The native evidence
         // must not depend on the flow build, so it is acquired again alone;
-        // the flow side is then prepared by the caller.
+        // the flow side is then prepared by the caller. A worker that died in
+        // its native phase was still under the native soft limits, so the
+        // retry fails the same way within the same budget.
         Err(_) if request.flow.is_some() => {
             let native_only = Request {
                 job: request.job,
@@ -594,7 +602,7 @@ pub fn worker() -> Result<(), u8> {
     }
     // The job is known only after the bounded header, and the limits must be
     // installed before any untrusted body byte is read.
-    install_limits(request.flow.is_some())?;
+    install_limits(request.flow.is_some(), NATIVE_CPU_SECONDS)?;
     let mut bytes = Vec::new();
     let limit = ParseLimits::default().max_input_bytes;
     input
@@ -619,27 +627,36 @@ pub fn worker() -> Result<(), u8> {
 /// Installs this worker's limits for its job.
 ///
 /// A flow candidate build is allowed the flow CPU and address-space budgets on
-/// top of the native acquisition budgets: the native budget is then enforced at
-/// its own checkpoint inside the worker, and the process limits bound the sum.
-fn install_limits(flow: bool) -> Result<(), u8> {
-    let (cpu_seconds, address_space) = if flow {
-        (
-            NATIVE_CPU_SECONDS + FLOW_CPU_SECONDS,
-            Some(NATIVE_ADDRESS_SPACE_BYTES + FLOW_ADDRESS_SPACE_BYTES),
-        )
+/// top of the native acquisition budgets. Until the native acquisition is
+/// complete the native budgets are the soft limits, so a native acquisition
+/// that overruns them ends exactly as in a native-only worker; [`attach_flow`]
+/// raises them to [`FLOW_LIMITS`], which the hard limits bound.
+fn install_limits(flow: bool, native_cpu_seconds: u64) -> Result<(), u8> {
+    // Equal CPU limits on Linux deliver SIGKILL instead of SIGXCPU. Keep
+    // the native-only retry's soft budget unchanged and leave one second
+    // before the hard stop so the parent can identify CPU exhaustion.
+    let ceiling = if flow {
+        FLOW_LIMITS
     } else {
-        (NATIVE_CPU_SECONDS, None)
+        crate::render::LaterLimits {
+            cpu_seconds: native_cpu_seconds.saturating_add(1),
+            address_space: NATIVE_ADDRESS_SPACE_BYTES,
+        }
     };
-    crate::render::restrict_process_with(cpu_seconds, NATIVE_ADDRESS_SPACE_BYTES, address_space)
-        .map_err(u8::from)
+    crate::render::restrict_process_with(
+        native_cpu_seconds,
+        NATIVE_ADDRESS_SPACE_BYTES,
+        Some(ceiling),
+    )
+    .map_err(u8::from)
 }
 
 /// Builds the requested flow candidates from an acquisition that is already
 /// complete.
 ///
-/// The native acquisition keeps its own CPU budget: the checkpoint here is the
-/// same measurement the process limit makes in a native-only worker, and it
-/// reports the same failure class. A candidate build that fails for any other
+/// The native acquisition keeps its own CPU budget: the soft CPU limit already
+/// stopped an overrunning acquisition, and the checkpoint here repeats that
+/// measurement before the limit is raised, reporting the same failure class. A candidate build that fails for any other
 /// reason leaves the evidence response intact; the parent then prepares the
 /// side itself, which is what it does today.
 fn attach_flow(
@@ -664,26 +681,25 @@ fn attach_flow(
         .copied()
         .map(PageRef)
         .collect::<Vec<_>>();
-    // The native evidence is complete, so the flow part may use the ceiling the
-    // process installed for it.
-    let outcome =
-        crate::render::raise_address_space(NATIVE_ADDRESS_SPACE_BYTES + FLOW_ADDRESS_SPACE_BYTES)
+    // The native evidence is complete, so the flow part may use the ceilings
+    // the process installed for it.
+    let outcome = crate::render::raise_to_later_limits(FLOW_LIMITS)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            crate::flow_cmd::cache_side_from_extraction(
+                &acquisition.store.native,
+                &inputs.issues,
+                &inputs.glyph_name_identity_pages,
+                &CachedSideContext {
+                    candidates: Path::new(&flow.candidates),
+                    evidence: Path::new(&flow.evidence),
+                    bytes,
+                    page_refs: &page_refs,
+                    limit_scale: flow.limit_scale,
+                },
+            )
             .map_err(|error| error.to_string())
-            .and_then(|()| {
-                crate::flow_cmd::cache_side_from_extraction(
-                    &acquisition.store.native,
-                    &inputs.issues,
-                    &inputs.glyph_name_identity_pages,
-                    &CachedSideContext {
-                        candidates: Path::new(&flow.candidates),
-                        evidence: Path::new(&flow.evidence),
-                        bytes,
-                        page_refs: &page_refs,
-                        limit_scale: flow.limit_scale,
-                    },
-                )
-                .map_err(|error| error.to_string())
-            });
+        });
     acquisition.flow_note = outcome.err();
     Ok(acquisition)
 }
@@ -838,6 +854,29 @@ mod tests {
         DecodedText, FontId, FontProgramHash, Glyph, GlyphCropStatus, GlyphId, GlyphPathClipStatus,
         GlyphProvenance, MarkedContent, Rect, TextRenderMode, Vec2, VectorLine, VectorLineId,
     };
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn native_only_cpu_exhaustion_remains_a_resource_limit() {
+        const CHILD: &str = "PDFDELTA_NATIVE_CPU_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            install_limits(false, 1).expect("install native-only limits");
+            loop {
+                std::hint::spin_loop();
+            }
+        }
+        let mut command = Command::new(std::env::current_exe().expect("test executable"));
+        command
+            .args([
+                "--exact",
+                "native_worker::tests::native_only_cpu_exhaustion_remains_a_resource_limit",
+            ])
+            .env(CHILD, "1");
+        let error = crate::render::run_bounded(&mut command, &[], 4096, Duration::from_secs(30))
+            .expect_err("native-only worker should exhaust its CPU budget");
+        assert_eq!(error.0, EvidenceFailure::ResourceLimit, "{}", error.1);
+        assert_eq!(error.1, crate::render::WORKER_CPU_LIMIT_REASON);
+    }
 
     fn metadata() -> Acquisition {
         let mut store = EvidenceStore::from_native(

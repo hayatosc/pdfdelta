@@ -914,6 +914,11 @@ fn detect_moves(
         return Vec::new();
     }
     let mut candidates: Vec<(u64, usize, usize, usize, usize, usize)> = Vec::new();
+    // Every seed inside one maximal diagonal run extends to that same run and
+    // yields an identical candidate, so each run is extended once. Seeds of
+    // one (old change, new change, diagonal) arrive in ascending order, so
+    // only the last run found on each diagonal can contain the next seed.
+    let mut last_run: HashMap<(usize, usize, usize), Range<usize>> = HashMap::new();
     for (new_change, entry) in changes.iter().enumerate() {
         let Some(new_range) = new_change_range(&entry.change) else {
             continue;
@@ -931,6 +936,15 @@ fn detect_moves(
                     continue;
                 };
                 let old_side = &old_ids[old_range.clone()];
+                // Offsets into the two change ranges; their difference names
+                // the diagonal (biased so it stays unsigned).
+                let diagonal = old_offset + new_side.len() - offset;
+                if last_run
+                    .get(&(old_change, new_change, diagonal))
+                    .is_some_and(|run| run.contains(&old_offset))
+                {
+                    continue;
+                }
                 let mut left = 0;
                 while old_offset > left
                     && offset > left
@@ -947,6 +961,10 @@ fn detect_moves(
                     right += 1;
                 }
                 let length = MOVE_GRAM + left + right;
+                last_run.insert(
+                    (old_change, new_change, diagonal),
+                    old_offset - left..old_offset - left + length,
+                );
                 let run_start = old_range.start + old_offset - left;
                 let information = old_ids[run_start..run_start + length]
                     .iter()

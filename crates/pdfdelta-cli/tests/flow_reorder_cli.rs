@@ -18,6 +18,10 @@ use pdfdelta_bench::{
 };
 use serde_json::Value;
 
+/// Every channel the main command can compare, selected explicitly by tests
+/// of the opt-in visual and relations channels.
+const ALL_CHANNELS: &str = "text,visual,forms,relations";
+
 static NEXT_DIRECTORY: AtomicU64 = AtomicU64::new(0);
 
 struct TestDirectory(PathBuf);
@@ -50,7 +54,7 @@ fn run_flow(old: &Path, new: &Path, report: &Path) -> (Output, Option<Value>) {
             "flow",
             old.to_str().expect("UTF-8 path"),
             new.to_str().expect("UTF-8 path"),
-            "--json",
+            "--flow-json",
             report.to_str().expect("UTF-8 path"),
             "--color",
             "never",
@@ -228,7 +232,7 @@ fn the_word_order_swap_is_flagged_as_a_short_move() {
 }
 
 #[test]
-fn default_channels_detected_swap_overrides_unexamined_visual_evidence() {
+fn all_channels_detected_swap_overrides_unexamined_visual_evidence() {
     let directory = TestDirectory::new();
     let case = reorder_cases()
         .expect("fixtures constructible")
@@ -253,6 +257,7 @@ fn default_channels_detected_swap_overrides_unexamined_visual_evidence() {
     .expect("write new");
     let report = directory.join("default.json");
     let output = Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
+        .args(["--channels", ALL_CHANNELS])
         .arg(&old)
         .arg(&new)
         .args(["-j", report.to_str().expect("UTF-8 path")])
@@ -379,15 +384,13 @@ fn font_size_formatting_is_reported_without_selecting_exit_one() {
 fn run_main_flow(old: &Path, new: &Path) -> Output {
     Command::new(env!("CARGO_BIN_EXE_pdfdelta"))
         .args([
-            "--engine",
             "flow",
-            "--native-text-only",
             old.to_str().expect("UTF-8 path"),
             new.to_str().expect("UTF-8 path"),
             "-q",
         ])
         .output()
-        .expect("main command with --engine flow should run")
+        .expect("main command should run")
 }
 
 #[test]

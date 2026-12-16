@@ -19,8 +19,8 @@ use serde::Serialize;
 use crate::{
     args::{ColorChoice, ComparisonInput, ComparisonOptions, resolve_color},
     fs::{
-        MAX_PASSWORD_FILE_BYTES, input_read_diff_error, read_limited_typed,
-        read_password_file_typed, write_output_atomically, write_text_report_atomically,
+        input_read_diff_error, read_limited_typed, write_output_atomically,
+        write_text_report_atomically,
     },
 };
 
@@ -660,10 +660,19 @@ pub fn compare(
         )?;
     }
     let mut text = format!(
-        "Document comparison: {}\nTyped changes: {changes}\nInferred changes: {inferred_changes}\nScope content changes (B; non-owning): {scope_content_changes}\nInferred scope changes (C; non-owning): {inferred_scope_changes}\n",
+        "Document comparison: {}\nTyped changes: {changes}\nInferred changes: {inferred_changes}\n",
         if complete { "complete" } else { "incomplete" }
     );
     let _text_report = crate::profile::span("text_report");
+    // Scope observations never select the exit; zero counts would only add
+    // jargon to every report.
+    if scope_content_changes + inferred_scope_changes > 0 {
+        use std::fmt::Write as _;
+        let _ = writeln!(
+            text,
+            "Scope content changes (B; non-owning): {scope_content_changes}\nInferred scope changes (C; non-owning): {inferred_scope_changes}"
+        );
+    }
     for coverage in &report.coverage {
         use std::fmt::Write as _;
         let _ = writeln!(
@@ -693,8 +702,8 @@ pub fn compare(
         &report.comparison,
         &old_graph,
         &new_graph,
-        &old.issues,
-        &new.issues,
+        (&old.issues, &new.issues),
+        &options.channels,
     );
     if let Some(flow) = options.flow_text {
         use std::fmt::Write as _;
@@ -721,6 +730,7 @@ pub fn compare(
             };
             let _ = writeln!(text, "{note}");
         }
+        text.push_str(&crate::flow_cmd::render_change_list(flow));
     }
     if let Some(images) = &report.image_diff {
         use std::fmt::Write as _;
@@ -1037,13 +1047,7 @@ pub(crate) fn collect(
         input_read_diff_error(error, "PDF input bytes", parse_limits.max_input_bytes)
     })?;
     drop(read_span);
-    let password = input
-        .password_file
-        .map(read_password_file_typed)
-        .transpose()
-        .map_err(|error| {
-            input_read_diff_error(error, "password file bytes", MAX_PASSWORD_FILE_BYTES)
-        })?;
+    let password = crate::fs::read_side_password(input.password_file)?;
     let (store, page_refs) = {
         let _native = crate::profile::span("native_worker_collect");
         crate::native_worker::collect(

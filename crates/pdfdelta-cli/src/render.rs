@@ -309,8 +309,8 @@ fn collect_with_budgets(
     let mut summary = RenderCpuSummary::default();
     // Page rendering dominates a multi-page comparison, and every page is an
     // independent child process. Pages are launched a chunk at a time and the
-    // document-level budgets are charged in page order afterwards, so the
-    // retained evidence is exactly what a sequential walk would have kept.
+    // deterministic budgets are charged in page order afterwards, as in a
+    // sequential walk. The wall-clock safety stop is sampled once per chunk.
     // Every launched child also charges the CPU it spent, which sizes later
     // batches even when the walk discards its result.
     let pages = store.pages.clone();
@@ -324,7 +324,12 @@ fn collect_with_budgets(
     let concurrency = page_render_concurrency();
     let mut next = 0;
     while next < pages.len() {
-        let end = (next + document_cpu.launch_batch(concurrency)).min(pages.len());
+        let end = raster_batch_end(
+            &pages,
+            next,
+            (next + document_cpu.launch_batch(concurrency)).min(pages.len()),
+            retained_bytes,
+        );
         let elapsed = started.elapsed();
         // Once the deterministic budgets are spent the remaining pages are
         // evidence-only rejections; do not start children for them.
@@ -376,11 +381,8 @@ fn collect_with_budgets(
                     if let Some(outcome) = &outcome {
                         document_cpu.charge_outcome(outcome);
                     }
-                    // The checks below repeat the pre-launch order of the
-                    // sequential walk against the state the walk would have
-                    // had at this page. A page the walk would have rejected is
-                    // reported as that rejection and its result is discarded,
-                    // so launching it early changes no evidence.
+                    // Replay the raster and CPU checks in page order, but use
+                    // the same wall-clock sample as the launch decision.
                     let retained = retained_bytes.saturating_add(pixels * 3)
                         <= EvidenceLimits::default().max_raster_bytes;
                     if !retained {
@@ -475,6 +477,35 @@ fn collect_with_budgets(
     summary
 }
 
+/// End of a launch batch whose retained rasters all fit the raster budget.
+///
+/// The replay discards a launched page whose raster no longer fits after the
+/// earlier pages of its batch were retained, yet that child still spent CPU the
+/// sequential walk never charges; the document CPU budget would then no longer
+/// bound actual child CPU. The batch therefore ends before the first page that
+/// would not fit if every earlier page of the batch were retained, so the
+/// replay never discards a child on the raster budget. The first page always
+/// stays in the batch: its own fit is decided against the exact retained bytes.
+fn raster_batch_end(
+    pages: &[PageEvidence],
+    next: usize,
+    end: usize,
+    retained_bytes: usize,
+) -> usize {
+    let budget = EvidenceLimits::default().max_raster_bytes;
+    let mut reserved = retained_bytes;
+    for (index, page) in pages.iter().enumerate().take(end).skip(next) {
+        let Ok(size) = raster_size(page) else {
+            continue;
+        };
+        reserved = reserved.saturating_add(size.pixels * 3);
+        if index > next && reserved > budget {
+            return index;
+        }
+    }
+    end
+}
+
 /// Records that one page's pixels were not produced.
 ///
 /// The stateless pre-launch checks still run so a page that could never be
@@ -491,15 +522,15 @@ fn record_unrendered_page(
             EvidenceFailure::Unsupported,
             "password-assisted rendering is not implemented".to_string(),
         )
-    } else if page.bounds.is_none() {
-        (
-            EvidenceFailure::Unresolved,
-            "native page geometry is unavailable".to_string(),
-        )
     } else {
-        (
-            EvidenceFailure::Unresolved,
-            PAGE_PIXELS_NOT_REQUESTED_REASON.to_string(),
+        raster_size(page).map_or_else(
+            |error| error,
+            |_| {
+                (
+                    EvidenceFailure::Unresolved,
+                    PAGE_PIXELS_NOT_REQUESTED_REASON.to_string(),
+                )
+            },
         )
     };
     store.inventories.push(ChannelInventory {
@@ -572,15 +603,65 @@ struct PageLaunch<'a> {
     bytes: &'a [u8],
     password_supplied: bool,
     budgets: RenderBudgets,
-    /// Document elapsed time when the chunk started. The wall safety stop is
-    /// evaluated against it so the replay reaches the same decision after the
-    /// chunk finishes.
+    /// Document elapsed time sampled before spawning the chunk's workers.
+    /// Each relative timeout starts later, so replay can accept a raster
+    /// completed after the document wall-clock budget expires.
     elapsed: Duration,
     launchable: bool,
     /// Raster bytes retained before this chunk started. Once a page cannot fit
     /// the remaining retained-raster budget, no later page can add to it, so
     /// the page is rejected without starting a child.
     retained_bytes: usize,
+}
+
+/// A page's raster dimensions after the stateless size checks.
+#[derive(Clone, Copy)]
+struct RasterSize {
+    bounds: Rect,
+    width: u16,
+    height: u16,
+    pixels: usize,
+}
+
+/// Runs the size checks that no document state can change.
+///
+/// A page that fails them could never be rendered, so the outcome is the same
+/// whether or not any requested output reads page pixels.
+fn raster_size(page: &PageEvidence) -> Result<RasterSize, (EvidenceFailure, String)> {
+    let Some(bounds) = page.bounds else {
+        return Err((
+            EvidenceFailure::Unresolved,
+            "native page geometry is unavailable".into(),
+        ));
+    };
+    let width = bounds.max.x - bounds.min.x;
+    let height = bounds.max.y - bounds.min.y;
+    if !width.is_finite()
+        || !height.is_finite()
+        || width <= 0.0
+        || height <= 0.0
+        || width.ceil() > f64::from(u16::MAX)
+        || height.ceil() > f64::from(u16::MAX)
+    {
+        return Err((
+            EvidenceFailure::ResourceLimit,
+            "page dimensions exceed the raster limit".into(),
+        ));
+    }
+    let (width, height) = (width.ceil() as u16, height.ceil() as u16);
+    let pixels = usize::from(width) * usize::from(height);
+    if pixels > MAX_PIXELS {
+        return Err((
+            EvidenceFailure::ResourceLimit,
+            "retained raster budget exhausted".into(),
+        ));
+    }
+    Ok(RasterSize {
+        bounds,
+        width,
+        height,
+        pixels,
+    })
 }
 
 /// Runs the stateless part of one page's render attempt.
@@ -601,34 +682,15 @@ fn prepare_page(page: &PageEvidence, launch: &PageLaunch<'_>) -> PageAttempt {
             "password-assisted rendering is not implemented".into(),
         ));
     }
-    let Some(bounds) = page.bounds else {
-        return PageAttempt::Unrenderable((
-            EvidenceFailure::Unresolved,
-            "native page geometry is unavailable".into(),
-        ));
+    let RasterSize {
+        bounds,
+        width,
+        height,
+        pixels,
+    } = match raster_size(page) {
+        Ok(size) => size,
+        Err(error) => return PageAttempt::Unrenderable(error),
     };
-    let width = bounds.max.x - bounds.min.x;
-    let height = bounds.max.y - bounds.min.y;
-    if !width.is_finite()
-        || !height.is_finite()
-        || width <= 0.0
-        || height <= 0.0
-        || width.ceil() > f64::from(u16::MAX)
-        || height.ceil() > f64::from(u16::MAX)
-    {
-        return PageAttempt::Unrenderable((
-            EvidenceFailure::ResourceLimit,
-            "page dimensions exceed the raster limit".into(),
-        ));
-    }
-    let (width, height) = (width.ceil() as u16, height.ceil() as u16);
-    let pixels = usize::from(width) * usize::from(height);
-    if pixels > MAX_PIXELS {
-        return PageAttempt::Unrenderable((
-            EvidenceFailure::ResourceLimit,
-            "retained raster budget exhausted".into(),
-        ));
-    }
     // A missing page reference stops the attempt after the budget checks but
     // before a child exists, so it is reported as an unstarted attempt rather
     // than a child failure.
@@ -1111,14 +1173,26 @@ pub fn restrict_process(cpu_seconds: u64) -> Result<(), RestrictProcessError> {
     restrict_process_with(cpu_seconds, WORKER_ADDRESS_SPACE_BYTES, None)
 }
 
-/// Installs the worker's limits with an address-space ceiling that may be
+/// Ceilings a worker may raise its limits to once, after its acquisition role.
+#[derive(Clone, Copy, Debug)]
+pub struct LaterLimits {
+    /// CPU seconds the whole process may use, including the acquisition role.
+    pub cpu_seconds: u64,
+    /// Address-space ceiling for the later phase.
+    pub address_space: u64,
+}
+
+/// Installs the worker's limits with CPU and address-space ceilings that may be
 /// raised once.
 ///
-/// `address_space` bounds the worker while it processes untrusted input with
-/// the limits of its acquisition role. `later_address_space` is the ceiling a
-/// worker may raise that bound to after finishing that role, for a phase that
-/// needs more memory; it is also installed as the hard limit, so nothing can
-/// exceed it. `None` keeps the initial ceiling for the whole process.
+/// `cpu_seconds` and `address_space` bound the worker while it processes
+/// untrusted input with the limits of its acquisition role. `later` holds the
+/// ceilings a worker may raise those bounds to with [`raise_to_later_limits`]
+/// after finishing that role, for a phase that needs more; they are installed
+/// as the hard limits, so nothing can exceed them. Until the raise, the CPU
+/// bound is the soft limit, so an acquisition that overruns it is terminated
+/// exactly as in a worker without a later phase. `None` keeps the initial
+/// ceilings for the whole process.
 ///
 /// # Errors
 ///
@@ -1128,57 +1202,84 @@ pub fn restrict_process(cpu_seconds: u64) -> Result<(), RestrictProcessError> {
 pub fn restrict_process_with(
     cpu_seconds: u64,
     address_space: u64,
-    later_address_space: Option<u64>,
+    later: Option<LaterLimits>,
 ) -> Result<(), RestrictProcessError> {
     use rustix::process::Resource;
 
+    let later_address_space = later.map_or(address_space, |later| {
+        later.address_space.max(address_space)
+    });
+    let later_cpu_seconds = later.map_or(cpu_seconds, |later| later.cpu_seconds.max(cpu_seconds));
     // macOS rejects `RLIMIT_AS` at 2 GiB, so skip it there and arm the
     // counting allocator before any input is read; Linux enforces `RLIMIT_AS`.
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::enforce(address_space, later_address_space.unwrap_or(address_space));
+    crate::worker_allocator::enforce(address_space, later_address_space);
     #[cfg(target_os = "linux")]
     install_limit(
         Resource::As,
         "RLIMIT_AS",
         address_space,
-        later_address_space.unwrap_or(address_space),
+        later_address_space,
     )?;
-    install_limit(Resource::Cpu, "RLIMIT_CPU", cpu_seconds, cpu_seconds)?;
+    // The soft limit is the acquisition budget; the hard limit sits one
+    // second past the latest budget, so a worker that exhausts either phase
+    // still ends in SIGXCPU rather than SIGKILL.
+    let (soft, _) = cpu_rlimit(cpu_seconds);
+    let (_, hard) = cpu_rlimit(later_cpu_seconds);
+    install_limit(Resource::Cpu, "RLIMIT_CPU", soft, hard)?;
     install_limit(Resource::Core, "RLIMIT_CORE", 0, 0)?;
     Ok(())
 }
 
-/// Raises the worker's address-space ceiling to the installed hard limit.
+/// Soft and hard `RLIMIT_CPU` values for a CPU budget.
+///
+/// The soft limit delivers `SIGXCPU`, which [`cpu_limit_termination`] reports
+/// as the CPU budget. The hard limit sits one second later and only kills a
+/// worker that ignores `SIGXCPU`. Linux checks the hard limit first, so equal
+/// limits would end every exhausted worker with an unclassified `SIGKILL`.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn cpu_rlimit(cpu_seconds: u64) -> (u64, u64) {
+    (cpu_seconds, cpu_seconds.saturating_add(1))
+}
+
+/// Raises the worker's CPU and address-space limits to `later`.
+///
+/// `later` must not exceed the [`LaterLimits`] installed by
+/// [`restrict_process_with`]; those are the hard limits.
 ///
 /// # Errors
 ///
-/// Returns [`RestrictProcessError`] when the ceiling cannot be raised, for
-/// example because it was not installed as a raisable limit.
+/// Returns [`RestrictProcessError`] when a limit cannot be raised, for example
+/// because it was not installed as a raisable limit.
 #[cfg(any(target_os = "linux", target_os = "macos"))]
-pub fn raise_address_space(address_space: u64) -> Result<(), RestrictProcessError> {
+pub fn raise_to_later_limits(later: LaterLimits) -> Result<(), RestrictProcessError> {
+    use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
+
     #[cfg(target_os = "macos")]
-    crate::worker_allocator::raise(address_space).map_err(|hard_limit| {
+    crate::worker_allocator::raise(later.address_space).map_err(|hard_limit| {
         RestrictProcessError::new(
             "worker allocation ceiling",
-            format!("cannot raise to {address_space} bytes above the hard ceiling of {hard_limit}"),
+            format!(
+                "cannot raise to {} bytes above the hard ceiling of {hard_limit}",
+                later.address_space
+            ),
         )
     })?;
-    #[cfg(target_os = "linux")]
-    {
-        use rustix::process::{Resource, Rlimit, getrlimit, setrlimit};
-        // `Rlimit`'s `None` means unlimited, so the installed hard limit must be
-        // read back and passed explicitly instead of left unset.
-        let hard = getrlimit(Resource::As).maximum;
+    // `Rlimit`'s `None` means unlimited, so each installed hard limit must be
+    // read back and passed explicitly instead of left unset.
+    let raise = |resource: Resource, name: &'static str, current: u64| {
         setrlimit(
-            Resource::As,
+            resource,
             Rlimit {
-                current: Some(address_space),
-                maximum: hard,
+                current: Some(current),
+                maximum: getrlimit(resource).maximum,
             },
         )
-        .map_err(|error| RestrictProcessError::new("RLIMIT_AS", error.to_string()))?;
-    }
-    Ok(())
+        .map_err(|error| RestrictProcessError::new(name, error.to_string()))
+    };
+    #[cfg(target_os = "linux")]
+    raise(Resource::As, "RLIMIT_AS", later.address_space)?;
+    raise(Resource::Cpu, "RLIMIT_CPU", later.cpu_seconds)
 }
 
 /// Non-Unix platforms have no worker resource limits to install.
@@ -1203,18 +1304,18 @@ pub fn restrict_process(_cpu_seconds: u64) -> Result<(), RestrictProcessError> {
 pub fn restrict_process_with(
     _cpu_seconds: u64,
     _address_space: u64,
-    _later_address_space: Option<u64>,
+    _later: Option<LaterLimits>,
 ) -> Result<(), RestrictProcessError> {
     restrict_process(0)
 }
 
-/// Non-Unix platforms cannot raise an address-space ceiling.
+/// Non-Unix platforms cannot raise worker limits.
 ///
 /// # Errors
 ///
 /// Always returns [`RestrictProcessError`].
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
-pub fn raise_address_space(_address_space: u64) -> Result<(), RestrictProcessError> {
+pub fn raise_to_later_limits(_later: LaterLimits) -> Result<(), RestrictProcessError> {
     restrict_process(0)
 }
 
@@ -1328,6 +1429,90 @@ mod tests {
     }
 
     #[test]
+    fn unrequested_pixels_keep_the_stateless_size_rejections() {
+        use pdfdelta_core::{
+            document::PageEvidence,
+            model::{Document, Glyph, PageId, Rect},
+        };
+
+        let page = |index: u32, width: f64, height: f64| PageEvidence {
+            page: PageId(index),
+            bounds: Some(Rect {
+                min: Vec2 { x: 0.0, y: 0.0 },
+                max: Vec2 {
+                    x: width,
+                    y: height,
+                },
+            }),
+        };
+        let mut store = EvidenceStore {
+            revision: String::new(),
+            backends: Vec::new(),
+            pages: vec![
+                page(0, 612.0, 792.0),
+                page(1, 70_000.0, 10.0),
+                page(2, 60_000.0, 60_000.0),
+            ],
+            native: Document::<Glyph>::new(Vec::new()),
+            rendered: Vec::new(),
+            structured: Vec::new(),
+            inventories: Vec::new(),
+            key_inventories: Vec::new(),
+            native_structures: Vec::new(),
+            issues: Vec::new(),
+        };
+        collect(&mut store, &[], &[], false, 1.0, PixelConsumers::Absent);
+        let outcomes = store
+            .issues
+            .iter()
+            .map(|issue| (issue.kind, issue.reason.as_str()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            outcomes,
+            [
+                (
+                    EvidenceFailure::Unresolved,
+                    PAGE_PIXELS_NOT_REQUESTED_REASON
+                ),
+                (
+                    EvidenceFailure::ResourceLimit,
+                    "page dimensions exceed the raster limit"
+                ),
+                (
+                    EvidenceFailure::ResourceLimit,
+                    "retained raster budget exhausted"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn render_batches_end_before_a_raster_the_replay_would_discard() {
+        use pdfdelta_core::model::{PageId, Rect};
+
+        let page = |index: u32, side: f64| PageEvidence {
+            page: PageId(index),
+            bounds: Some(Rect {
+                min: Vec2 { x: 0.0, y: 0.0 },
+                max: Vec2 { x: side, y: side },
+            }),
+        };
+        // 2,000 x 2,000 pixels retain 12,000,000 RGB bytes each.
+        let pages = (0..8).map(|index| page(index, 2_000.0)).collect::<Vec<_>>();
+        let budget = EvidenceLimits::default().max_raster_bytes;
+        assert_eq!(raster_batch_end(&pages, 0, 8, 0), 8);
+        // Room for two more rasters: the third page would be discarded.
+        assert_eq!(raster_batch_end(&pages, 0, 8, budget - 24_000_000), 2);
+        assert_eq!(raster_batch_end(&pages, 3, 8, budget - 24_000_000), 5);
+        // The first page decides its own fit against the exact retained bytes.
+        assert_eq!(raster_batch_end(&pages, 0, 8, budget), 1);
+        // Pages that cannot be rendered at all reserve nothing.
+        let mut mixed = pages.clone();
+        mixed[1].bounds = None;
+        assert_eq!(raster_batch_end(&mixed, 0, 8, budget - 24_000_000), 3);
+    }
+
+    #[test]
     fn document_cpu_budget_charges_pages_and_failed_pages() {
         let page_micros = PAGE_CPU_BUDGET_SECONDS * 1_000_000;
         let mut cpu = DocumentCpu::new(2 * page_micros, page_micros);
@@ -1431,6 +1616,47 @@ mod tests {
     }
 
     #[test]
+    fn later_cpu_limit_applies_only_after_the_raise() {
+        const CHILD: &str = "PDFDELTA_LATER_CPU_TEST_CHILD";
+        if std::env::var_os(CHILD).is_some() {
+            use rustix::process::{Resource, getrlimit};
+
+            let later = LaterLimits {
+                cpu_seconds: 4,
+                address_space: WORKER_ADDRESS_SPACE_BYTES,
+            };
+            restrict_process_with(1, WORKER_ADDRESS_SPACE_BYTES, Some(later))
+                .expect("install worker resource limits");
+            // Signal delivery need not coincide with a process CPU clock sample
+            // on macOS. Inspect the kernel limits on each side of the checkpoint.
+            let before = getrlimit(Resource::Cpu);
+            assert_eq!(before.current, Some(1));
+            // The hard limit keeps one second of headroom past the later
+            // budget so exhausting it still ends in SIGXCPU.
+            assert_eq!(before.maximum, Some(5));
+            raise_to_later_limits(later).expect("raise to the installed later limits");
+            let after = getrlimit(Resource::Cpu);
+            assert_eq!(after.current, Some(4));
+            assert_eq!(after.maximum, before.maximum);
+            return;
+        }
+        let output = Command::new(std::env::current_exe().expect("test executable"))
+            .args([
+                "--exact",
+                "render::tests::later_cpu_limit_applies_only_after_the_raise",
+                "--nocapture",
+            ])
+            .env(CHILD, "1")
+            .output()
+            .expect("child test process");
+        assert!(
+            output.status.success(),
+            "worker limit transition failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
     fn worker_memory_limit_terminates_or_rejects_an_excess_reservation() {
         const CHILD: &str = "PDFDELTA_LIMIT_TEST_CHILD";
         if std::env::var_os(CHILD).is_some() {
@@ -1503,6 +1729,23 @@ mod tests {
         assert_eq!(error.0, EvidenceFailure::ResourceLimit);
         assert!(error.1.contains("CPU budget"), "{}", error.1);
         assert!(!error.1.contains("wall-clock safety"), "{}", error.1);
+    }
+
+    #[test]
+    fn installed_cpu_limits_end_in_sigxcpu_not_sigkill() {
+        // Linux checks the hard limit first, so a soft limit equal to the
+        // hard one kills with SIGKILL and the CPU budget would be reported as
+        // a backend failure.
+        let (soft, hard) = cpu_rlimit(1);
+        let mut command = Command::new("sh");
+        command.args([
+            "-c",
+            &format!("ulimit -S -t {soft}; ulimit -H -t {hard}; while :; do :; done"),
+        ]);
+        let error = run_bounded(&mut command, &[], 64, Duration::from_secs(10))
+            .expect_err("a cpu-exhausted worker must not be reported as healthy");
+        assert_eq!(error.0, EvidenceFailure::ResourceLimit, "{}", error.1);
+        assert!(error.1.contains("CPU budget"), "{}", error.1);
     }
 
     #[test]

@@ -301,7 +301,6 @@ class CompactNativeTests(unittest.TestCase):
                         "formatting_only_changes": [],
                         "unresolved_regions": [],
                         "extraction": {"old_complete": True, "new_complete": True, "issues": []},
-                        "not_produced_by_engine": ["change_candidates"],
                     },
                 }
                 source = directory / "flow.json"

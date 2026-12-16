@@ -1,6 +1,6 @@
 # Non-vendored public PDF corpus captured on 2026-08-21.
 # Validate byte_count and sha256 after download. For archive sources, `!` separates the member path.
-# Each recorded file passed `pdfdelta --strict --json REPORT FILE FILE` with exit code 0.
+# Each recorded file passed `pdfdelta --json REPORT FILE FILE` with exit code 0.
 file_name	byte_count	sha256	feature	source
 pdfassoc_image_bpc.pdf	8989	fc517dd0d4c72d1b11e3449acc3e816d2719dc14e69a7e14b84da02808103370	pdf20-image-bpc	https://raw.githubusercontent.com/pdf-association/pdf20examples/master/PDF%202.0%20image%20with%20BPC.pdf
 pdfassoc_incremental_save.pdf	5607	9b25d59d07034634a990e79db6ef82b9f86769d9b94d8d8635f20d06aaec9d18	incremental-revision	https://raw.githubusercontent.com/pdf-association/pdf20examples/master/PDF%202.0%20via%20incremental%20save.pdf

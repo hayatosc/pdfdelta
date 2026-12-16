@@ -48,13 +48,12 @@ use crate::{
 /// `.<side>-tokens.jsonl` and `.gz` again when the report itself is compressed.
 /// Tokens stay out of the report object so a large corpus run can stream them
 /// without holding every token in memory.
-fn write_token_sidecars(
+pub(crate) fn write_token_sidecars(
     path: &Path,
     old: &TokenStream,
     new: &TokenStream,
 ) -> Result<(), DiffError> {
-    for (side, stream) in [("old", old), ("new", new)] {
-        let sidecar = token_sidecar_path(path, side);
+    for (sidecar, stream) in token_sidecar_paths(path).into_iter().zip([old, new]) {
         write_output_atomically(&sidecar, "flow token sidecar", |output| {
             for text in token_texts(stream) {
                 serde_json::to_writer(&mut *output, text)
@@ -71,7 +70,7 @@ fn write_token_sidecars(
 }
 
 /// Builds `<report without .gz>.<side>-tokens.jsonl[.gz]`.
-fn token_sidecar_path(path: &Path, side: &str) -> PathBuf {
+pub(crate) fn token_sidecar_paths(path: &Path) -> [PathBuf; 2] {
     let compressed = path
         .extension()
         .is_some_and(|extension| extension.eq_ignore_ascii_case("gz"));
@@ -81,7 +80,8 @@ fn token_sidecar_path(path: &Path, side: &str) -> PathBuf {
         path.to_path_buf()
     };
     let suffix = if compressed { ".gz" } else { "" };
-    PathBuf::from(format!("{}.{side}-tokens.jsonl{suffix}", base.display()))
+    ["old", "new"]
+        .map(|side| PathBuf::from(format!("{}.{side}-tokens.jsonl{suffix}", base.display())))
 }
 
 /// Number of unchanged tokens shown on each side of a change.
@@ -215,22 +215,32 @@ pub(crate) struct CacheDirectory(PathBuf);
 
 impl CacheDirectory {
     pub(crate) fn create() -> Result<Self, DiffError> {
-        let sequence = CACHE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let path =
-            std::env::temp_dir().join(format!("pdfdelta-diff-{}-{sequence}", std::process::id()));
-        std::fs::create_dir(&path).map_err(|error| {
-            DiffError::backend(format!("cannot create the flow cache directory: {error}"))
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).map_err(
-                |error| {
-                    DiffError::backend(format!("cannot protect the flow cache directory: {error}"))
-                },
-            )?;
+        // The name is predictable, so it is created atomically with its final
+        // mode and a name another user already holds is skipped, not reused.
+        const ATTEMPTS: usize = 1_024;
+        for _ in 0..ATTEMPTS {
+            let sequence = CACHE_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let path = std::env::temp_dir()
+                .join(format!("pdfdelta-diff-{}-{sequence}", std::process::id()));
+            let mut builder = std::fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Err(error) => {
+                    return Err(DiffError::backend(format!(
+                        "cannot create the flow cache directory: {error}"
+                    )));
+                }
+            }
         }
-        Ok(Self(path))
+        Err(DiffError::backend(format!(
+            "cannot create the flow cache directory: {ATTEMPTS} candidate names already exist"
+        )))
     }
 
     pub(crate) fn file(&self, side: &str) -> PathBuf {
@@ -548,7 +558,11 @@ pub(crate) fn load_cached_side(path: &Path) -> Result<OrderCandidates, DiffError
 ///
 /// Returns exit code `4` when the extracted side has image, issue, or
 /// glyph-name evidence that the compact cache does not represent.
-fn build_candidate_cache(path: &Path, output: &Path, limit_scale: f64) -> Result<u8, DiffError> {
+pub(crate) fn build_candidate_cache(
+    path: &Path,
+    output: &Path,
+    limit_scale: f64,
+) -> Result<u8, DiffError> {
     #[cfg(debug_assertions)]
     if std::env::var_os("PDFDELTA_FLOW_BUILD_FAIL").is_some() {
         return Err(DiffError::backend(
@@ -749,6 +763,15 @@ pub(crate) fn render_text(comparison: &FlowComparison) -> String {
         &comparison.old_side,
         &comparison.new_side,
     );
+    text.push_str(&render_change_list(comparison));
+    text
+}
+
+/// Renders the numbered content changes, reading-order transpositions,
+/// formatting entries, and furniture changes: the part of the report that
+/// shows what changed, shared by `pdfdelta flow` and the channel report.
+pub(crate) fn render_change_list(comparison: &FlowComparison) -> String {
+    let mut text = String::new();
     write_changes(
         &mut text,
         &comparison.diff,
@@ -812,11 +835,17 @@ impl PreparationEstimate {
     /// side at a time, so no run holds two child extractions at once.
     const PREPARED_BUDGET_BYTES: u64 = 4_000_000_000;
 
+    /// Estimates the pair from the inputs whose page count is known.
+    ///
+    /// Standard input, pipes, and unreadable files leave their side unknown.
+    /// The known sides are a lower bound for the pair, so a pair whose known
+    /// side alone exceeds a budget is still serialized; a pair with no known
+    /// side has no estimate.
     pub(crate) fn measure(old: &Path, new: &Path) -> Self {
-        if old == Path::new("-") || new == Path::new("-") {
-            return Self(None);
-        }
         let page_count = |path: &Path| -> Option<u64> {
+            if path == Path::new("-") {
+                return None;
+            }
             // A large file is already known to exceed both budgets; counting
             // its pages would only read the whole input a second time.
             const LARGE_FILE_BYTES: u64 = 32 * 1024 * 1024;
@@ -834,10 +863,12 @@ impl PreparationEstimate {
             pdf.pages().ok().map(|pages| pages.len() as u64)
         };
         Self(match (page_count(old), page_count(new)) {
-            (Some(old), Some(new)) => {
-                Some(old.saturating_add(new).saturating_mul(Self::BYTES_PER_PAGE))
-            }
-            _ => None,
+            (None, None) => None,
+            (old, new) => Some(
+                old.unwrap_or(0)
+                    .saturating_add(new.unwrap_or(0))
+                    .saturating_mul(Self::BYTES_PER_PAGE),
+            ),
         })
     }
 
@@ -893,7 +924,7 @@ pub(crate) struct FlowComparisonOptions<'a> {
     pub(crate) cache: Option<&'a crate::extraction_cache::ExtractionCache>,
 }
 
-/// One verified flow comparison shared by `pdfdelta flow` and `--engine flow`.
+/// One verified flow comparison shared by `pdfdelta flow` and the main command.
 pub(crate) struct FlowComparison {
     pub(crate) diff: Diff,
     pub(crate) stats: DiffStats,
@@ -1402,112 +1433,6 @@ pub(crate) fn compare_prepared(
         old_source_cache,
         new_source_cache,
     })
-}
-
-/// Inputs for one standalone `pdfdelta flow` report.
-#[derive(Clone, Copy)]
-pub struct FlowRunOptions<'a> {
-    pub json_path: Option<&'a Path>,
-    pub include_tokens: bool,
-    pub include_geometry: bool,
-    pub limit_scale: f64,
-    pub color: bool,
-}
-
-/// Runs the standalone `flow` command.
-///
-/// Returns the process exit code: `0` when no content or move difference is
-/// detected and extraction, glyph conservation, and non-text paint checks are
-/// complete; `1` when a content or move difference is detected and neither side
-/// has broken extraction or incomplete glyph conservation (even if unexamined
-/// paint exists); and `3` when extraction or glyph conservation is broken or
-/// unexamined paint leaves an unchanged comparison incomplete. Fatal errors are
-/// returned as [`DiffError`] (mapped by the caller to exit code `2`).
-///
-/// # Errors
-///
-/// Returns a [`DiffError`] when an input cannot be read, parsed, or extracted,
-/// when the flow diff fails verification, or when the report cannot be written.
-pub fn run(
-    old_path: &Path,
-    new_path: &Path,
-    options: &FlowRunOptions<'_>,
-    writer: &mut impl Write,
-) -> Result<u8, DiffError> {
-    let FlowRunOptions {
-        json_path,
-        include_tokens,
-        include_geometry,
-        limit_scale,
-        color,
-    } = *options;
-    if let Some(output) = std::env::var_os("PDFDELTA_FLOW_BUILD_OUTPUT") {
-        let scale = std::env::var("PDFDELTA_FLOW_BUILD_SCALE")
-            .ok()
-            .and_then(|value| value.parse().ok())
-            .unwrap_or(limit_scale);
-        return build_candidate_cache(old_path, Path::new(&output), scale);
-    }
-
-    let comparison = {
-        let _flow = crate::profile::span("flow_compare_flow");
-        compare_flow(
-            old_path,
-            new_path,
-            &FlowComparisonOptions {
-                limit_scale,
-                prepare_sides_parallel: !PreparationEstimate::measure(old_path, new_path)
-                    .needs_serial_sides(),
-                retain_sources: false,
-                retain_source_glyphs: false,
-                retain_input: false,
-                old_password: None,
-                new_password: None,
-                old_font_identities: &ExternalFontIdentities::default(),
-                new_font_identities: &ExternalFontIdentities::default(),
-                cache: None,
-            },
-            None,
-        )?
-    };
-    let detected = selects_difference(&comparison.stats);
-    let exit = crate::flow_exit::select(
-        detected,
-        comparison.text_broken_evidence(),
-        comparison.text_unexamined_evidence(),
-    );
-    let mut text = {
-        let _render = crate::profile::span("flow_render_text");
-        render_text(&comparison)
-    };
-    if exit.basis == "detected_with_unexamined_evidence" {
-        text.push('\n');
-        text.push_str(DETECTED_WITH_UNEXAMINED_NOTE);
-        text.push('\n');
-    }
-    let text = if color { paint_report(&text) } else { text };
-    writer
-        .write_all(text.as_bytes())
-        .map_err(|error| DiffError::backend(format!("failed to write flow report: {error}")))?;
-
-    if let Some(path) = json_path {
-        let _json = crate::profile::span("flow_json_report");
-        let report = json_report(&comparison, include_geometry, exit);
-        write_output_atomically(path, "flow report", |output| {
-            serde_json::to_writer(output, &report)
-                .map_err(|error| format!("failed to serialize flow report: {error}"))
-        })
-        .map_err(DiffError::backend)?;
-        if include_tokens {
-            write_token_sidecars(
-                path,
-                &comparison.old_side.stream,
-                &comparison.new_side.stream,
-            )?;
-        }
-    }
-
-    Ok(exit.code)
 }
 
 /// One line added when a detected difference coexists with unexamined evidence.
@@ -2742,7 +2667,7 @@ fn elided_tokens(tokens: &[pdfdelta_diff::Token]) -> String {
     }
 }
 
-fn json_report(
+pub(crate) fn json_report(
     comparison: &FlowComparison,
     include_geometry: bool,
     exit: crate::flow_exit::FlowExit,
@@ -3099,7 +3024,102 @@ fn join_tokens(tokens: &[pdfdelta_diff::Token]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A private scratch directory removed when dropped.
+    struct Scratch(PathBuf);
+
+    impl Scratch {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir()
+                .join(format!("pdfdelta-estimate-{name}-{}", std::process::id()));
+            std::fs::create_dir_all(&path).expect("scratch directory");
+            Self(path)
+        }
+    }
+
+    impl Drop for Scratch {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    #[test]
+    fn a_known_large_side_serializes_a_pair_with_an_unknown_side() {
+        let scratch = Scratch::new("large");
+        let large = scratch.0.join("large.pdf");
+        // A sparse file is enough: the size alone marks it over budget.
+        std::fs::File::create(&large)
+            .and_then(|file| file.set_len(64 * 1024 * 1024))
+            .expect("sparse input");
+        let missing = scratch.0.join("missing.pdf");
+        for estimate in [
+            PreparationEstimate::measure(&large, Path::new("-")),
+            PreparationEstimate::measure(Path::new("-"), &large),
+            PreparationEstimate::measure(&large, &missing),
+        ] {
+            assert!(estimate.needs_serial_sides());
+            assert!(estimate.needs_serial_collection());
+            assert!(estimate.needs_serial_prepared_sides());
+        }
+        let unknown = PreparationEstimate::measure(Path::new("-"), &missing);
+        assert!(unknown.0.is_none());
+        assert!(!unknown.needs_serial_sides());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn the_estimate_never_opens_a_named_pipe() {
+        let scratch = Scratch::new("fifo");
+        let fifo = scratch.0.join("input.pdf");
+        let status = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .expect("mkfifo");
+        assert!(status.success());
+        // Opening a FIFO without a writer blocks, and reading it would consume
+        // the bytes the comparison itself must read; the probe must do neither.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        let probe = fifo.clone();
+        std::thread::spawn(move || {
+            let estimate = PreparationEstimate::measure(&probe, &probe);
+            let _ = sender.send(estimate.0);
+        });
+        let estimate = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("the estimate must not wait on a named pipe");
+        assert_eq!(estimate, None);
+    }
     use pdfdelta_core::model::PageId;
+
+    #[test]
+    fn cache_directory_skips_pre_created_names_and_is_private() {
+        // Another local user can predict the name; a pre-created directory
+        // must not make the comparison fail or be reused.
+        let next = CACHE_SEQUENCE.load(std::sync::atomic::Ordering::Relaxed);
+        let taken: Vec<_> = (next..next + 3)
+            .map(|sequence| {
+                std::env::temp_dir()
+                    .join(format!("pdfdelta-diff-{}-{sequence}", std::process::id()))
+            })
+            .collect();
+        for path in &taken {
+            let _ = std::fs::create_dir(path);
+        }
+        let directory = CacheDirectory::create().expect("a fresh cache directory");
+        assert!(!taken.contains(&directory.0), "{}", directory.0.display());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&directory.0)
+                .expect("cache directory metadata")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        for path in &taken {
+            let _ = std::fs::remove_dir(path);
+        }
+    }
 
     fn issue(kind: ExtractionIssueKind, scope: ExtractionScope) -> ExtractionIssue {
         ExtractionIssue::new(kind, scope, "test issue").expect("issue is valid")

@@ -130,7 +130,15 @@ fn classic_fixture(page_count: usize) -> (Vec<u8>, FixtureIds) {
 }
 
 fn encrypted_fixture(user_password: &str) -> (Vec<u8>, FixtureIds) {
+    encrypted_fixture_with(user_password, |_| {})
+}
+
+fn encrypted_fixture_with(
+    user_password: &str,
+    extend: impl FnOnce(&mut Document),
+) -> (Vec<u8>, FixtureIds) {
     let (mut document, ids) = fixture_document(1);
+    extend(&mut document);
     document.trailer.set(
         "ID",
         Object::Array(vec![
@@ -948,6 +956,61 @@ fn bounds_aggregate_object_stream_decoding() {
         Err(other) => panic!("expected aggregate object-stream limit, got {other:?}"),
         Ok(_) => panic!("aggregate object-stream limit should reject the PDF"),
     }
+}
+
+/// An encrypted fixture carrying the given object streams.
+///
+/// The library's writer drops objects typed `ObjStm`, so they are written
+/// under a same-length placeholder type and renamed in the saved bytes;
+/// encryption leaves dictionary names in the clear.
+fn encrypted_object_stream_fixture(streams: Vec<Stream>) -> Vec<u8> {
+    let (bytes, _) = encrypted_fixture_with("", |document| {
+        document.reference_table.cross_reference_type = XrefType::CrossReferenceTable;
+        for mut stream in streams {
+            stream.dict.set("Type", Object::Name(b"ObjStX".to_vec()));
+            document.add_object(stream);
+        }
+    });
+    let mut renamed = 0;
+    let mut bytes = bytes;
+    for index in 0..bytes.len().saturating_sub(6) {
+        if &bytes[index..index + 7] == b"/ObjStX" {
+            bytes[index + 6] = b'm';
+            renamed += 1;
+        }
+    }
+    assert!(renamed > 0, "fixture must contain the object streams");
+    bytes
+}
+
+#[test]
+fn encrypted_inputs_are_held_to_the_load_time_limits() {
+    // The library skips the load filter for encrypted inputs, so every
+    // load-time budget must still apply after decryption.
+    let bytes = encrypted_object_stream_fixture(vec![
+        compressed_empty_object_stream(256),
+        compressed_empty_object_stream(256),
+    ]);
+    let mut constrained = limits();
+    constrained.max_decoded_stream_bytes = 300;
+    constrained.max_total_object_stream_bytes = 400;
+    match parse(bytes.clone(), constrained) {
+        Err(Error::LimitExceeded {
+            resource: "PDF decoded object stream bytes",
+            limit: 400,
+        }) => {}
+        Err(other) => panic!("expected aggregate object-stream limit, got {other:?}"),
+        Ok(_) => panic!("an encrypted PDF must not bypass the object-stream budget"),
+    }
+    parse(bytes, limits()).expect("the same PDF fits the default fixture limits");
+
+    let mut truncated = compressed_empty_object_stream(4096);
+    truncated.content.truncate(truncated.content.len() / 2);
+    let bytes = encrypted_object_stream_fixture(vec![truncated]);
+    assert!(
+        matches!(parse(bytes, limits()), Err(Error::Unresolved(_))),
+        "a truncated encrypted object stream must be rejected"
+    );
 }
 
 #[test]
@@ -1786,6 +1849,53 @@ fn validates_and_decodes_valid_flate_predictor_streams() {
         .flat_map(|row| std::iter::repeat_n(row, columns))
         .collect::<Vec<_>>();
     assert_eq!(decoded.bytes, expected);
+}
+
+#[test]
+fn refuses_per_filter_predictors_instead_of_skipping_them() {
+    // The library reads /DecodeParms only in dictionary form, so the array
+    // (per-filter) form would decode without its predictor: wrong bytes
+    // with no error.
+    let columns = 8_usize;
+    let mut encoded = Vec::new();
+    for row in 0..64 {
+        encoded.push(2);
+        encoded.extend(std::iter::repeat_n(u8::from(row > 0), columns));
+    }
+    let mut stream = Stream::new(dictionary! {}, encoded);
+    stream
+        .compress()
+        .expect("predictor fixture should compress");
+    assert!(stream.dict.get(b"Filter").is_ok());
+    stream.dict.set(
+        "DecodeParms",
+        vec![Object::Dictionary(dictionary! {
+            "Predictor" => 12,
+            "Columns" => i64::try_from(columns).expect("fits"),
+        })],
+    );
+    let (bytes, ids) = fixture_with_replaced_content(stream);
+    let pdf = parse(bytes, limits()).expect("fixture should parse");
+    let result = pdf.decoded_stream(object_ref(ids.content));
+    assert!(
+        matches!(result, Err(Error::Unsupported(_))),
+        "{:?}",
+        result.map(|decoded| decoded.bytes)
+    );
+
+    // A per-filter entry without a predictor changes nothing and decodes.
+    let mut stream = Stream::new(dictionary! {}, CONTENT.to_vec());
+    stream.compress().expect("fixture should compress");
+    assert!(stream.dict.get(b"Filter").is_ok());
+    stream.dict.set("DecodeParms", vec![Object::Null]);
+    let (bytes, ids) = fixture_with_replaced_content(stream);
+    let pdf = parse(bytes, limits()).expect("fixture should parse");
+    assert_eq!(
+        pdf.decoded_stream(object_ref(ids.content))
+            .expect("null parameters decode")
+            .bytes,
+        CONTENT
+    );
 }
 
 fn handwritten_truncated_object_stream_fixture() -> Vec<u8> {

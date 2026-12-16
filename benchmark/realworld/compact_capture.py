@@ -3,7 +3,7 @@
 
 This tool reads the full reports and summary rows written by the removed
 ``pdfbench revisions`` runner. Current flow captures are compact at the source
-(``--native-text-only --json``) and do not need this conversion. The tool is
+(``pdfdelta flow --json``) and do not need this conversion. The tool is
 kept only so archived full reports can be compacted and pruned with their
 hashes intact.
 """
