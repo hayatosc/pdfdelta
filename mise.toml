@@ -1,11 +1,14 @@
 [tools]
+arbitre = "3.2.0"
+hk = "2.19.0"
 jq = "1.8.2"
 rust = "1.98.0"
+shellcheck = "0.12.0"
 
 [tasks.ci]
 description = "Run the CI quality gate"
 run = [
-  "cargo fmt --all -- --check",
+  "hk check --all",
   "cargo clippy --workspace --all-targets --all-features --locked -- -D warnings",
   "cargo test --workspace --locked",
   "cargo test --workspace --locked --all-features --lib",
@@ -95,3 +98,7 @@ run = [
   "cargo +nightly fuzz run text_comparison -- -max_total_time=30 -max_len=65536",
   "cargo +nightly fuzz run native_evidence fuzz/corpus/native_evidence fuzz/corpus/parser_entry -- -max_total_time=30 -max_len=65536",
 ]
+
+[tasks.pre-commit]
+description = "Run the hk pre-commit hook manually"
+run = "hk run pre-commit"

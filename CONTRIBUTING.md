@@ -18,6 +18,19 @@ mise tasks ls --local           # list development and benchmark tasks
 
 Plain `cargo` works as well; each mise task is a thin wrapper.
 
+Git hooks use [hk](https://hk.jdx.dev/) (installed by mise). To have commits
+checked and fixed automatically, install the hook once per clone:
+
+```bash
+hk install --mise
+```
+
+The pre-commit hook runs rustfmt, whitespace fixers, shellcheck, and
+[arbitre](https://arbitre.jdx.dev/) on staged files; `hk check` / `hk fix`
+run the same steps on demand, and `mise run pre-commit` runs the hook
+manually. Clippy and the test suite stay out of the hook because they take
+minutes; they run in the quality gate below.
+
 ## Workspace layout
 
 ```text
@@ -45,13 +58,16 @@ mise run ci
 It is equivalent to:
 
 ```bash
-cargo fmt --all -- --check
+hk check --all    # rustfmt, whitespace, shellcheck, arbitre (GitHub Actions lint)
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace
 cargo test --workspace --all-features --lib
 RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps --all-features --document-private-items
 cargo run -p pdfdelta-bench -- verify
 ```
+
+arbitre's rules are configured in [`.github/arbitre.yaml`](.github/arbitre.yaml);
+CI additionally sets `ARBITRE_ONLINE=1` so its online checks run there.
 
 Clippy enforces the `all`, `pedantic`, `correctness`, and `suspicious` groups.
 The intentionally allowed pedantic lints are documented in `Cargo.toml`.

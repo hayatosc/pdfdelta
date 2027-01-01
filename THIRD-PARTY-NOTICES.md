@@ -431,7 +431,3 @@ This Font Software is licensed under the SIL Open Font License, Version 1.1 (cop
 
 The remainder of this repository is licensed under the MIT License in
 `LICENSE`, except where a file or component states otherwise.
-
-
-
-
