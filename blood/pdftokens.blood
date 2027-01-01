@@ -1,0 +1,3462 @@
+//! Token-stream construction and furniture splitting, ported from
+//! `crates/pdfdelta-diff/src/lib.rs` (the `tokens_with_options` ->
+//! `stream_from_layout` path) and all of `crates/pdfdelta-diff/src/furniture.rs`.
+//!
+//! This file is deliberately in the root namespace (no `namespace` line):
+//! `pdfdelta.Rect` in `model.blood` is the token-bounds rectangle
+//! `{x0, y0, x1, y1}` while `Rect`/`Vec2`/`Glyph` here are the glyph-geometry
+//! types of `pdfmodel.blood`; the two `Rect` definitions would collide inside
+//! `namespace pdfdelta`.
+//!
+//! Seams (owned by parallel workers, mirrored here exactly so integration is a
+//! mechanical swap):
+//! - `Line`/`Block`/`LineOptions`/`BlockOptions` mirror
+//!   `crates/pdfdelta-core/src/layout/{line,block}.rs` and are replaced by
+//!   `pdflayout.blood`. They are unused by the token path itself (layout
+//!   reconstructs them); they exist here only as the integration vocabulary.
+//! - `ComparableBlock`/`ComparableToken`/`TextSource`/`MappedText` and the
+//!   other normalize types mirror `crates/pdfdelta-core/src/normalize/mod.rs`
+//!   and are replaced by `pdfnormalize.blood`. The `MappedText` projection
+//!   methods (`comparable_tokens_with_sources`, validation, referenced-glyph
+//!   traversal) are ported here because `block_tokens` and
+//!   `stream_from_layout` call them; expect duplication with the normalize
+//!   port.
+//! - `tokens()`/`tokens_with_options()` cannot exist until the layout and
+//!   normalize seams land (they call `reconstruct_lines`,
+//!   `reconstruct_blocks` and `normalize_blocks_for_diff`).
+//!   `tokens_from_normalized` below is the exact post-reconstruction half of
+//!   `tokens_with_options`; the integrator wires the reconstruction calls in.
+//!
+//! Evidence intentionally not computed: the Rust `Token` fields `uncertain`,
+//! `font_size`, `raw`, `position` and `normalization` are presentation
+//! evidence that `model.blood`'s `Token` — the diff engine's input type and
+//! the oracle's comparison surface — does not carry. They are pure outputs
+//! that never influence token identity, control flow, or the byte-exact
+//! oracle, so their computations (`token_font_size`, `token_raw_text`,
+//! `source_position`, the normalization mask OR-ing) are omitted. See the
+//! final report for this and other documented deviations.
+
+// ============================================================================
+// Seam mirror: layout types (layout/line.rs, layout/block.rs).
+// Newtype ids are flattened to their inner integers; `RangeInclusive<u32>` is
+// mirrored as an inclusive pair struct.
+// ============================================================================
+
+/// Strong text direction derived from decoded glyph text.
+@derive(Copy, std.Eq)
+pub enum LineTextDirection {
+    LeftToRight,
+    RightToLeft,
+    Neutral,
+    Mixed,
+    Unknown,
+}
+
+/// Layout mirror of `SyntheticSpace`.
+@derive(Copy, std.Eq)
+pub struct SyntheticSpace {
+    pub preceding: u64,
+    pub following: u64,
+}
+
+/// Inclusive raw glyph paint-order extent (`RangeInclusive<u32>`).
+@derive(Copy, std.Eq)
+pub struct RenderOrderRange {
+    pub start: u32,
+    pub end: u32,
+}
+
+/// Layout mirror of `Line`.
+pub struct Line {
+    pub id: u64,
+    pub page: u32,
+    pub glyphs: Vec<u64>,
+    pub synthetic_spaces: Vec<SyntheticSpace>,
+    pub bbox: Rect,
+    pub baseline: Vec2,
+    pub direction: Vec2,
+    pub text_direction: LineTextDirection,
+    pub render_order: RenderOrderRange,
+}
+
+/// Layout mirror of `LineOptions`.
+@derive(Copy)
+pub struct LineOptions {
+    pub max_baseline_distance_ratio: f64,
+    pub min_cross_axis_overlap_ratio: f64,
+    pub min_direction_similarity: f64,
+    pub max_inline_gap_font_size_ratio: f64,
+    pub max_script_font_size_ratio: f64,
+    pub space_gap_font_size_ratio: f64,
+    pub space_gap_advance_ratio: f64,
+}
+
+/// `LineOptions::default()`.
+priv fn line_options_default() -> LineOptions {
+    LineOptions {
+        max_baseline_distance_ratio: 0.25,
+        min_cross_axis_overlap_ratio: 0.25,
+        min_direction_similarity: 0.98,
+        max_inline_gap_font_size_ratio: 1.5,
+        max_script_font_size_ratio: 2.0,
+        space_gap_font_size_ratio: 0.125,
+        space_gap_advance_ratio: 0.25,
+    }
+}
+
+/// Layout mirror of `BlockRole`.
+@derive(Copy, std.Eq)
+pub enum BlockRole {
+    Body,
+    RepeatedHeader,
+    RepeatedFooter,
+}
+
+/// Layout mirror of `Block`.
+pub struct Block {
+    pub id: u64,
+    pub lines: Vec<u64>,
+    pub role: BlockRole,
+}
+
+/// Layout mirror of `BlockOptions`.
+pub struct BlockOptions {
+    pub vertical_proximity_weight: f64,
+    pub horizontal_overlap_weight: f64,
+    pub indent_similarity_weight: f64,
+    pub font_continuity_weight: f64,
+    pub min_join_score: f64,
+    pub max_vertical_gap_height_ratio: f64,
+    pub max_indent_height_ratio: f64,
+    pub min_horizontal_overlap_ratio: f64,
+    pub min_font_similarity: f64,
+    pub max_cross_page_indent_height_ratio: f64,
+    pub min_cross_page_horizontal_overlap_ratio: f64,
+    pub min_cross_page_font_similarity: f64,
+    pub max_cross_page_cadence_difference: f64,
+    pub repeated_edge_line_limit: u64,
+    pub repeated_min_pages: u64,
+    pub min_repeated_margin_font_similarity: f64,
+}
+
+/// `BlockOptions::default()`.
+priv fn block_options_default() -> BlockOptions {
+    BlockOptions {
+        vertical_proximity_weight: 0.25,
+        horizontal_overlap_weight: 0.25,
+        indent_similarity_weight: 0.25,
+        font_continuity_weight: 0.25,
+        min_join_score: 0.75,
+        max_vertical_gap_height_ratio: 0.8,
+        max_indent_height_ratio: 0.5,
+        min_horizontal_overlap_ratio: 0.8,
+        min_font_similarity: 0.8,
+        max_cross_page_indent_height_ratio: 0.25,
+        min_cross_page_horizontal_overlap_ratio: 0.9,
+        min_cross_page_font_similarity: 0.9,
+        max_cross_page_cadence_difference: 0.1,
+        repeated_edge_line_limit: 1,
+        repeated_min_pages: 3,
+        min_repeated_margin_font_similarity: 0.95,
+    }
+}
+
+// ============================================================================
+// Seam mirror: normalize types (normalize/mod.rs).
+// `TextSourceAtoms`' Single/Many representation is allocation detail with no
+// observable effect, so `atoms` is a plain vector here. `FontProgramHash` and
+// the `GlyphId`/`PageId`/`BlockId`/`LineId` newtypes flatten to `Vec<u8>`,
+// `u64`, `u32`, `u64`, `u64`.
+// ============================================================================
+
+/// Normalize mirror of `ScalarRange` (`usize` halves as `u64`).
+@derive(Copy, std.Eq)
+pub struct ScalarRange {
+    pub start: u64,
+    pub end: u64,
+}
+
+/// Normalize mirror of `TextSourceAtom`; the boxed pair flattens to two ids.
+@derive(Copy)
+pub enum TextSourceAtom {
+    Glyph(u64),
+    SyntheticSpace(u64, u64),
+    LineBreak(u64, u64),
+}
+
+/// Normalize mirror of `TextSource`.
+pub struct TextSource {
+    pub atoms: Vec<TextSourceAtom>,
+}
+
+/// `TextSource::default()`: empty atoms.
+priv fn text_source_empty() -> TextSource {
+    TextSource { atoms: [] }
+}
+
+/// Normalize mirror of `FontSizeSignature`: sorted, deduplicated IEEE-754 bit
+/// patterns, never empty when constructed through `font_size_signature_new`.
+pub struct FontSizeSignature {
+    pub bits: Vec<u64>,
+}
+
+/// `FontSizeSignature::new`: positive finite sizes only, else none.
+priv fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
+    if sizes.len() == 0 {
+        return .None
+    }
+    for size in sizes {
+        if !std.f64.is_finite(size) || size <= 0.0 {
+            return .None
+        }
+    }
+    let bits: Vec<u64> = []
+    for size in sizes {
+        bits.push(std.f64.to_bits(size))
+    }
+    bits.sort()
+    let deduped: Vec<u64> = []
+    for i in 0..bits.len() {
+        if i == 0 || bits[i] != bits[i - 1] {
+            deduped.push(bits[i])
+        }
+    }
+    .Some(FontSizeSignature { bits: deduped })
+}
+
+/// Normalize mirror of `PositionSignature` (exact bit-pattern geometry).
+@derive(Copy, std.Eq)
+pub struct PositionSignature {
+    pub baseline_x: u64,
+    pub baseline_y: u64,
+    pub direction_x: u64,
+    pub direction_y: u64,
+}
+
+priv fn canonical_f64_bits(value: f64) -> u64 {
+    if value == 0.0 {
+        std.f64.to_bits(0.0)
+    } else {
+        std.f64.to_bits(value)
+    }
+}
+
+/// `PositionSignature::new`: finite geometry and a non-zero direction, else
+/// none. Zero-bit canonicalization maps `-0.0` to `+0.0` exactly like Rust.
+priv fn position_signature_new(baseline: Vec2, direction: Vec2) -> Option<PositionSignature> {
+    if !std.f64.is_finite(baseline.x) || !std.f64.is_finite(baseline.y)
+        || !std.f64.is_finite(direction.x) || !std.f64.is_finite(direction.y)
+        || (direction.x == 0.0 && direction.y == 0.0) {
+        return .None
+    }
+    .Some(PositionSignature {
+        baseline_x: canonical_f64_bits(baseline.x),
+        baseline_y: canonical_f64_bits(baseline.y),
+        direction_x: canonical_f64_bits(direction.x),
+        direction_y: canonical_f64_bits(direction.y),
+    })
+}
+
+/// The normalized-page baseline represented by this signature.
+priv fn position_signature_baseline(s: PositionSignature) -> Vec2 {
+    Vec2 { x: std.f64.from_bits(s.baseline_x), y: std.f64.from_bits(s.baseline_y) }
+}
+
+/// The text direction represented by this signature.
+priv fn position_signature_direction(s: PositionSignature) -> Vec2 {
+    Vec2 { x: std.f64.from_bits(s.direction_x), y: std.f64.from_bits(s.direction_y) }
+}
+
+/// Normalize mirror of `ComparableToken`. The scalar is a Unicode scalar
+/// value as `u32` (Rust `char`).
+pub enum ComparableToken {
+    Scalar(u32),
+    Unmapped { font_hash: Vec<u8>, glyph_id: u16 },
+}
+
+/// Normalize mirror of `UnmappedToken`.
+pub struct UnmappedToken {
+    pub scalar_index: u64,
+    pub font_hash: Vec<u8>,
+    pub glyph_id: u16,
+    pub source: TextSource,
+}
+
+/// Normalize mirror of `SourceMapEntry`.
+pub struct SourceMapEntry {
+    pub output_range: ScalarRange,
+    pub source: TextSource,
+}
+
+/// Normalize mirror of `MappedText`.
+pub struct MappedText {
+    pub text: str,
+    pub source_map: Vec<SourceMapEntry>,
+    pub unmapped: Vec<UnmappedToken>,
+}
+
+/// Normalize mirror of `NormalizationKind` (bit positions matter downstream).
+@derive(Copy, std.Eq)
+pub enum NormalizationKind {
+    Nfc,
+    SoftLineBreak,
+    WhitespaceCollapse,
+    HyphenationJoin,
+    LigatureExpansion,
+}
+
+/// Normalize mirror of `NormalizationEvent`.
+pub struct NormalizationEvent {
+    pub kind: NormalizationKind,
+    pub raw_range: ScalarRange,
+    pub canonical_range: ScalarRange,
+    pub source: TextSource,
+}
+
+/// Normalize mirror of `NormalizationIssueKind`.
+@derive(Copy, std.Eq)
+pub enum NormalizationIssueKind {
+    AmbiguousLineBreak,
+}
+
+/// Normalize mirror of `NormalizationIssue`.
+pub struct NormalizationIssue {
+    pub kind: NormalizationIssueKind,
+    pub raw_range: ScalarRange,
+    pub source: TextSource,
+}
+
+/// Normalize mirror of `BlockText`.
+pub struct BlockText {
+    pub block: u64,
+    pub role: BlockRole,
+    pub raw: MappedText,
+    pub canonical: MappedText,
+    pub matching: str,
+    pub matching_tokens: Vec<ComparableToken>,
+    pub numeric_mask_applied: bool,
+    pub normalization_events: Vec<NormalizationEvent>,
+    pub issues: Vec<NormalizationIssue>,
+    pub pages: Vec<u32>,
+    pub font_size_signatures: Option<Vec<FontSizeSignature>>,
+    pub position_signatures: Option<Vec<PositionSignature>>,
+    pub line_breaks: Option<Vec<u64>>,
+    pub page_breaks: Option<Vec<u64>>,
+}
+
+/// Normalize mirror of `ComparableBlock`.
+pub struct ComparableBlock {
+    pub text: BlockText,
+    pub raw_tokens: Vec<Option<str>>,
+    pub normalization: Vec<u8>,
+}
+
+/// `MappedText::validated_token_counts`. Error precedence matches Rust: the
+/// unresolved-index check runs before the count-overflow check. The overflow
+/// limit error maps to `LimitContentOperators` (the generic limit fallback).
+priv fn validated_token_counts(m: MappedText) -> (u64, u64) fails { pdfdelta.PdfError } {
+    let scalar_count = std.text.char_count(m.text)
+    let previous_index: u64 = 0
+    for i in 0..m.unmapped.len() {
+        let si = m.unmapped[i].scalar_index
+        if si > scalar_count || si < previous_index {
+            fail pdfdelta.PdfError.UnresolvedContent
+        }
+        previous_index = si
+    }
+    if scalar_count > std.u64.MAX - m.unmapped.len() {
+        fail pdfdelta.PdfError.LimitContentOperators
+    }
+    (scalar_count, scalar_count + m.unmapped.len())
+}
+
+/// `MappedText::validate_source_map`.
+priv fn validate_source_map(m: MappedText, scalar_count: u64) fails { pdfdelta.PdfError } {
+    let previous_end: u64 = 0
+    for i in 0..m.source_map.len() {
+        let range = m.source_map[i].output_range
+        if range.start > range.end || range.end > scalar_count || range.start < previous_end {
+            fail pdfdelta.PdfError.UnresolvedContent
+        }
+        previous_end = range.end
+    }
+}
+
+priv fn clone_text_source_atom(a: TextSourceAtom) -> TextSourceAtom {
+    match a {
+        .Glyph(id) => TextSourceAtom.Glyph(id),
+        .SyntheticSpace(x, y) => TextSourceAtom.SyntheticSpace(x, y),
+        .LineBreak(x, y) => TextSourceAtom.LineBreak(x, y),
+    }
+}
+
+priv fn clone_text_source(s: TextSource) -> TextSource {
+    let atoms: Vec<TextSourceAtom> = []
+    for i in 0..s.atoms.len() {
+        atoms.push(clone_text_source_atom(s.atoms[i]))
+    }
+    TextSource { atoms }
+}
+
+/// `MappedText::comparable_tokens_with_sources`: comparable tokens paired
+/// with their source evidence in canonical order.
+priv fn comparable_tokens_with_sources(
+    m: MappedText,
+) -> Vec<(ComparableToken, TextSource)> fails { pdfdelta.PdfError } {
+    let counts = validated_token_counts(m)?
+    let scalar_count = counts.0
+    let _token_count = counts.1
+    validate_source_map(m, scalar_count)?
+    let tokens: Vec<(ComparableToken, TextSource)> = []
+    let unmapped_index: u64 = 0
+    let source_index: u64 = 0
+    let index: u64 = 0
+    for scalar in m.text.chars() {
+        while unmapped_index < m.unmapped.len() && m.unmapped[unmapped_index].scalar_index == index {
+            tokens.push((
+                ComparableToken.Unmapped {
+                    font_hash: m.unmapped[unmapped_index].font_hash.clone(),
+                    glyph_id: m.unmapped[unmapped_index].glyph_id,
+                },
+                clone_text_source(m.unmapped[unmapped_index].source),
+            ))
+            unmapped_index += 1
+        }
+        while source_index < m.source_map.len() && m.source_map[source_index].output_range.end <= index {
+            source_index += 1
+        }
+        let source = text_source_empty()
+        if source_index < m.source_map.len() {
+            let range = m.source_map[source_index].output_range
+            if range.start <= index && index < range.end {
+                source = clone_text_source(m.source_map[source_index].source)
+            }
+        }
+        let su: u32 = scalar
+        tokens.push((ComparableToken.Scalar(su), source))
+        index += 1
+    }
+    while unmapped_index < m.unmapped.len() {
+        tokens.push((
+            ComparableToken.Unmapped {
+                font_hash: m.unmapped[unmapped_index].font_hash.clone(),
+                glyph_id: m.unmapped[unmapped_index].glyph_id,
+            },
+            clone_text_source(m.unmapped[unmapped_index].source),
+        ))
+        unmapped_index += 1
+    }
+    tokens
+}
+
+priv fn visit_source_glyphs(source: TextSource, mut out: Vec<u64>) {
+    for i in 0..source.atoms.len() {
+        match source.atoms[i] {
+            .Glyph(id) => out.push(id),
+            .SyntheticSpace(x, y) => {
+                out.push(x)
+                out.push(y)
+            },
+            .LineBreak(x, y) => {
+                out.push(x)
+                out.push(y)
+            },
+        }
+    }
+}
+
+/// `MappedText::for_each_referenced_glyph` specialized for the
+/// `ReferencedGlyphs` membership set: visits exactly the same ids in the same
+/// order (the order is unobservable through a membership set, but preserved).
+priv fn mark_referenced_glyphs(m: MappedText, mut r: ReferencedGlyphs) {
+    let scalar_count = std.text.char_count(m.text)
+    for i in 0..m.source_map.len() {
+        // Source entries are non-empty and end at or before the scalar count,
+        // so the empty whole-text range contains none and a non-empty one
+        // contains all of them.
+        if m.source_map[i].output_range.start < scalar_count {
+            let ids: Vec<u64> = []
+            visit_source_glyphs(m.source_map[i].source, mut ids)
+            for id in ids {
+                referenced_insert(mut r, id)
+            }
+        }
+    }
+    for i in 0..m.unmapped.len() {
+        let si = m.unmapped[i].scalar_index
+        let in_range = if scalar_count == 0 { si == 0 } else { si < scalar_count }
+        if in_range {
+            let ids: Vec<u64> = []
+            visit_source_glyphs(m.unmapped[i].source, mut ids)
+            for id in ids {
+                referenced_insert(mut r, id)
+            }
+        }
+    }
+}
+
+// ============================================================================
+// Token-stream types (pdfdelta-diff lib.rs). Tokens reuse `pdfdelta.Token`
+// from `model.blood`; glyph ids flatten to `u64` and page ids to `u32`.
+// ============================================================================
+
+/// Per-page glyph accounting for one token stream.
+@derive(Copy, std.Eq)
+pub struct PageConservation {
+    pub page: u32 = 0,
+    pub visible: u64 = 0,
+    pub used: u64 = 0,
+}
+
+/// Glyph accounting for one token stream.
+pub struct Conservation {
+    pub visible: u64 = 0,
+    pub used: u64 = 0,
+    pub pages: Vec<PageConservation> = [],
+}
+
+/// Whether every visible glyph is accounted for.
+priv fn conservation_is_complete(c: Conservation) -> bool {
+    c.used == c.visible
+}
+
+/// Flattened token sequence of one document.
+pub struct TokenStream {
+    pub tokens: Vec<pdfdelta.Token>,
+    pub source_glyphs: Vec<Vec<u64>>,
+    pub furniture: Vec<FurnitureLine>,
+    pub conservation: Conservation,
+}
+
+/// One repeated furniture line of a document.
+pub struct FurnitureLine {
+    /// Line text with every digit run replaced by `0`.
+    pub text: str,
+    /// Pages on which the masked text occurs, sorted and deduplicated.
+    pub pages: Vec<u32>,
+    /// Number of line occurrences, including several on one page.
+    pub occurrences: u64,
+    /// Source glyph ids of every removed occurrence, in token order.
+    pub glyphs: Vec<u64>,
+}
+
+/// Direction of one furniture change. Declaration order is significant:
+/// `Added` sorts before `Removed` exactly as in Rust.
+@derive(Copy, std.Eq)
+pub enum FurnitureKind {
+    Added,
+    Removed,
+}
+
+priv fn furniture_kind_ord(k: FurnitureKind) -> u8 {
+    match k {
+        FurnitureKind.Added => 0,
+        FurnitureKind.Removed => 1,
+    }
+}
+
+/// One furniture line added or removed between revisions.
+pub struct FurnitureChange {
+    pub kind: FurnitureKind,
+    pub text: str,
+    pub old_pages: Vec<u32>,
+    pub new_pages: Vec<u32>,
+}
+
+// ============================================================================
+// f64 helpers replicating exact Rust semantics.
+// ============================================================================
+
+/// `f64::midpoint` exactly as implemented in Rust core (`num/f64.rs`):
+/// `(a + b) * 0.5` when no overflow is possible, halves summed otherwise.
+priv fn f64_midpoint(a: f64, b: f64) -> f64 {
+    let hi = std.f64.MAX * 0.5
+    let abs_a = std.f64.abs(a)
+    let abs_b = std.f64.abs(b)
+    if abs_a <= hi && abs_b <= hi {
+        (a + b) * 0.5
+    } else {
+        a * 0.5 + b * 0.5
+    }
+}
+
+/// Monotonic key for `f64::total_cmp`: negatives order by descending bits,
+/// non-negatives by ascending bits.
+priv fn f64_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    let sign = bits >> 63
+    if sign == 1 {
+        bits ^ 0xffffffffffffffff
+    } else {
+        bits ^ 0x8000000000000000
+    }
+}
+
+priv fn f64_total_cmp_ordering(a: f64, b: f64) -> Ordering {
+    let ka = f64_total_key(a)
+    let kb = f64_total_key(b)
+    if ka < kb {
+        .Less
+    } else if ka > kb {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// ============================================================================
+// Scalar classification helpers (Unicode semantics shared with Rust `char`,
+// modulo the Unicode data version — see the final report).
+// ============================================================================
+
+priv fn scalar_is_whitespace(c: u32) -> bool {
+    std.text.is_whitespace(std.text.Char(c))
+}
+
+priv fn scalar_is_alphanumeric(c: u32) -> bool {
+    std.text.is_alphanumeric(std.text.Char(c))
+}
+
+priv fn scalar_is_alphabetic(c: u32) -> bool {
+    std.text.is_alphabetic(std.text.Char(c))
+}
+
+priv fn scalar_is_ascii_digit(c: u32) -> bool {
+    c >= 48 && c <= 57
+}
+
+/// `is_cjk_scalar`: Han, kana, Hangul, and CJK punctuation tokenize one
+/// scalar at a time. Exact range list from lib.rs.
+priv fn is_cjk_scalar(scalar: u32) -> bool {
+    (scalar >= 0x1100 && scalar <= 0x11ff)
+        || (scalar >= 0x2e80 && scalar <= 0x2eff)
+        || (scalar >= 0x2f00 && scalar <= 0x2fdf)
+        || (scalar >= 0x3000 && scalar <= 0x303f)
+        || (scalar >= 0x3040 && scalar <= 0x309f)
+        || (scalar >= 0x30a0 && scalar <= 0x30ff)
+        || (scalar >= 0x3130 && scalar <= 0x318f)
+        || (scalar >= 0x31f0 && scalar <= 0x31ff)
+        || (scalar >= 0x3200 && scalar <= 0x33ff)
+        || (scalar >= 0x3400 && scalar <= 0x4dbf)
+        || (scalar >= 0x4e00 && scalar <= 0x9fff)
+        || (scalar >= 0xa960 && scalar <= 0xa97f)
+        || (scalar >= 0xac00 && scalar <= 0xd7af)
+        || (scalar >= 0xd7b0 && scalar <= 0xd7ff)
+        || (scalar >= 0xf900 && scalar <= 0xfaff)
+        || (scalar >= 0xfe10 && scalar <= 0xfe1f)
+        || (scalar >= 0xfe30 && scalar <= 0xfe4f)
+        || (scalar >= 0xff00 && scalar <= 0xffef)
+        || (scalar >= 0x1b000 && scalar <= 0x1b16f)
+        || (scalar >= 0x20000 && scalar <= 0x2fa1f)
+        || (scalar >= 0x30000 && scalar <= 0x323af)
+}
+
+/// Encodes the stable identity of one unmapped glyph as token text: the
+/// object-replacement character, the identity source label, lowercase hex of
+/// the hash bytes, a colon, and the decimal glyph id.
+priv fn unmapped_token_text(font_hash: [u8], glyph_id: u16) -> str {
+    let digits: Vec<u8> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let kind = match font_hash_identity_source(font_hash) {
+        GlyphIdentitySource.Name => "name",
+        GlyphIdentitySource.Outline => "outline",
+        GlyphIdentitySource.Program => "program",
+    }
+    let text: str = ""
+    std.text.push_scalar(mut text, 0xfffc)
+    text.push(kind)
+    text.push(":")
+    for byte in font_hash {
+        let hi = byte / 16
+        let lo = byte % 16
+        std.text.push_scalar(mut text, digits[hi.to_u64()].to_u32())
+        std.text.push_scalar(mut text, digits[lo.to_u64()].to_u32())
+    }
+    text.push(":")
+    let gid = glyph_id.to_u64()
+    text.push("${gid}")
+    text
+}
+
+// ============================================================================
+// Document preparation, conservation accounting, and glyph lookup.
+// ============================================================================
+
+/// `visible_document`: limits a document to comparison-visible glyphs. The
+/// displacement sidecar is dropped rather than filtered: nothing on the token
+/// path ever reads displacements, so the difference against
+/// `Document::filtered_displacements` is unobservable (documented deviation).
+priv fn visible_document(document: GlyphDocument) -> GlyphDocument {
+    let kept: Vec<Glyph> = []
+    for i in 0..document.items.len() {
+        if glyph_is_comparison_visible(document.items[i]) {
+            kept.push(clone_glyph(document.items[i]))
+        }
+    }
+    let vector_lines: Vec<VectorLine> = []
+    for i in 0..document.vector_lines.len() {
+        vector_lines.push(document.vector_lines[i])
+    }
+    GlyphDocument {
+        items: kept,
+        vector_lines,
+        marked_content: [],
+        displacements: [],
+        non_text_paint_bounds: [],
+    }
+}
+
+priv fn clone_glyph(g: Glyph) -> Glyph {
+    Glyph {
+        id: g.id,
+        text: clone_decoded_text(g.text),
+        raw_code: g.raw_code.clone(),
+        page: g.page,
+        bbox: g.bbox,
+        baseline: g.baseline,
+        direction: g.direction,
+        font_id: g.font_id,
+        font_size: g.font_size,
+        render_order: g.render_order,
+        render_mode: g.render_mode,
+        crop_status: g.crop_status,
+        path_clip_status: g.path_clip_status,
+        provenance: g.provenance,
+    }
+}
+
+priv fn clone_decoded_text(t: DecodedText) -> DecodedText {
+    match t {
+        .Mapped(s) => DecodedText.Mapped(s.clone()),
+        .Unmapped(hash, glyph_id) => DecodedText.Unmapped(hash.clone(), glyph_id),
+    }
+}
+
+/// `page_glyph_counts`: glyphs per page. Rust picks a direct table or a hash
+/// map depending on page-id density; both produce identical counts, and the
+/// only consumer sorts by page afterwards, so a single ordered implementation
+/// is exact.
+priv fn page_glyph_counts(glyphs: [Glyph]) -> Map<u32, u64> {
+    let counts: Map<u32, u64> = Map.new()
+    for i in 0..glyphs.len() {
+        let page = glyphs[i].page
+        let existing = counts.get(page) ?? 0
+        counts.insert(page, existing + 1)
+    }
+    counts
+}
+
+/// `conservation_of`: glyph accounting for one document.
+priv fn conservation_of(visible: GlyphDocument) -> Conservation {
+    let counts = page_glyph_counts(visible.items)
+    let entries: Vec<(u32, u64)> = []
+    for key in counts.keys_view() {
+        let count = counts.get(key) ?? 0
+        entries.push((key, count))
+    }
+    entries.sort_by { left, right =>
+        if left.0 < right.0 {
+            .Less
+        } else if left.0 > right.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    let pages: Vec<PageConservation> = []
+    for pair in entries {
+        pages.push(PageConservation { page: pair.0, visible: pair.1, used: pair.1 })
+    }
+    Conservation {
+        visible: visible.items.len(),
+        used: visible.items.len(),
+        pages,
+    }
+}
+
+/// Id lookup for comparison-visible glyphs, mirroring `GlyphLookup`. Dense
+/// ids use a direct slot vector of item indices (slot value is index + 1, so
+/// 0 means empty); sparse or duplicated ids use an id-sorted vector. Rust
+/// stores glyph references; item indices are the ownership-safe equivalent.
+pub struct GlyphLookup {
+    pub direct: Vec<u64>,
+    pub sorted: Vec<(u64, u64)>,
+    pub is_dense: bool,
+}
+
+/// `GlyphLookup::new`: indexes every glyph of the document.
+priv fn glyph_lookup_new(items: [Glyph]) -> GlyphLookup {
+    let max_id: u64 = 0
+    let have_max = false
+    for i in 0..items.len() {
+        if !have_max || items[i].id > max_id {
+            max_id = items[i].id
+            have_max = true
+        }
+    }
+    let width: u64 = 0
+    let have_width = false
+    if have_max && max_id < std.u64.MAX {
+        let candidate = max_id + 1
+        let cap = std.u64.saturating_mul(items.len(), 2)
+        let bound = if cap > 1024 { cap } else { 1024 }
+        if candidate <= bound {
+            width = candidate
+            have_width = true
+        }
+    }
+    if have_width {
+        let direct: Vec<u64> = Vec.filled(width, 0)
+        let unique = for i in 0..items.len() {
+            let slot = items[i].id
+            if direct[slot] != 0 {
+                break false
+            }
+            direct[slot] = i + 1
+        } else {
+            true
+        }
+        if unique {
+            return GlyphLookup { direct, sorted: [], is_dense: true }
+        }
+    }
+    let entries: Vec<(u64, u64)> = []
+    for i in 0..items.len() {
+        entries.push((items[i].id, i))
+    }
+    entries.sort_by { left, right =>
+        if left.0 < right.0 {
+            .Less
+        } else if left.0 > right.0 {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+    GlyphLookup { direct: [], sorted: entries, is_dense: false }
+}
+
+/// `GlyphLookup::get`: the item index of one glyph id, when present.
+priv fn glyph_lookup_get(l: GlyphLookup, id: u64) -> Option<u64> {
+    if l.is_dense {
+        if id < l.direct.len() {
+            let slot = l.direct[id]
+            if slot != 0 {
+                return .Some(slot - 1)
+            }
+        }
+        return .None
+    }
+    let lo: u64 = 0
+    let hi: u64 = l.sorted.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_id = l.sorted[mid].0
+        if mid_id == id {
+            return .Some(l.sorted[mid].1)
+        }
+        if mid_id < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+/// `GlyphLookup::dense_len`.
+priv fn glyph_lookup_dense_len(l: GlyphLookup) -> Option<u64> {
+    if l.is_dense {
+        .Some(l.direct.len())
+    } else {
+        .None
+    }
+}
+
+/// Membership set for glyph ids referenced by block sources.
+pub struct ReferencedGlyphs {
+    pub dense: Vec<bool>,
+    pub hashed: Set<u64>,
+    pub is_dense: bool,
+}
+
+/// `ReferencedGlyphs::new`.
+priv fn referenced_glyphs_new(glyphs: GlyphLookup, capacity: u64) -> ReferencedGlyphs {
+    let dense_len = glyph_lookup_dense_len(glyphs)
+    if dense_len is .Some(len) {
+        return ReferencedGlyphs { dense: Vec.filled(len, false), hashed: Set.new(), is_dense: true }
+    }
+    ReferencedGlyphs { dense: [], hashed: Set.new(), is_dense: false }
+}
+
+/// `ReferencedGlyphs::insert`; out-of-range ids are a no-op exactly like Rust.
+priv fn referenced_insert(mut r: ReferencedGlyphs, id: u64) {
+    if r.is_dense {
+        if id < r.dense.len() {
+            r.dense[id] = true
+        }
+    } else {
+        let _inserted = r.hashed.insert(id)
+    }
+}
+
+/// `ReferencedGlyphs::contains`.
+priv fn referenced_contains(r: ReferencedGlyphs, id: u64) -> bool {
+    if r.is_dense {
+        if id < r.dense.len() {
+            return r.dense[id]
+        }
+        return false
+    }
+    r.hashed.contains(id)
+}
+
+// ============================================================================
+// Token construction (lib.rs).
+// ============================================================================
+
+/// The exact post-reconstruction half of `tokens_with_options` with the
+/// option defaults of `tokens()`: identical control flow given the normalize
+/// seam output, with `strip_furniture` and `retain_sources` fixed to
+/// `true`/`false` exactly as `tokens()` and `tokens_with_options()` pass.
+///
+/// At integration the full composition is:
+/// `visible_document` -> `reconstruct_lines` -> `reconstruct_blocks` ->
+/// `normalize_blocks_for_diff` -> `tokens_from_normalized`.
+priv fn tokens_from_normalized(
+    document: GlyphDocument,
+    blocks: [ComparableBlock],
+) -> TokenStream fails { pdfdelta.PdfError } {
+    let visible = visible_document(document)
+    let glyphs = glyph_lookup_new(visible.items)
+    let conservation = conservation_of(visible)
+    stream_from_layout(visible, glyphs, conservation, blocks, true, false)?
+}
+
+/// `stream_from_layout` with the normalize seam substituted: `blocks` is the
+/// output of `normalize_blocks_for_diff` rather than the inputs of the
+/// layout reconstruction. Everything after that call replicates lib.rs
+/// exactly, including error order.
+priv fn stream_from_layout(
+    visible: GlyphDocument,
+    glyphs: GlyphLookup,
+    conservation: Conservation,
+    blocks: [ComparableBlock],
+    strip_furniture: bool,
+    retain_sources: bool,
+) -> TokenStream fails { pdfdelta.PdfError } {
+    let block_count = blocks.len()
+    let tokens: Vec<pdfdelta.Token> = []
+    let source_glyphs: Vec<Vec<u64>> = []
+    let referenced = referenced_glyphs_new(glyphs, visible.items.len())
+    for index in 0..blocks.len() {
+        let bt = block_tokens(index, blocks[index], glyphs, visible.items, retain_sources)?
+        let block_tokens_out = bt.0
+        let block_sources = bt.1
+        if block_tokens_out.len() > 0 {
+            // A block boundary is always at least a line boundary, so the last
+            // token keeps the line-break evidence without a within-block offset.
+            block_tokens_out[block_tokens_out.len() - 1].line_break_after = true
+        }
+        if tokens.len() > 0 && block_tokens_out.len() > 0 {
+            let previous_page = tokens[tokens.len() - 1].page
+            let next_page = block_tokens_out[0].page
+            if previous_page != next_page {
+                tokens[tokens.len() - 1].page_break_after = true
+            }
+        }
+        // Canonical text is what tokenisation sees; white-space scalars are
+        // included so their source glyphs are accounted for even though they
+        // never become tokens themselves.
+        mark_referenced_glyphs(blocks[index].text.canonical, mut referenced)
+        tokens.append_move(move block_tokens_out)
+        if retain_sources {
+            source_glyphs.append_move(move block_sources)
+        }
+    }
+
+    // Every visible glyph is either referenced by a block source or emitted by
+    // the fallback below, so the fallback must visit exactly the unreferenced
+    // glyphs, in content-stream order.
+    let fallback: Map<u32, Vec<(pdfdelta.Token, u64)>> = Map.new()
+    for i in 0..visible.items.len() {
+        let glyph = visible.items[i]
+        if referenced_contains(referenced, glyph.id) {
+            continue
+        }
+        let entry = fallback.remove(glyph.page) ?? []
+        emit_fallback_tokens(glyph, block_count, mut entry)
+        fallback.insert(glyph.page, entry)
+    }
+    let merged = insert_fallback_tokens(tokens, source_glyphs, mut fallback)
+    let tokens2 = merged.0
+    let sources2 = merged.1
+    if strip_furniture {
+        let split_result = furniture_split(tokens2, sources2)
+        return TokenStream {
+            tokens: split_result.0,
+            source_glyphs: split_result.1,
+            furniture: split_result.2,
+            conservation: clone_conservation(conservation),
+        }
+    }
+    TokenStream {
+        tokens: tokens2,
+        source_glyphs: sources2,
+        furniture: [],
+        conservation: clone_conservation(conservation),
+    }
+}
+
+priv fn clone_conservation(c: Conservation) -> Conservation {
+    let pages: Vec<PageConservation> = []
+    for i in 0..c.pages.len() {
+        pages.push(c.pages[i])
+    }
+    Conservation { visible: c.visible, used: c.used, pages }
+}
+
+priv fn clone_token(t: pdfdelta.Token) -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: t.text.clone(),
+        page: t.page,
+        bounds: t.bounds,
+        block: t.block,
+        line_break_after: t.line_break_after,
+        page_break_after: t.page_break_after,
+    }
+}
+
+priv fn clone_glyph_ids(ids: [u64]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for id in ids {
+        out.push(id)
+    }
+    out
+}
+
+/// `insert_fallback_tokens`: appends each page's fallback tokens to the end
+/// of that page's token run in content-stream order; pages without any block
+/// tokens append afterwards, sorted by page.
+priv fn insert_fallback_tokens(
+    tokens: [pdfdelta.Token],
+    source_glyphs: [Vec<u64>],
+    mut fallback: Map<u32, Vec<(pdfdelta.Token, u64)>>,
+) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>) {
+    let retained = source_glyphs.len() > 0
+    let out: Vec<pdfdelta.Token> = []
+    let out_sources: Vec<Vec<u64>> = []
+    let next_source: u64 = 0
+    let current_page: Option<u32> = .None
+    for i in 0..tokens.len() {
+        let token_page = tokens[i].page
+        if current_page is .Some(p) && p != token_page {
+            let extra = fallback.remove(p)
+            if extra is .Some(items) {
+                for j in 0..items.len() {
+                    out.push(clone_token(items[j].0))
+                    if retained {
+                        out_sources.push([items[j].1])
+                    }
+                }
+            }
+        }
+        current_page = .Some(token_page)
+        out.push(clone_token(tokens[i]))
+        if retained {
+            if next_source < source_glyphs.len() {
+                out_sources.push(clone_glyph_ids(source_glyphs[next_source]))
+            } else {
+                out_sources.push([])
+            }
+            next_source += 1
+        }
+    }
+    if current_page is .Some(p) {
+        let extra = fallback.remove(p)
+        if extra is .Some(items) {
+            for j in 0..items.len() {
+                out.push(clone_token(items[j].0))
+                if retained {
+                    out_sources.push([items[j].1])
+                }
+            }
+        }
+    }
+    // Rust collects the surviving entries and sorts them by page; page keys
+    // are unique, so sorting the key vector is identical.
+    let remaining: Vec<u32> = []
+    for key in fallback.keys_view() {
+        remaining.push(key)
+    }
+    remaining.sort()
+    for page in remaining {
+        let items = fallback.get(page) ?? []
+        for j in 0..items.len() {
+            out.push(clone_token(items[j].0))
+            if retained {
+                out_sources.push([items[j].1])
+            }
+        }
+    }
+    (out, out_sources)
+}
+
+/// `emit_fallback_tokens`: tokenizes one visible glyph that no block
+/// referenced, preserving the exact word/punctuation/whitespace rules.
+priv fn emit_fallback_tokens(glyph: Glyph, block: u64, mut out: Vec<(pdfdelta.Token, u64)>) {
+    match glyph.text {
+        .Unmapped(font_hash, glyph_id) => {
+            push_fallback_token(mut out, unmapped_token_text(font_hash, glyph_id), glyph, block)
+        },
+        .Mapped(text) => {
+            let scalars: Vec<u32> = []
+            for c in text.chars() {
+                let u: u32 = c
+                scalars.push(u)
+            }
+            let index: u64 = 0
+            while index < scalars.len() {
+                let scalar = scalars[index]
+                if scalar_is_whitespace(scalar) {
+                    index += 1
+                } else if scalar_is_alphanumeric(scalar) && !is_cjk_scalar(scalar) {
+                    let word: str = ""
+                    while index < scalars.len()
+                        && scalar_is_alphanumeric(scalars[index])
+                        && !is_cjk_scalar(scalars[index]) {
+                        std.text.push_scalar(mut word, scalars[index])
+                        index += 1
+                    }
+                    push_fallback_token(mut out, word, glyph, block)
+                } else {
+                    let single: str = ""
+                    std.text.push_scalar(mut single, scalar)
+                    push_fallback_token(mut out, single, glyph, block)
+                    index += 1
+                }
+            }
+        },
+    }
+}
+
+priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str, glyph: Glyph, block: u64) {
+    out.push((
+        pdfdelta.Token {
+            text,
+            page: glyph.page,
+            bounds: .Some(pdfdelta.Rect {
+                x0: glyph.bbox.min.x,
+                y0: glyph.bbox.min.y,
+                x1: glyph.bbox.max.x,
+                y1: glyph.bbox.max.y,
+            }),
+            block,
+            line_break_after: false,
+            page_break_after: false,
+        },
+        glyph.id,
+    ))
+}
+
+/// `block_tokens`: builds the tokens of one normalized block.
+priv fn block_tokens(
+    block_index: u64,
+    block: ComparableBlock,
+    glyphs: GlyphLookup,
+    items: [Glyph],
+    retain_sources: bool,
+) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>) fails { pdfdelta.PdfError } {
+    let tokens = comparable_tokens_with_sources(block.text.canonical)?
+    let break_after = break_flags_option(tokens, block.text.line_breaks)
+    let page_break_after = break_flags_option(tokens, block.text.page_breaks)
+    let fallback_page: u32 = if block.text.pages.len() > 0 { block.text.pages[0] } else { 0 }
+    let out: Vec<pdfdelta.Token> = []
+    let out_sources: Vec<Vec<u64>> = []
+    let index: u64 = 0
+    while index < tokens.len() {
+        match tokens[index].0 {
+            .Unmapped { font_hash, glyph_id } => {
+                let source = tokens[index].1
+                let glyph_sources: Vec<u64> = []
+                if retain_sources {
+                    collect_source_glyphs(source, mut glyph_sources)
+                }
+                out.push(pdfdelta.Token {
+                    text: unmapped_token_text(font_hash, glyph_id),
+                    page: source_page(source, glyphs, items) ?? fallback_page,
+                    bounds: source_bounds(source, glyphs, items),
+                    block: block_index,
+                    line_break_after: break_after[index],
+                    page_break_after: page_break_after[index],
+                })
+                if retain_sources {
+                    out_sources.push(glyph_sources)
+                }
+                index += 1
+            },
+            .Scalar(scalar) => {
+                if scalar_is_whitespace(scalar) {
+                    index += 1
+                } else {
+                    let is_word = scalar_is_alphanumeric(scalar) && !is_cjk_scalar(scalar)
+                    let token_text: str = ""
+                    std.text.push_scalar(mut token_text, scalar)
+                    let page = source_page(tokens[index].1, glyphs, items)
+                    let bounds = source_bounds(tokens[index].1, glyphs, items)
+                    let line_break = break_after[index]
+                    let page_break = page_break_after[index]
+                    let token_start = index
+                    index += 1
+                    if is_word {
+                        let merging = true
+                        while merging && index < tokens.len() {
+                            match tokens[index].0 {
+                                .Scalar(next) => {
+                                    if !scalar_is_alphanumeric(next) || is_cjk_scalar(next) {
+                                        merging = false
+                                    } else {
+                                        std.text.push_scalar(mut token_text, next)
+                                        let found = source_page(tokens[index].1, glyphs, items)
+                                        if found is .Some(p) {
+                                            if page is .None {
+                                                page = .Some(p)
+                                            }
+                                        }
+                                        merge_bounds(mut bounds, source_bounds(tokens[index].1, glyphs, items))
+                                        line_break = line_break || break_after[index]
+                                        page_break = page_break || page_break_after[index]
+                                        index += 1
+                                    }
+                                },
+                                .Unmapped { .. } => {
+                                    merging = false
+                                },
+                            }
+                        }
+                    }
+                    let glyph_sources: Vec<u64> = []
+                    if retain_sources {
+                        for j in token_start..index {
+                            collect_source_glyphs(tokens[j].1, mut glyph_sources)
+                        }
+                    }
+                    let final_page: u32 = if page is .Some(p) { p } else { fallback_page }
+                    out.push(pdfdelta.Token {
+                        text: token_text,
+                        page: final_page,
+                        bounds,
+                        block: block_index,
+                        line_break_after: line_break,
+                        page_break_after: page_break,
+                    })
+                    if retain_sources {
+                        out_sources.push(glyph_sources)
+                    }
+                }
+            },
+        }
+    }
+    (out, out_sources)
+}
+
+/// `collect_source_glyphs`: exact source glyph ids of one canonical token,
+/// preserving atom order and removing duplicates.
+priv fn collect_source_glyphs(source: TextSource, mut out: Vec<u64>) {
+    for i in 0..source.atoms.len() {
+        if source.atoms[i] is .Glyph(id) {
+            if !out.contains(id) {
+                out.push(id)
+            }
+        }
+    }
+}
+
+/// `break_flags` with the option folded in: `None` offsets behave exactly
+/// like an empty slice here, so this wrapper is transparent.
+priv fn break_flags_option(
+    tokens: [(ComparableToken, TextSource)],
+    offsets: Option<Vec<u64>>,
+) -> Vec<bool> {
+    let flags = Vec.filled(tokens.len(), false)
+    if offsets is .Some(list) {
+        for offset in list {
+            let index = if offset < tokens.len() { offset } else { tokens.len() }
+            while index > 0 {
+                index -= 1
+                let whitespace = match tokens[index].0 {
+                    .Scalar(c) => scalar_is_whitespace(c),
+                    .Unmapped { .. } => false,
+                }
+                if !whitespace {
+                    flags[index] = true
+                    break
+                }
+            }
+        }
+    }
+    flags
+}
+
+/// `source_page`: the page of the first source glyph atom that resolves.
+priv fn source_page(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<u32> {
+    for i in 0..source.atoms.len() {
+        if source.atoms[i] is .Glyph(id) {
+            let found = glyph_lookup_get(glyphs, id)
+            if found is .Some(idx) {
+                return .Some(items[idx].page)
+            }
+        }
+    }
+    .None
+}
+
+/// `source_bounds`: union of the source glyph bounding boxes.
+priv fn source_bounds(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.Rect> {
+    let bounds: Option<pdfdelta.Rect> = .None
+    for i in 0..source.atoms.len() {
+        if source.atoms[i] is .Glyph(id) {
+            let found = glyph_lookup_get(glyphs, id)
+            if found is .Some(idx) {
+                let bbox = items[idx].bbox
+                merge_bounds(mut bounds, .Some(pdfdelta.Rect {
+                    x0: bbox.min.x,
+                    y0: bbox.min.y,
+                    x1: bbox.max.x,
+                    y1: bbox.max.y,
+                }))
+            }
+        }
+    }
+    bounds
+}
+
+/// `merge_bounds`: componentwise min/max merging in exact IEEE operations.
+priv fn merge_bounds(mut target: Option<pdfdelta.Rect>, addition: Option<pdfdelta.Rect>) {
+    if addition is .None {
+        return
+    }
+    if addition is .Some(add) {
+        if target is .None {
+            target = .Some(add)
+        } else if target is .Some(current) {
+            target = .Some(pdfdelta.Rect {
+                x0: std.f64.min(current.x0, add.x0),
+                y0: std.f64.min(current.y0, add.y0),
+                x1: std.f64.max(current.x1, add.x1),
+                y1: std.f64.max(current.y1, add.y1),
+            })
+        }
+    }
+}
+
+// ============================================================================
+// Furniture detection (furniture.rs).
+// ============================================================================
+
+/// Fraction of a page's content extent that counts as near the top or bottom.
+pub const EDGE_FRACTION: f64 = 0.12
+
+/// Maximum difference in relative position for lines to count as the same spot.
+pub const POSITION_TOLERANCE: f64 = 0.12
+
+/// Fraction of pages on which a furniture line must repeat.
+pub const PAGE_FRACTION: f64 = 0.2
+
+/// Minimum number of pages on which a furniture line must repeat.
+pub const MIN_PAGES: u64 = 3
+
+struct LineRecord {
+    start: u64,
+    end: u64,
+    page: u32,
+    masked: str,
+    relative: f64,
+}
+
+@derive(Copy)
+struct LineSpan {
+    start: u64,
+    end: u64,
+}
+
+/// One masked text's selected removal positions.
+struct SelectedText {
+    force_all: bool,
+    ranges: Vec<(f64, f64)>,
+}
+
+priv fn selected_text_covers(s: SelectedText, relative: f64) -> bool {
+    if s.force_all {
+        return true
+    }
+    for i in 0..s.ranges.len() {
+        let range = s.ranges[i]
+        if relative >= range.0 && relative <= range.1 {
+            return true
+        }
+    }
+    false
+}
+
+/// `furniture::split`: splits repeated furniture lines out of `tokens`.
+priv fn furniture_split(
+    tokens: [pdfdelta.Token],
+    source_glyphs: [Vec<u64>],
+) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
+    let empty_bands: Map<u32, Vec<(f64, f64)>> = Map.new()
+    let empty_extra: Set<str> = Set.new()
+    let selected = select_furniture(tokens, empty_bands, empty_extra)
+    apply_selection(tokens, source_glyphs, selected.0, selected.1)
+}
+
+/// `furniture::split_pair`: splits furniture jointly over both documents of
+/// one comparison.
+priv fn furniture_split_pair(
+    old: TokenStream,
+    new: TokenStream,
+    old_bands: Map<u32, Vec<(f64, f64)>>,
+    new_bands: Map<u32, Vec<(f64, f64)>>,
+) -> (TokenStream, TokenStream) {
+    let empty_extra: Set<str> = Set.new()
+    let old_sel = select_furniture(old.tokens, old_bands, empty_extra)
+    let new_sel = select_furniture(new.tokens, new_bands, empty_extra)
+    let old_records = old_sel.0
+    let new_records = new_sel.0
+    let old_selection = old_sel.1
+    let new_selection = new_sel.1
+    // Union of both sides' selected texts.
+    let union: Set<str> = Set.new()
+    for key in old_selection.keys_view().to_vec() {
+        let _i = union.insert(key.clone())
+    }
+    for key in new_selection.keys_view().to_vec() {
+        let _i = union.insert(key.clone())
+    }
+    // Qualifying a text on one side must not turn its edge occurrences on the
+    // other side into content. Re-select each side with the page threshold
+    // waived for the joint texts, exactly as single-side planning would for a
+    // text the other side qualified.
+    let old_extra_sel = select_furniture(old.tokens, old_bands, union)
+    let new_extra_sel = select_furniture(new.tokens, new_bands, union)
+    merge_selection(mut old_selection, old_extra_sel.1)
+    merge_selection(mut new_selection, new_extra_sel.1)
+    let joint = join_selections(old_selection, new_selection)
+    let old_applied = apply_selection(old.tokens, old.source_glyphs, old_records, joint)
+    let new_applied = apply_selection(new.tokens, new.source_glyphs, new_records, joint)
+    (
+        TokenStream {
+            tokens: old_applied.0,
+            source_glyphs: old_applied.1,
+            furniture: old_applied.2,
+            conservation: clone_conservation(old.conservation),
+        },
+        TokenStream {
+            tokens: new_applied.0,
+            source_glyphs: new_applied.1,
+            furniture: new_applied.2,
+            conservation: clone_conservation(new.conservation),
+        },
+    )
+}
+
+/// Adds the ranges of `extra` to `selection`.
+priv fn merge_selection(mut selection: Map<str, SelectedText>, extra: Map<str, SelectedText>) {
+    for text in extra.keys_view().to_vec() {
+        let selected = extra.get(text) ?? SelectedText { force_all: false, ranges: [] }
+        let entry = selection.get(text) ?? SelectedText { force_all: false, ranges: [] }
+        entry.force_all = entry.force_all || selected.force_all
+        for i in 0..selected.ranges.len() {
+            entry.ranges.push(selected.ranges[i])
+        }
+        selection.insert(text.clone(), entry)
+    }
+}
+
+/// Combines both sides' selections into one symmetric removal plan.
+priv fn join_selections(
+    old: Map<str, SelectedText>,
+    new: Map<str, SelectedText>,
+) -> Map<str, SelectedText> {
+    let joint: Map<str, SelectedText> = Map.new()
+    for pass in 0..2 {
+        if pass == 0 {
+            join_into(mut joint, old)
+        } else {
+            join_into(mut joint, new)
+        }
+    }
+    let result: Map<str, SelectedText> = Map.new()
+    for key in joint.keys_view().to_vec() {
+        let selected = joint.get(key) ?? SelectedText { force_all: false, ranges: [] }
+        let has_alpha = str_any_alphabetic(key)
+        if selected.force_all || has_alpha {
+            selected.force_all = true
+            selected.ranges = []
+            result.insert(key.clone(), selected)
+        } else {
+            selected.ranges.sort_by { left, right => f64_total_cmp_ordering(left.0, right.0) }
+            let merged: Vec<(f64, f64)> = []
+            for i in 0..selected.ranges.len() {
+                let range = selected.ranges[i]
+                let minimum = range.0
+                let maximum = range.1
+                let merged_into_last = false
+                if merged.len() > 0 {
+                    let last_idx = merged.len() - 1
+                    if minimum <= merged[last_idx].1 + std.f64.EPSILON {
+                        merged[last_idx] = (merged[last_idx].0, std.f64.max(merged[last_idx].1, maximum))
+                        merged_into_last = true
+                    }
+                }
+                if !merged_into_last {
+                    merged.push((minimum, maximum))
+                }
+            }
+            selected.ranges = merged
+            result.insert(key.clone(), selected)
+        }
+    }
+    result
+}
+
+priv fn join_into(mut joint: Map<str, SelectedText>, source: Map<str, SelectedText>) {
+    for key in source.keys_view().to_vec() {
+        let selected = source.get(key) ?? SelectedText { force_all: false, ranges: [] }
+        let entry = joint.get(key) ?? SelectedText { force_all: false, ranges: [] }
+        entry.force_all = entry.force_all || selected.force_all
+        for i in 0..selected.ranges.len() {
+            entry.ranges.push(selected.ranges[i])
+        }
+        joint.insert(key.clone(), entry)
+    }
+}
+
+priv fn str_any_alphabetic(s: str) -> bool {
+    for c in s.chars() {
+        let u: u32 = c
+        if scalar_is_alphabetic(u) {
+            return true
+        }
+    }
+    false
+}
+
+/// Selects one edge cluster per repeated masked line of one document side.
+priv fn select_furniture(
+    tokens: [pdfdelta.Token],
+    bands: Map<u32, Vec<(f64, f64)>>,
+    extra_texts: Set<str>,
+) -> (Vec<LineRecord>, Map<str, SelectedText>) {
+    let records = line_records(tokens, bands)
+    let pages_set: Set<u32> = Set.new()
+    for token in tokens {
+        let _i = pages_set.insert(token.page)
+    }
+    let total_pages = pages_set.len()
+    let required = std.f64.to_u64(std.f64.max(
+        std.f64.ceil(total_pages.to_f64() * PAGE_FRACTION),
+        MIN_PAGES.to_f64(),
+    ))
+    // Bucket indices by masked text, then by rounded relative position.
+    let by_text: Map<str, Map<i64, Vec<u64>>> = Map.new()
+    for index in 0..records.len() {
+        let masked = records[index].masked.clone()
+        let bucket = std.f64.to_i64(std.f64.round(records[index].relative * 20.0))
+        let buckets = by_text.remove(masked) ?? Map.new()
+        let found = buckets.remove(bucket) ?? []
+        found.push(index)
+        buckets.insert(bucket, found)
+        by_text.insert(masked, buckets)
+    }
+    let selected: Map<str, SelectedText> = Map.new()
+    for text in by_text.keys_view().to_vec() {
+        let buckets = by_text.get(text) ?? Map.new()
+        let extra = extra_texts.contains(text)
+        // Pick by a total order: more distinct pages, then more occurrences,
+        // then the upper position, then the earliest occurrence. Keys are
+        // unique across buckets, so iteration order is unobservable.
+        let have_best = false
+        let best_pages: u64 = 0
+        let best_count: u64 = 0
+        let best_bucket: i64 = 0
+        let best_first: u64 = 0
+        let best_found: Vec<u64> = []
+        for bucket in sorted_i64_keys(buckets) {
+            let found = buckets.get(bucket) ?? []
+            let cluster_pages: Set<u32> = Set.new()
+            for fi in 0..found.len() {
+                let _i = cluster_pages.insert(records[found[fi]].page)
+            }
+            let page_count = cluster_pages.len()
+            if page_count < required && !extra {
+                continue
+            }
+            let minimum = std.f64.INFINITY
+            let maximum = std.f64.NEG_INFINITY
+            for fi in 0..found.len() {
+                let relative = records[found[fi]].relative
+                minimum = std.f64.min(minimum, relative)
+                maximum = std.f64.max(maximum, relative)
+            }
+            let near_edge = minimum <= EDGE_FRACTION || maximum >= 1.0 - EDGE_FRACTION
+            if !near_edge || maximum - minimum > POSITION_TOLERANCE {
+                continue
+            }
+            let first: u64 = if found.len() > 0 { found[0] } else { std.u64.MAX }
+            // key = (page_count, found.len(), Reverse(bucket), Reverse(first))
+            let better = if !have_best {
+                true
+            } else if page_count != best_pages {
+                page_count > best_pages
+            } else if found.len() != best_count {
+                found.len() > best_count
+            } else if bucket != best_bucket {
+                bucket < best_bucket
+            } else {
+                first < best_first
+            }
+            if better {
+                have_best = true
+                best_pages = page_count
+                best_count = found.len()
+                best_bucket = bucket
+                best_first = first
+                best_found = []
+                for fi in 0..found.len() {
+                    best_found.push(found[fi])
+                }
+            }
+        }
+        if !have_best {
+            continue
+        }
+        let minimum = std.f64.INFINITY
+        let maximum = std.f64.NEG_INFINITY
+        for fi in 0..best_found.len() {
+            let relative = records[best_found[fi]].relative
+            minimum = std.f64.min(minimum, relative)
+            maximum = std.f64.max(maximum, relative)
+        }
+        selected.insert(text.clone(), SelectedText { force_all: false, ranges: [(minimum, maximum)] })
+    }
+    (records, selected)
+}
+
+priv fn sorted_i64_keys(m: Map<i64, Vec<u64>>) -> Vec<i64> {
+    let keys: Vec<i64> = []
+    for key in m.keys_view() {
+        keys.push(key)
+    }
+    keys.sort()
+    keys
+}
+
+/// Builds one record per reconstructed line. A line on a page split into
+/// stacked bands uses its band's vertical extent.
+priv fn line_records(tokens: [pdfdelta.Token], bands: Map<u32, Vec<(f64, f64)>>) -> Vec<LineRecord> {
+    let lines = collect_lines(tokens)
+    let extents = banded_extents(tokens, bands)
+    let records: Vec<LineRecord> = []
+    for li in 0..lines.len() {
+        let line = lines[li]
+        let page = tokens[line.start].page
+        let band = band_index(bands.lookup(page), tokens[line.start])
+        let key = (page, band)
+        if extents.lookup(key) is .None {
+            continue
+        }
+        if extents.lookup(key) is .Some(extent) {
+            let min_y = extent.0
+            let max_y = extent.1
+            let height = max_y - min_y
+            if height <= std.f64.EPSILON {
+                continue
+            }
+            let center = line_center(tokens, line.start, line.end)
+            if center is .None {
+                continue
+            }
+            if center is .Some(c) {
+                let relative = std.f64.clamp((c - min_y) / height, 0.0, 1.0)
+                let masked = mask_digits(join_text(tokens, line.start, line.end))
+                records.push(LineRecord {
+                    start: line.start,
+                    end: line.end,
+                    page,
+                    masked,
+                    relative,
+                })
+            }
+        }
+    }
+    records
+}
+
+/// Removes the selected records and reports the removed furniture families.
+priv fn apply_selection(
+    tokens: [pdfdelta.Token],
+    source_glyphs: [Vec<u64>],
+    records: [LineRecord],
+    selection: Map<str, SelectedText>,
+) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
+    let removed = Vec.filled(tokens.len(), false)
+    let removed_indices: Vec<u64> = []
+    for index in 0..records.len() {
+        let covered = match selection.lookup(records[index].masked) {
+            .Some(selected) => selected_text_covers(selected, records[index].relative),
+            .None => false,
+        }
+        if !covered {
+            continue
+        }
+        removed_indices.push(index)
+        for slot in records[index].start..(records[index].end + 1) {
+            removed[slot] = true
+        }
+    }
+    if removed_indices.len() == 0 {
+        let out_tokens: Vec<pdfdelta.Token> = []
+        for i in 0..tokens.len() {
+            out_tokens.push(clone_token(tokens[i]))
+        }
+        let out_sources: Vec<Vec<u64>> = []
+        for i in 0..source_glyphs.len() {
+            out_sources.push(clone_glyph_ids(source_glyphs[i]))
+        }
+        return (out_tokens, out_sources, [])
+    }
+    // Group removed indices by masked text; iteration is sorted by text
+    // exactly like Rust's BTreeMap.
+    let by_text: Map<str, Vec<u64>> = Map.new()
+    for index in removed_indices {
+        let masked = records[index].masked.clone()
+        let group = by_text.remove(masked) ?? []
+        group.push(index)
+        by_text.insert(masked, group)
+    }
+    let text_keys = sorted_str_keys(by_text)
+    let furniture: Vec<FurnitureLine> = []
+    for text_key in text_keys {
+        let indices = by_text.get(text_key) ?? []
+        let groups = furniture_groups(tokens, records, indices)
+        for gi in 0..groups.len() {
+            let text = groups[gi].0.clone()
+            let group = groups[gi].1
+            let pages_set: Set<u32> = Set.new()
+            for gi2 in 0..group.len() {
+                let _i = pages_set.insert(records[group[gi2]].page)
+            }
+            let mut_pages: Vec<u32> = []
+            for p in pages_set.items_view() {
+                mut_pages.push(p)
+            }
+            mut_pages.sort()
+            let glyphs: Vec<u64> = []
+            if source_glyphs.len() > 0 {
+                // A set keeps deduplication linear; the Vec keeps token order.
+                let seen: Set<u64> = Set.new()
+                for gi3 in 0..group.len() {
+                    let record_index = group[gi3]
+                    for ti in records[record_index].start..(records[record_index].end + 1) {
+                        for glyph in source_glyphs[ti] {
+                            if seen.insert(glyph) {
+                                glyphs.push(glyph)
+                            }
+                        }
+                    }
+                }
+            }
+            furniture.push(FurnitureLine {
+                text,
+                pages: mut_pages,
+                occurrences: group.len(),
+                glyphs,
+            })
+        }
+    }
+    apply_plan(tokens, source_glyphs, removed, move furniture)
+}
+
+priv fn sorted_str_keys(m: Map<str, Vec<u64>>) -> Vec<str> {
+    let keys = m.keys_view().to_vec()
+    keys.sort_by { left, right => std.text.cmp(left, right) }
+    keys
+}
+
+/// Groups furniture occurrences by digit-run lengths and builds each text.
+priv fn furniture_groups(
+    tokens: [pdfdelta.Token],
+    records: [LineRecord],
+    indices: [u64],
+) -> Vec<(str, Vec<u64>)> {
+    let groups: Map<str, Vec<u64>> = Map.new()
+    for index in indices {
+        let signature = line_signature(tokens, records[index])
+        let group = groups.remove(signature) ?? []
+        group.push(index)
+        groups.insert(signature, group)
+    }
+    let keys = sorted_str_keys(groups)
+    let out: Vec<(str, Vec<u64>)> = []
+    for key in keys {
+        let group = groups.get(key) ?? []
+        let text = furniture_line_text(tokens, records, group)
+        let owned_group: Vec<u64> = []
+        for g in group {
+            owned_group.push(g)
+        }
+        out.push((text, owned_group))
+    }
+    out
+}
+
+/// The digit-run lengths of a line, used to separate furniture families.
+priv fn line_signature(tokens: [pdfdelta.Token], record: LineRecord) -> str {
+    let parts: Vec<str> = []
+    for i in record.start..(record.end + 1) {
+        let runs = split_digit_runs(tokens[i].text)
+        let widths: Vec<str> = []
+        for ri in 0..runs.len() {
+            if runs[ri].0 {
+                let len = std.text.char_count(runs[ri].1)
+                widths.push("${len}")
+            }
+        }
+        parts.push(std.text.join(widths, ","))
+    }
+    std.text.join(parts, "|")
+}
+
+/// Builds one furniture family's text, masking only varying digit runs.
+priv fn furniture_line_text(tokens: [pdfdelta.Token], records: [LineRecord], indices: [u64]) -> str {
+    if indices.len() == 0 {
+        return ""
+    }
+    let first = indices[0]
+    let width = records[first].end - records[first].start + 1
+    let words: Vec<str> = []
+    for offset in 0..width {
+        let texts: Vec<str> = []
+        for ii in 0..indices.len() {
+            let index = indices[ii]
+            texts.push(tokens[records[index].start + offset].text.clone())
+        }
+        let uniform = true
+        if texts.len() > 1 {
+            for wi in 1..texts.len() {
+                if texts[wi] != texts[wi - 1] {
+                    uniform = false
+                    break
+                }
+            }
+        }
+        if uniform {
+            words.push(texts[0].clone())
+            continue
+        }
+        let runs = split_digit_runs(texts[0])
+        let masked: str = ""
+        for ri in 0..runs.len() {
+            let is_digit = runs[ri].0
+            let run = runs[ri].1
+            let varies = for ti in 0..texts.len() {
+                let other_runs = split_digit_runs(texts[ti])
+                if ri >= other_runs.len() {
+                    break true
+                }
+                let other = other_runs[ri]
+                if other.0 != is_digit || other.1 != run {
+                    break true
+                }
+            } else {
+                false
+            }
+            if is_digit && varies {
+                masked.push("0")
+            } else {
+                masked.push(run)
+            }
+        }
+        words.push(masked)
+    }
+    std.text.join(words, " ")
+}
+
+/// Splits a token into alternating digit and non-digit runs.
+priv fn split_digit_runs(text: str) -> Vec<(bool, str)> {
+    let runs: Vec<(bool, str)> = []
+    for scalar in text.chars() {
+        let u: u32 = scalar
+        let digit = scalar_is_ascii_digit(u)
+        let appended = false
+        if runs.len() > 0 {
+            let last_idx = runs.len() - 1
+            if runs[last_idx].0 == digit {
+                std.text.push_scalar(mut runs[last_idx].1, u)
+                appended = true
+            }
+        }
+        if !appended {
+            let s: str = ""
+            std.text.push_scalar(mut s, u)
+            runs.push((digit, s))
+        }
+    }
+    runs
+}
+
+/// Removes planned furniture tokens and keeps the trailing break evidence.
+priv fn apply_plan(
+    tokens: [pdfdelta.Token],
+    source_glyphs: [Vec<u64>],
+    removed: [bool],
+    move furniture: Vec<FurnitureLine>,
+) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
+    if furniture.len() == 0 {
+        let out_tokens: Vec<pdfdelta.Token> = []
+        for i in 0..tokens.len() {
+            out_tokens.push(clone_token(tokens[i]))
+        }
+        let out_sources: Vec<Vec<u64>> = []
+        for i in 0..source_glyphs.len() {
+            out_sources.push(clone_glyph_ids(source_glyphs[i]))
+        }
+        return (out_tokens, out_sources, [])
+    }
+    // Rust uses sort_unstable keyed by text only; for equal texts the exact
+    // pdqsort permutation is engine-specific. Inputs arrive in a fixed order
+    // (masked text ascending, then signature ascending), so this stable sort
+    // is deterministic — see the report for the residual deviation.
+    furniture.sort_by { left, right => std.text.cmp(left.text, right.text) }
+    let kept: Vec<pdfdelta.Token> = []
+    let kept_sources: Vec<Vec<u64>> = []
+    let kept_last: u64 = 0
+    let have_last = false
+    for index in 0..tokens.len() {
+        if removed[index] {
+            continue
+        }
+        kept.push(clone_token(tokens[index]))
+        if source_glyphs.len() > 0 {
+            kept_sources.push(clone_glyph_ids(source_glyphs[index]))
+        }
+        kept_last = kept.len() - 1
+        have_last = true
+    }
+    if have_last {
+        kept[kept_last].line_break_after = kept[kept_last].line_break_after || removed[tokens.len() - 1]
+    }
+    (kept, kept_sources, furniture)
+}
+
+priv fn collect_lines(tokens: [pdfdelta.Token]) -> Vec<LineSpan> {
+    let lines: Vec<LineSpan> = []
+    let start: u64 = 0
+    for index in 0..tokens.len() {
+        let has_next = index + 1 < tokens.len()
+        let next_page_differs = if has_next { tokens[index + 1].page != tokens[index].page } else { false }
+        let break_here = tokens[index].line_break_after || !has_next || next_page_differs
+        if break_here {
+            lines.push(LineSpan { start, end: index })
+            start = index + 1
+        }
+    }
+    lines
+}
+
+/// Vertical token extents keyed by page and stacked-band index.
+priv fn banded_extents(
+    tokens: [pdfdelta.Token],
+    bands: Map<u32, Vec<(f64, f64)>>,
+) -> Map<(u32, u64), (f64, f64)> {
+    let extents: Map<(u32, u64), (f64, f64)> = Map.new()
+    for i in 0..tokens.len() {
+        if tokens[i].bounds is .Some(bounds) {
+            let center = f64_midpoint(bounds.y0, bounds.y1)
+            let band = band_index(bands.lookup(tokens[i].page), tokens[i])
+            let key = (tokens[i].page, band)
+            let entry = extents.lookup(key) ?? (std.f64.INFINITY, std.f64.NEG_INFINITY)
+            extents.insert(key, (std.f64.min(entry.0, center), std.f64.max(entry.1, center)))
+        }
+    }
+    extents
+}
+
+/// Index of the band containing a token's vertical center.
+priv fn band_index(bands: Option<Vec<(f64, f64)>>, token: pdfdelta.Token) -> u64 {
+    if bands is .None {
+        return 0
+    }
+    if bands is .Some(band_list) {
+        let y = if token.bounds is .Some(bounds) {
+            f64_midpoint(bounds.y0, bounds.y1)
+        } else {
+            std.f64.INFINITY
+        }
+        for i in 0..band_list.len() {
+            if y >= band_list[i].0 {
+                return i
+            }
+        }
+        return std.u64.saturating_sub(band_list.len(), 1)
+    }
+    0
+}
+
+priv fn line_center(tokens: [pdfdelta.Token], start: u64, end: u64) -> Option<f64> {
+    let sum = 0.0
+    let count: u64 = 0
+    for i in start..(end + 1) {
+        if tokens[i].bounds is .Some(bounds) {
+            sum += f64_midpoint(bounds.y0, bounds.y1)
+            count += 1
+        }
+    }
+    if count > 0 {
+        .Some(sum / count.to_f64())
+    } else {
+        .None
+    }
+}
+
+priv fn join_text(tokens: [pdfdelta.Token], start: u64, end: u64) -> str {
+    let out: str = ""
+    for i in start..(end + 1) {
+        if i > start {
+            out.push(" ")
+        }
+        out.push(tokens[i].text)
+    }
+    out
+}
+
+priv fn mask_digits(text: str) -> str {
+    let masked: str = ""
+    let in_digits = false
+    for scalar in text.chars() {
+        let u: u32 = scalar
+        if scalar_is_ascii_digit(u) {
+            if !in_digits {
+                masked.push("0")
+                in_digits = true
+            }
+        } else {
+            std.text.push_scalar(mut masked, u)
+            in_digits = false
+        }
+    }
+    masked
+}
+
+/// `furniture_changes`: compares the furniture streams of two revisions.
+priv fn furniture_changes(old: TokenStream, new: TokenStream) -> Vec<FurnitureChange> {
+    // Membership maps keyed by text; their iteration order is unobservable
+    // because only lookups happen.
+    let new_texts: Set<str> = Set.new()
+    for i in 0..new.furniture.len() {
+        let _i = new_texts.insert(new.furniture[i].text.clone())
+    }
+    let old_texts: Set<str> = Set.new()
+    for i in 0..old.furniture.len() {
+        let _i = old_texts.insert(old.furniture[i].text.clone())
+    }
+    let changes: Vec<FurnitureChange> = []
+    for i in 0..old.furniture.len() {
+        if !new_texts.contains(old.furniture[i].text) {
+            changes.push(FurnitureChange {
+                kind: FurnitureKind.Removed,
+                text: old.furniture[i].text.clone(),
+                old_pages: clone_pages(old.furniture[i].pages),
+                new_pages: [],
+            })
+        }
+    }
+    for i in 0..new.furniture.len() {
+        if !old_texts.contains(new.furniture[i].text) {
+            changes.push(FurnitureChange {
+                kind: FurnitureKind.Added,
+                text: new.furniture[i].text.clone(),
+                old_pages: [],
+                new_pages: clone_pages(new.furniture[i].pages),
+            })
+        }
+    }
+    // Rust sort_unstable_by(text.then(kind)): unique (text, kind) pairs make
+    // the permutation deterministic, so the stable sort is exact here.
+    changes.sort_by { left, right =>
+        let text_order = std.text.cmp(left.text, right.text)
+        if text_order is .Less {
+            .Less
+        } else if text_order is .Greater {
+            .Greater
+        } else {
+            let lk = furniture_kind_ord(left.kind)
+            let rk = furniture_kind_ord(right.kind)
+            if lk < rk {
+                .Less
+            } else if lk > rk {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+    }
+    changes
+}
+
+priv fn clone_pages(pages: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in pages {
+        out.push(p)
+    }
+    out
+}
+
+// ============================================================================
+// Tests ported from lib.rs and furniture.rs.
+// ============================================================================
+
+priv fn u32_slice_contains(xs: [u32], needle: u32) -> bool {
+    for x in xs {
+        if x == needle {
+            return true
+        }
+    }
+    false
+}
+
+priv fn test_token(page: u32, text: str, y: f64, line_break: bool) -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: text.clone(),
+        page,
+        bounds: .Some(pdfdelta.Rect { x0: 0.0, y0: y, x1: 10.0, y1: y + 10.0 }),
+        block: 0,
+        line_break_after: line_break,
+        page_break_after: false,
+    }
+}
+
+priv fn test_plain_token(page: u32, text: str) -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: text.clone(),
+        page,
+        bounds: .None,
+        block: 0,
+        line_break_after: false,
+        page_break_after: false,
+    }
+}
+
+priv fn fixture_page_tokens(page: u32, header: bool) -> Vec<pdfdelta.Token> {
+    let tokens: Vec<pdfdelta.Token> = []
+    if header {
+        tokens.push(test_token(page, "Running", 0.0, false))
+        tokens.push(test_token(page, "Header", 0.0, false))
+        tokens.push(test_token(page, "0", 0.0, true))
+    }
+    let names: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon"]
+    let name = names[page.to_u64() % 5]
+    tokens.push(test_token(page, "${name}body", 50.0, true))
+    tokens.push(test_token(page, "${name}text", 50.0, true))
+    tokens
+}
+
+priv fn fixture_stream(pages: u32, header_pages: [u32]) -> TokenStream {
+    let tokens: Vec<pdfdelta.Token> = []
+    for page in 0..pages {
+        let has_header = u32_slice_contains(header_pages, page)
+        let page_tokens = fixture_page_tokens(page, has_header)
+        tokens.append_move(move page_tokens)
+    }
+    TokenStream {
+        tokens,
+        source_glyphs: [],
+        furniture: [],
+        conservation: Conservation {},
+    }
+}
+
+test "unmapped token text names the identity source" {
+    let cases: Vec<(u8, str)> = [(1, "program"), (2, "name"), (3, "outline")]
+    for pair in cases {
+        let bytes: Vec<u8> = []
+        for i in 0..32 {
+            bytes.push(0x11)
+        }
+        bytes[0] = pair.0
+        let text = unmapped_token_text(bytes, 7)
+        let expected_prefix: str = ""
+        std.text.push_scalar(mut expected_prefix, 0xfffc)
+        expected_prefix.push(pair.1)
+        expected_prefix.push(":")
+        assert text.starts_with(expected_prefix)
+        assert text.ends_with(":7")
+    }
+}
+
+test "fallback tokens are appended to their page in content order" {
+    let tokens: Vec<pdfdelta.Token> = [test_plain_token(0, "a"), test_plain_token(1, "b")]
+    let fallback: Map<u32, Vec<(pdfdelta.Token, u64)>> = Map.new()
+    fallback.insert(0, [(test_plain_token(0, "x"), 1)])
+    fallback.insert(1, [(test_plain_token(1, "y"), 2)])
+    let merged = insert_fallback_tokens(tokens, [], mut fallback)
+    let texts: Vec<str> = []
+    for i in 0..merged.0.len() {
+        texts.push(merged.0[i].text.clone())
+    }
+    assert texts == ["a", "x", "b", "y"]
+}
+
+test "fallback tokens of unknown pages append sorted by page" {
+    let tokens: Vec<pdfdelta.Token> = [test_plain_token(1, "b")]
+    let fallback: Map<u32, Vec<(pdfdelta.Token, u64)>> = Map.new()
+    fallback.insert(5, [(test_plain_token(5, "five"), 1)])
+    fallback.insert(2, [(test_plain_token(2, "two"), 2)])
+    let merged = insert_fallback_tokens(tokens, [], mut fallback)
+    let texts: Vec<str> = []
+    for i in 0..merged.0.len() {
+        texts.push(merged.0[i].text.clone())
+    }
+    assert texts == ["b", "two", "five"]
+}
+
+test "furniture glyphs are listed once in first seen order" {
+    let stream = fixture_stream(5, [0, 1, 2, 3, 4])
+    let sources: Vec<Vec<u64>> = []
+    for i in 0..stream.tokens.len() {
+        let text = stream.tokens[i].text
+        if text == "Running" {
+            sources.push([1, 2])
+        } else if text == "Header" {
+            sources.push([2, 1])
+        } else if text == "0" {
+            sources.push([100 + stream.tokens[i].page.to_u64()])
+        } else {
+            sources.push([])
+        }
+    }
+    let result = furniture_split(stream.tokens, sources)
+    let furniture = result.2
+    assert furniture.len() == 1
+    assert furniture[0].glyphs == [1, 2, 100, 101, 102, 103, 104]
+}
+
+test "joint split unions furniture membership" {
+    let old = fixture_stream(5, [0, 1, 2])
+    let new = fixture_stream(5, [0, 1])
+    let solo_old = furniture_split(stream_tokens_copy(old), [])
+    assert solo_old.2.len() == 1
+    let solo_new = furniture_split(stream_tokens_copy(new), [])
+    assert solo_new.2.len() == 0
+    let empty_bands: Map<u32, Vec<(f64, f64)>> = Map.new()
+    let joint = furniture_split_pair(copy_stream(old), copy_stream(new), copy_bands(empty_bands), empty_bands)
+    let joint_old = joint.0
+    let joint_new = joint.1
+    assert joint_old.furniture.len() == 1
+    assert joint_new.furniture.len() == 1
+    let old_has_running = false
+    for i in 0..joint_old.tokens.len() {
+        if joint_old.tokens[i].text == "Running" {
+            old_has_running = true
+        }
+    }
+    assert !old_has_running
+    let new_has_running = false
+    for i in 0..joint_new.tokens.len() {
+        if joint_new.tokens[i].text == "Running" {
+            new_has_running = true
+        }
+    }
+    assert !new_has_running
+}
+
+priv fn copy_bands(m: Map<u32, Vec<(f64, f64)>>) -> Map<u32, Vec<(f64, f64)>> {
+    let out: Map<u32, Vec<(f64, f64)>> = Map.new()
+    for key in m.keys_view().to_vec() {
+        let value = m.get(key) ?? []
+        let copy: Vec<(f64, f64)> = []
+        for pair in value {
+            copy.push(pair)
+        }
+        out.insert(key, copy)
+    }
+    out
+}
+
+priv fn copy_stream(s: TokenStream) -> TokenStream {
+    TokenStream {
+        tokens: stream_tokens_copy(s),
+        source_glyphs: clone_sources_vec(s.source_glyphs),
+        furniture: clone_furniture_vec(s.furniture),
+        conservation: clone_conservation(s.conservation),
+    }
+}
+
+priv fn clone_sources_vec(v: [Vec<u64>]) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for i in 0..v.len() {
+        out.push(clone_glyph_ids(v[i]))
+    }
+    out
+}
+
+priv fn clone_furniture_vec(v: [FurnitureLine]) -> Vec<FurnitureLine> {
+    let out: Vec<FurnitureLine> = []
+    for i in 0..v.len() {
+        out.push(FurnitureLine {
+            text: v[i].text.clone(),
+            pages: clone_pages(v[i].pages),
+            occurrences: v[i].occurrences,
+            glyphs: clone_glyph_ids(v[i].glyphs),
+        })
+    }
+    out
+}
+
+priv fn stream_tokens_copy(s: TokenStream) -> Vec<pdfdelta.Token> {
+    let out: Vec<pdfdelta.Token> = []
+    for i in 0..s.tokens.len() {
+        out.push(clone_token(s.tokens[i]))
+    }
+    out
+}
+
+priv fn fixture_marker_stream(top_pages: [u32], bottom_pages: [u32]) -> TokenStream {
+    let names: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]
+    let tokens: Vec<pdfdelta.Token> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        let page = i.to_u32()
+        tokens.push(test_token(page, "${name}top", 0.0, true))
+        tokens.push(test_token(page, "${name}body", 50.0, true))
+        if u32_slice_contains(top_pages, page) {
+            tokens.push(test_token(page, "Marker", 5.0, true))
+        }
+        if u32_slice_contains(bottom_pages, page) {
+            tokens.push(test_token(page, "Marker", 45.0, true))
+        }
+    }
+    TokenStream {
+        tokens,
+        source_glyphs: [],
+        furniture: [],
+        conservation: Conservation {},
+    }
+}
+
+test "joint split unions the selected position buckets" {
+    let old = fixture_marker_stream([0, 1, 2, 3, 4], [5, 6])
+    let new = fixture_marker_stream([0, 1, 2], [3, 4, 5, 6])
+    let empty_bands: Map<u32, Vec<(f64, f64)>> = Map.new()
+    let joint = furniture_split_pair(old, new, copy_bands(empty_bands), empty_bands)
+    assert joint.0.furniture.len() == 1
+    assert joint.1.furniture.len() == 1
+    let old_has_marker = false
+    for i in 0..joint.0.tokens.len() {
+        if joint.0.tokens[i].text == "Marker" {
+            old_has_marker = true
+        }
+    }
+    assert !old_has_marker
+    let new_has_marker = false
+    for i in 0..joint.1.tokens.len() {
+        if joint.1.tokens[i].text == "Marker" {
+            new_has_marker = true
+        }
+    }
+    assert !new_has_marker
+}
+
+priv fn fixture_position_stream(y: f64) -> TokenStream {
+    let names: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta"]
+    let tokens: Vec<pdfdelta.Token> = []
+    for i in 0..names.len() {
+        let name = names[i]
+        let page = i.to_u32()
+        tokens.push(test_token(page, "${name}top", 0.0, true))
+        tokens.push(test_token(page, "${name}body", 50.0, true))
+        tokens.push(test_token(page, "Marker", y, true))
+    }
+    TokenStream {
+        tokens,
+        source_glyphs: [],
+        furniture: [],
+        conservation: Conservation {},
+    }
+}
+
+test "joint split removes the same line at a moved position" {
+    let empty_bands: Map<u32, Vec<(f64, f64)>> = Map.new()
+    let joint = furniture_split_pair(fixture_position_stream(5.0), fixture_position_stream(25.0), copy_bands(empty_bands), empty_bands)
+    assert joint.0.furniture.len() == 1
+    assert joint.1.furniture.len() == 1
+    let old_has_marker = false
+    for i in 0..joint.0.tokens.len() {
+        if joint.0.tokens[i].text == "Marker" {
+            old_has_marker = true
+        }
+    }
+    assert !old_has_marker
+    let new_has_marker = false
+    for i in 0..joint.1.tokens.len() {
+        if joint.1.tokens[i].text == "Marker" {
+            new_has_marker = true
+        }
+    }
+    assert !new_has_marker
+}
+
+test "joint split keeps inline repeats" {
+    let plain = fixture_stream(5, [])
+    let empty_bands: Map<u32, Vec<(f64, f64)>> = Map.new()
+    let joint = furniture_split_pair(copy_stream(plain), plain, copy_bands(empty_bands), empty_bands)
+    assert joint.0.furniture.len() == 0
+    assert joint.1.furniture.len() == 0
+    assert joint.0.tokens.len() == joint.1.tokens.len()
+}
+
+test "single split removes repeated edge lines" {
+    let stream = fixture_stream(5, [0, 1, 2, 3, 4])
+    let result = furniture_split(stream.tokens, [])
+    let furniture = result.2
+    assert furniture.len() == 1
+    assert furniture[0].text == "Running Header 0"
+    assert furniture[0].pages == [0, 1, 2, 3, 4]
+    assert furniture[0].occurrences == 5
+    let kept = result.0
+    for i in 0..kept.len() {
+        assert kept[i].text != "Running"
+        assert kept[i].text != "Header"
+    }
+}
+
+test "furniture changes classify added and removed lines" {
+    let old_lines: Vec<FurnitureLine> = [
+        FurnitureLine { text: "gone", pages: [0, 1], occurrences: 2, glyphs: [] },
+        FurnitureLine { text: "shared", pages: [0], occurrences: 1, glyphs: [] },
+    ]
+    let new_lines: Vec<FurnitureLine> = [
+        FurnitureLine { text: "shared", pages: [0], occurrences: 1, glyphs: [] },
+        FurnitureLine { text: "appeared", pages: [2], occurrences: 1, glyphs: [] },
+    ]
+    let old = TokenStream { tokens: [], source_glyphs: [], furniture: old_lines, conservation: Conservation {} }
+    let new = TokenStream { tokens: [], source_glyphs: [], furniture: new_lines, conservation: Conservation {} }
+    let changes = furniture_changes(old, new)
+    assert changes.len() == 2
+    assert changes[0].text == "appeared"
+    assert furniture_kind_ord(changes[0].kind) == 0
+    assert changes[1].text == "gone"
+    assert furniture_kind_ord(changes[1].kind) == 1
+    assert changes[1].old_pages == [0, 1]
+}
+
+// --- block_tokens and stream_from_layout fixtures ---------------------------
+
+/// Mirrors the lib.rs test fixture: bbox `min = (x, y)`, `max = (x + width,
+/// y + height)`, baseline `(x, y)`, direction `(1, 0)`, font size 10.
+priv fn fixture_glyph(id: u64, text: str, page: u32, x: f64, y: f64, width: f64, height: f64) -> Glyph {
+    Glyph {
+        id,
+        text: DecodedText.Mapped(text.clone()),
+        raw_code: [],
+        page,
+        bbox: Rect {
+            min: Vec2 { x, y },
+            max: Vec2 { x: x + width, y: y + height },
+        },
+        baseline: Vec2 { x, y },
+        direction: Vec2 { x: 1.0, y: 0.0 },
+        font_id: 0,
+        font_size: 10.0,
+        render_order: 0,
+        render_mode: TextRenderMode.Fill,
+        crop_status: GlyphCropStatus.Inside,
+        path_clip_status: GlyphPathClipStatus.Unclipped,
+        provenance: GlyphProvenance {
+            content_stream: ObjectRef { object_number: 0, generation: 0 },
+            operator_index: 0,
+        },
+    }
+}
+
+priv fn fixture_unmapped_glyph(id: u64, page: u32, x: f64, y: f64, width: f64, height: f64) -> Glyph {
+    let glyph = fixture_glyph(id, "", page, x, y, width, height)
+    let hash: Vec<u8> = []
+    hash.push(1)
+    hash.push(2)
+    hash.push(3)
+    glyph.text = DecodedText.Unmapped(hash, 7)
+    glyph
+}
+
+/// A simple canonical text whose scalar `i` is sourced from glyph `i + 1`.
+priv fn simple_mapped_text(text: str, glyphs: u64) -> MappedText {
+    let entries: Vec<SourceMapEntry> = []
+    for i in 0..glyphs {
+        entries.push(SourceMapEntry {
+            output_range: ScalarRange { start: i, end: i + 1 },
+            source: TextSource { atoms: [TextSourceAtom.Glyph(i + 1)] },
+        })
+    }
+    MappedText { text: text.clone(), source_map: entries, unmapped: [] }
+}
+
+priv fn simple_block(canonical: str, glyphs: u64, pages: [u32]) -> ComparableBlock {
+    let canonical_text = simple_mapped_text(canonical, glyphs)
+    let raw_text = simple_mapped_text(canonical, glyphs)
+    let page_vec: Vec<u32> = []
+    for p in pages {
+        page_vec.push(p)
+    }
+    ComparableBlock {
+        text: BlockText {
+            block: 0,
+            role: BlockRole.Body,
+            raw: raw_text,
+            canonical: canonical_text,
+            matching: "",
+            matching_tokens: [],
+            numeric_mask_applied: false,
+            normalization_events: [],
+            issues: [],
+            pages: page_vec,
+            font_size_signatures: .None,
+            position_signatures: .None,
+            line_breaks: .None,
+            page_breaks: .None,
+        },
+        raw_tokens: [],
+        normalization: [],
+    }
+}
+
+priv fn fixture_glyphs_for(text_len: u64, page: u32) -> Vec<Glyph> {
+    let glyphs: Vec<Glyph> = []
+    for i in 0..text_len {
+        glyphs.push(fixture_glyph(i + 1, "", page, (i * 6).to_f64(), 100.0, 5.0, 10.0))
+    }
+    glyphs
+}
+
+priv fn token_texts(tokens: [pdfdelta.Token]) -> Vec<str> {
+    let texts: Vec<str> = []
+    for i in 0..tokens.len() {
+        texts.push(tokens[i].text.clone())
+    }
+    texts
+}
+
+test "block tokens merge alphanumeric runs and drop whitespace" {
+    // "abc def!" -> ["abc", "def", "!"]
+    let glyphs = fixture_glyphs_for(8, 0)
+    let lookup = glyph_lookup_new(glyphs)
+    let block = simple_block("abc def!", 8, [0])
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert token_texts(bt.0) == ["abc", "def", "!"]
+    assert bt.0[0].bounds.is_some()
+    if bt.0[0].bounds is .Some(b) {
+        assert b.x0 == 0.0
+        assert b.x1 == 17.0
+    }
+}
+
+test "cjk text is tokenised per scalar" {
+    // Port of the tokenization half of lib.rs `cjk_text_is_tokenised_per_scalar`:
+    // "日本語abc漢字、かな。" -> ["日","本","語","abc","漢","字","、","か","な","。"]
+    let glyphs = fixture_glyphs_for(10, 0)
+    let lookup = glyph_lookup_new(glyphs)
+    let block = simple_block("日本語abc漢字、かな。", 10, [0])
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert token_texts(bt.0) == ["日", "本", "語", "abc", "漢", "字", "、", "か", "な", "。"]
+}
+
+test "digit runs merge into word tokens" {
+    let glyphs = fixture_glyphs_for(6, 0)
+    let lookup = glyph_lookup_new(glyphs)
+    let block = simple_block("ab12cd", 6, [0])
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert token_texts(bt.0) == ["ab12cd"]
+}
+
+test "line break flags land on the last non whitespace token" {
+    let glyphs = fixture_glyphs_for(8, 0)
+    let lookup = glyph_lookup_new(glyphs)
+    let block = simple_block("abc def ", 8, [0])
+    // Break offset 7 points into the trailing whitespace; the flag must move
+    // back to "def" (scalars 4..7).
+    block.text.line_breaks = .Some([7])
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert token_texts(bt.0) == ["abc", "def"]
+    assert !bt.0[0].line_break_after
+    assert bt.0[1].line_break_after
+}
+
+test "unmapped tokens keep identity text and glyph bounds" {
+    let glyphs: Vec<Glyph> = [
+        fixture_glyph(1, "a", 0, 0.0, 100.0, 5.0, 10.0),
+        fixture_unmapped_glyph(2, 0, 20.0, 100.0, 5.0, 10.0),
+    ]
+    let lookup = glyph_lookup_new(glyphs)
+    let canonical = simple_mapped_text("a", 1)
+    let hash: Vec<u8> = []
+    hash.push(2)
+    hash.push(171)
+    canonical.unmapped = [UnmappedToken {
+        scalar_index: 1,
+        font_hash: hash,
+        glyph_id: 7,
+        source: TextSource { atoms: [TextSourceAtom.Glyph(2)] },
+    }]
+    let block = simple_block("a", 1, [0])
+    block.text.canonical = canonical
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert bt.0.len() == 2
+    assert bt.0[0].text == "a"
+    let expected: str = ""
+    std.text.push_scalar(mut expected, 0xfffc)
+    expected.push("name:02ab:7")
+    assert bt.0[1].text == expected
+    assert bt.0[1].bounds.is_some()
+    if bt.0[1].bounds is .Some(b) {
+        assert b.x0 == 20.0
+    }
+}
+
+test "comparable tokens reject unordered scalar indexes" {
+    let m = simple_mapped_text("ab", 2)
+    let hash: Vec<u8> = []
+    hash.push(1)
+    let trailing = UnmappedToken { scalar_index: 0, font_hash: clone_bytes(hash), glyph_id: 1, source: text_source_empty() }
+    let earlier = UnmappedToken { scalar_index: 1, font_hash: clone_bytes(hash), glyph_id: 2, source: text_source_empty() }
+    m.unmapped = [earlier, trailing]
+    let outcome = try {
+        let _t = comparable_tokens_with_sources(m)?
+        false
+    } catch {
+        pdfdelta.PdfError.UnresolvedContent {} => true,
+        _ => ?,
+    }
+    assert outcome
+}
+
+test "comparable tokens reject out of range scalar indexes" {
+    let m = simple_mapped_text("ab", 2)
+    let hash: Vec<u8> = []
+    hash.push(1)
+    m.unmapped = [UnmappedToken { scalar_index: 3, font_hash: clone_bytes(hash), glyph_id: 1, source: text_source_empty() }]
+    let outcome = try {
+        let _t = comparable_tokens_with_sources(m)?
+        false
+    } catch {
+        pdfdelta.PdfError.UnresolvedContent {} => true,
+        _ => ?,
+    }
+    assert outcome
+}
+
+test "comparable tokens reject overlapping source ranges" {
+    let m = simple_mapped_text("ab", 2)
+    m.source_map = [
+        SourceMapEntry { output_range: ScalarRange { start: 0, end: 2 }, source: text_source_empty() },
+        SourceMapEntry { output_range: ScalarRange { start: 1, end: 2 }, source: text_source_empty() },
+    ]
+    let outcome = try {
+        let _t = comparable_tokens_with_sources(m)?
+        false
+    } catch {
+        pdfdelta.PdfError.UnresolvedContent {} => true,
+        _ => ?,
+    }
+    assert outcome
+}
+
+priv fn clone_bytes(b: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for x in b {
+        out.push(x)
+    }
+    out
+}
+
+test "stream from layout marks page breaks between blocks" {
+    let glyphs = fixture_glyphs_for(6, 0)
+    // Unique ids across pages: glyphs 1..6 on page 0, glyphs 7..12 on page 1.
+    let page2_glyphs: Vec<Glyph> = []
+    for i in 0..6 {
+        page2_glyphs.push(fixture_glyph(i + 7, "", 1, (i * 6).to_f64(), 100.0, 5.0, 10.0))
+    }
+    let all: Vec<Glyph> = []
+    for g in glyphs {
+        all.push(clone_glyph(g))
+    }
+    for g in page2_glyphs {
+        all.push(clone_glyph(g))
+    }
+    let lookup = glyph_lookup_new(all)
+    let first = simple_block("abc", 3, [0])
+    let second = simple_block("def", 3, [1])
+    // second block references glyph ids 7..10 on page 1
+    let entries: Vec<SourceMapEntry> = []
+    for i in 0..3 {
+        entries.push(SourceMapEntry {
+            output_range: ScalarRange { start: i, end: i + 1 },
+            source: TextSource { atoms: [TextSourceAtom.Glyph(i + 7)] },
+        })
+    }
+    second.text.canonical.source_map = entries
+    let stream = stream_from_layout(copy_glyph_document(all), lookup, conservation_of(copy_glyph_document(all)), [first, second], false, false)?
+    assert stream.tokens.len() == 2
+    assert stream.tokens[0].text == "abc"
+    assert stream.tokens[0].page == 0
+    assert stream.tokens[0].line_break_after
+    assert stream.tokens[0].page_break_after
+    assert stream.tokens[1].text == "def"
+    assert stream.tokens[1].page == 1
+    assert !stream.tokens[1].page_break_after
+}
+
+priv fn copy_glyph_document(items: [Glyph]) -> GlyphDocument {
+    let owned: Vec<Glyph> = []
+    for i in 0..items.len() {
+        owned.push(clone_glyph(items[i]))
+    }
+    GlyphDocument { items: owned, vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] }
+}
+
+test "stream fallback emits unreferenced glyphs in content order" {
+    let all: Vec<Glyph> = [
+        fixture_glyph(1, "", 0, 0.0, 100.0, 5.0, 10.0),
+        fixture_glyph(2, "xy!", 0, 6.0, 100.0, 5.0, 10.0),
+        fixture_glyph(3, "q", 0, 12.0, 100.0, 5.0, 10.0),
+        fixture_unmapped_glyph(4, 0, 18.0, 100.0, 5.0, 10.0),
+    ]
+    let lookup = glyph_lookup_new(all)
+    // Block references only glyph 1.
+    let block = simple_block("a", 1, [0])
+    let visible = visible_document(copy_glyph_document(all))
+    let stream = stream_from_layout(visible, lookup, conservation_of(visible), [block], false, false)?
+    // "a" from the block; then "xy", "!", "q", and the synthetic unmapped
+    // token, all in content-stream order.
+    assert token_texts(stream.tokens) == ["a", "xy", "!", "q", "￼program:010203:7"]
+    assert stream.tokens[4].bounds.is_some()
+    if stream.tokens[4].bounds is .Some(b) {
+        assert b.x0 == 18.0
+        assert b.y0 == 100.0
+    }
+    // The synthetic token's block is the block count.
+    assert stream.tokens[4].block == 1
+    assert stream.conservation.visible == 4
+}
+
+test "conservation accounts for every visible glyph" {
+    let all: Vec<Glyph> = []
+    for i in 0..5 {
+        all.push(fixture_glyph(i + 1, "", 0, (i * 6).to_f64(), 100.0, 5.0, 10.0))
+    }
+    for i in 0..3 {
+        all.push(fixture_glyph(i + 6, "", 1, (i * 6).to_f64(), 100.0, 5.0, 10.0))
+    }
+    let visible = copy_glyph_document(all)
+    let conservation = conservation_of(visible)
+    assert conservation.visible == 8
+    assert conservation.used == 8
+    assert conservation_is_complete(conservation)
+    assert conservation.pages.len() == 2
+    assert conservation.pages[0].page == 0
+    assert conservation.pages[0].visible == 5
+    assert conservation.pages[1].page == 1
+    assert conservation.pages[1].visible == 3
+}
+
+test "glyph lookup falls back to sorted entries for duplicate ids" {
+    let all: Vec<Glyph> = [
+        fixture_glyph(1, "", 0, 0.0, 100.0, 5.0, 10.0),
+        fixture_glyph(1, "", 0, 6.0, 100.0, 5.0, 10.0),
+    ]
+    let lookup = glyph_lookup_new(all)
+    assert !lookup.is_dense
+    let found = glyph_lookup_get(lookup, 1)
+    assert found.is_some()
+    assert glyph_lookup_get(lookup, 9).is_none()
+}
+
+test "glyph lookup dense slots resolve" {
+    let all: Vec<Glyph> = []
+    for i in 0..4 {
+        all.push(fixture_glyph(i + 1, "", 0, (i * 6).to_f64(), 100.0, 5.0, 10.0))
+    }
+    let lookup = glyph_lookup_new(all)
+    assert lookup.is_dense
+    let expected_slot: Option<u64> = .Some(2)
+    assert glyph_lookup_get(lookup, 3) == expected_slot
+    assert glyph_lookup_get(lookup, 300).is_none()
+}
+
+// --- furniture tests ported from lib.rs -------------------------------------
+
+/// Mirrors the lib.rs `line_token` fixture.
+priv fn fixture_line_token(text: str, page: u32, y: f64) -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: text.clone(),
+        page,
+        bounds: .Some(pdfdelta.Rect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 }),
+        block: 0,
+        line_break_after: true,
+        page_break_after: false,
+    }
+}
+
+priv fn fixture_footer_stream(offset: u32) -> Vec<pdfdelta.Token> {
+    let bodies: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+    let tokens: Vec<pdfdelta.Token> = []
+    for i in 0..bodies.len() {
+        let page = i.to_u32()
+        tokens.push(fixture_line_token(bodies[i], page, 300.0))
+        let number = page + 1 + offset
+        tokens.push(fixture_line_token("page ${number} of 9", page, 20.0))
+    }
+    tokens
+}
+
+priv fn stream_of(tokens: [pdfdelta.Token], furniture: [FurnitureLine]) -> TokenStream {
+    let owned_tokens: Vec<pdfdelta.Token> = []
+    for i in 0..tokens.len() {
+        owned_tokens.push(clone_token(tokens[i]))
+    }
+    let owned_furniture = clone_furniture_vec(furniture)
+    TokenStream { tokens: owned_tokens, source_glyphs: [], furniture: owned_furniture, conservation: Conservation {} }
+}
+
+test "repeated footers are tracked separately" {
+    let tokens = fixture_footer_stream(0)
+    let result = furniture_split(tokens, [])
+    let kept = result.0
+    let furniture = result.2
+    assert token_texts(kept) == ["alpha", "beta", "gamma", "delta"]
+    assert furniture.len() == 1
+    // The page number varies across pages and is masked; the constant total
+    // page count is kept literal so a change in it is reportable.
+    assert furniture[0].text == "page 0 of 9"
+    assert furniture[0].pages == [0, 1, 2, 3]
+    assert furniture[0].occurrences == 4
+}
+
+test "repeated text at one edge is not hidden when also inline" {
+    let bodies: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+    let tokens: Vec<pdfdelta.Token> = []
+    for i in 0..bodies.len() {
+        let page = i.to_u32()
+        tokens.push(fixture_line_token("running header", page, 500.0))
+        tokens.push(fixture_line_token(bodies[i], page, 300.0))
+        if page == 0 {
+            tokens.push(fixture_line_token("running header", page, 250.0))
+        }
+    }
+    let result = furniture_split(tokens, [])
+    let kept = result.0
+    let furniture = result.2
+    assert furniture.len() == 1
+    assert furniture[0].text == "running header"
+    assert furniture[0].pages.len() == 4
+    let inline_copies: u64 = 0
+    for text in token_texts(kept) {
+        if text == "running header" {
+            inline_copies += 1
+        }
+    }
+    assert inline_copies == 1
+}
+
+test "digit shifted furniture is not a furniture change" {
+    let old_result = furniture_split(fixture_footer_stream(0), [])
+    let new_result = furniture_split(fixture_footer_stream(1), [])
+    let old = stream_of(old_result.0, old_result.2)
+    let new = stream_of(new_result.0, new_result.2)
+    let changes = furniture_changes(old, new)
+    assert changes.len() == 0
+}
+
+// --- differential oracle: furniture::split vs the verbatim Rust implementation
+//
+// The expected hashes below were produced by compiling the unmodified
+// crates/pdfdelta-diff/src/furniture.rs against a stripped Token type and
+// feeding it the token streams generated by `oracle_tokens` (identical LCG on
+// both sides). The hash is FNV-1a over a canonical byte serialization of the
+// kept tokens and the furniture lines.
+
+priv fn add64_wrapped(a: u64, b: u64) -> u64 {
+    let max: u64 = 18446744073709551615
+    if b == 0 {
+        a
+    } else if a > max - b {
+        a - (max - b) - 1
+    } else {
+        a + b
+    }
+}
+
+priv fn mul64_wrapped(a: u64, b: u64) -> u64 {
+    let m: u64 = 4294967296
+    let a_lo = a % m
+    let a_hi = a / m
+    let b_lo = b % m
+    let b_hi = b / m
+    let base = a_lo * b_lo
+    let cross = ((a_lo * b_hi) % m + (a_hi * b_lo) % m) % m
+    add64_wrapped(base, cross * m)
+}
+
+/// Returns (new state, output): state advances fully, output is state >> 11.
+priv fn lcg_next(state: u64) -> (u64, u64) {
+    let next = add64_wrapped(mul64_wrapped(state, 6364136223846793005), 1442695040888963407)
+    (next, next / 2048)
+}
+
+priv fn lcg_below(state: u64, n: u64) -> (u64, u64) {
+    let r = lcg_next(state)
+    (r.0, r.1 % n)
+}
+
+priv fn oracle_tokens(seed: u64) -> Vec<pdfdelta.Token> {
+    let words: Vec<str> = ["alpha", "beta", "gamma", "delta", "epsilon", "zeta", "eta", "theta"]
+    let ys: Vec<f64> = [0.0, 5.0, 20.0, 45.0, 50.0, 250.0, 300.0, 500.0, 800.0]
+    let tokens: Vec<pdfdelta.Token> = []
+    let state = seed
+    let r_pages = lcg_below(state, 8)
+    state = r_pages.0
+    let pages = 1 + r_pages.1
+    for page_i in 0..pages {
+        let page = page_i.to_u32()
+        let r_lines = lcg_below(state, 6)
+        state = r_lines.0
+        let lines = 1 + r_lines.1
+        for _li in 0..lines {
+            let r_y = lcg_below(state, 9)
+            state = r_y.0
+            let y = ys[r_y.1]
+            let r_n = lcg_below(state, 3)
+            state = r_n.0
+            let ntok = 1 + r_n.1
+            for t in 0..ntok {
+                let r_kind = lcg_below(state, 6)
+                state = r_kind.0
+                let kind = r_kind.1
+                let text = if kind == 0 {
+                    let r_w = lcg_below(state, 8)
+                    state = r_w.0
+                    words[r_w.1].clone()
+                } else if kind == 1 {
+                    let number = page + 1
+                    "page ${number} of 9"
+                } else if kind == 2 {
+                    let r_v = lcg_below(state, 90)
+                    state = r_v.0
+                    let v = 10 + r_v.1
+                    "hdr${v}"
+                } else if kind == 3 {
+                    let r_w = lcg_below(state, 8)
+                    state = r_w.0
+                    let r_n2 = lcg_below(state, 100)
+                    state = r_n2.0
+                    let w = words[r_w.1]
+                    let n = r_n2.1
+                    "${w}x${n}"
+                } else if kind == 4 {
+                    "running header"
+                } else {
+                    let r_v = lcg_below(state, 1000)
+                    state = r_v.0
+                    let v = r_v.1
+                    "v${v}"
+                }
+                let r_b = lcg_below(state, 8)
+                state = r_b.0
+                let bounds: Option<pdfdelta.Rect> = if r_b.1 != 0 {
+                    Option.Some(pdfdelta.Rect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 })
+                } else {
+                    Option.None
+                }
+                tokens.push(pdfdelta.Token {
+                    text,
+                    page,
+                    bounds,
+                    block: 0,
+                    line_break_after: t + 1 == ntok,
+                    page_break_after: false,
+                })
+            }
+        }
+    }
+    tokens
+}
+
+priv fn fnv1a_update(h: u64, byte: u8) -> u64 {
+    mul64_wrapped(h ^ byte.to_u64(), 1099511628211)
+}
+
+priv fn fnv1a_bytes(bytes: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037
+    for i in 0..bytes.len() {
+        h = fnv1a_update(h, bytes[i])
+    }
+    h
+}
+
+priv fn oracle_hash(tokens: [pdfdelta.Token], furniture: [FurnitureLine]) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    for i in 0..tokens.len() {
+        buf.push_str(tokens[i].text)
+        buf.push_byte(0)
+        buf.push_u32_le(tokens[i].page)
+        buf.push_u64_le(tokens[i].block)
+        buf.push_byte(if tokens[i].line_break_after { 1 } else { 0 })
+        buf.push_byte(if tokens[i].page_break_after { 1 } else { 0 })
+        if tokens[i].bounds is .Some(b) {
+            buf.push_byte(1)
+            buf.push_u64_le(std.f64.to_bits(b.x0))
+            buf.push_u64_le(std.f64.to_bits(b.y0))
+            buf.push_u64_le(std.f64.to_bits(b.x1))
+            buf.push_u64_le(std.f64.to_bits(b.y1))
+        } else {
+            buf.push_byte(0)
+        }
+    }
+    buf.push_bytes([255])
+    for i in 0..furniture.len() {
+        buf.push_str(furniture[i].text)
+        buf.push_byte(0)
+        buf.push_u64_le(furniture[i].occurrences)
+        for p in furniture[i].pages {
+            buf.push_u32_le(p)
+        }
+        for g in furniture[i].glyphs {
+            buf.push_u64_le(g)
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    fnv1a_bytes(bytes)
+}
+
+// --- differential oracle: tokens_from_normalized vs the verbatim Rust lib.rs
+//
+// The expected hashes come from compiling the unmodified token-construction
+// half of crates/pdfdelta-diff/src/lib.rs (stream_from_layout's
+// post-normalization body, block_tokens, emit/insert_fallback_tokens) plus the
+// real pdfdelta-core normalize types, and feeding it the documents generated
+// by `oracle_document` (identical LCG on both sides). The hash is FNV-1a over
+// a canonical serialization of conservation, tokens, and furniture.
+
+priv fn oracle_gen_glyph(id: u64, decoded: DecodedText, page: u32, x: f64, y: f64) -> Glyph {
+    Glyph {
+        id,
+        text: decoded.clone(),
+        raw_code: [],
+        page,
+        bbox: Rect {
+            min: Vec2 { x, y },
+            max: Vec2 { x: x + 5.0, y: y + 10.0 },
+        },
+        baseline: Vec2 { x, y },
+        direction: Vec2 { x: 1.0, y: 0.0 },
+        font_id: 1,
+        font_size: 10.0,
+        render_order: id.to_u32(),
+        render_mode: TextRenderMode.Fill,
+        crop_status: GlyphCropStatus.Inside,
+        path_clip_status: GlyphPathClipStatus.Unclipped,
+        provenance: GlyphProvenance {
+            content_stream: ObjectRef { object_number: 1, generation: 0 },
+            operator_index: id.to_u32(),
+        },
+    }
+}
+
+/// Draws a font hash exactly like the Rust oracle: the kind byte (0x02 name,
+/// 0x03 outline, none program) then 32 random bytes.
+priv fn oracle_font_hash(seed_state: u64, kind: u64) -> (u64, Vec<u8>) {
+    let bytes: Vec<u8> = []
+    if kind == 0 {
+        bytes.push(2)
+    }
+    if kind == 1 {
+        bytes.push(3)
+    }
+    let state = seed_state
+    for _i in 0..32 {
+        let r = lcg_below(state, 256)
+        state = r.0
+        bytes.push(r.1.to_u8())
+    }
+    (state, bytes)
+}
+
+/// Mirrors the Rust oracle generator draw-for-draw. Returns the visible-input
+/// document plus the normalized blocks.
+priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
+    let alpha: Vec<str> = ["a", "b", "c", "x", "y", "z", "0", "1", "2", "日", "本", "語"]
+    let punct: Vec<str> = [",", ".", "!", "?"]
+    let glyphs: Vec<Glyph> = []
+    let blocks: Vec<ComparableBlock> = []
+    let next_id: u64 = 1
+    let state = seed
+    let r_np = lcg_below(state, 4)
+    state = r_np.0
+    let num_pages = 1 + r_np.1
+    let r_nb = lcg_below(state, 3)
+    state = r_nb.0
+    let num_blocks = 1 + r_nb.1
+    for b in 0..num_blocks {
+        let text = ""
+        let source_map: Vec<SourceMapEntry> = []
+        let unmapped: Vec<UnmappedToken> = []
+        let line_breaks: Vec<u64> = []
+        let page_breaks: Vec<u64> = []
+        let pages: Vec<u32> = []
+        let token_count: u64 = 0
+        let scalar_count: u64 = 0
+        let r_p = lcg_below(state, num_pages)
+        state = r_p.0
+        let page = r_p.1.to_u32()
+        let y: f64 = 700.0
+        let r_lines = lcg_below(state, 4)
+        state = r_lines.0
+        let lines = 1 + r_lines.1
+        for li in 0..lines {
+            if li > 0 {
+                line_breaks.push(token_count)
+                if page + 1 < num_pages.to_u32() {
+                    let r_npg = lcg_below(state, 3)
+                    state = r_npg.0
+                    if r_npg.1 == 0 {
+                        page += 1
+                        page_breaks.push(token_count)
+                    }
+                }
+                y -= 20.0
+            }
+            if !u32_slice_contains(pages, page) {
+                pages.push(page)
+            }
+            let r_w = lcg_below(state, 4)
+            state = r_w.0
+            let words = 1 + r_w.1
+            let x: f64 = 0.0
+            for wi in 0..words {
+                if wi > 0 {
+                    let id = next_id
+                    next_id += 1
+                    glyphs.push(oracle_gen_glyph(id, DecodedText.Mapped(" "), page, x, y))
+                    x += 6.0
+                    source_map.push(SourceMapEntry {
+                        output_range: ScalarRange { start: scalar_count, end: scalar_count + 1 },
+                        source: TextSource { atoms: [TextSourceAtom.Glyph(id)] },
+                    })
+                    text.push(" ")
+                    scalar_count += 1
+                    token_count += 1
+                }
+                let r_len = lcg_below(state, 6)
+                state = r_len.0
+                let len = 1 + r_len.1
+                for _ci in 0..len {
+                    let id = next_id
+                    next_id += 1
+                    let r_u = lcg_below(state, 16)
+                    state = r_u.0
+                    if r_u.1 == 0 {
+                        let r_kind = lcg_below(state, 3)
+                        state = r_kind.0
+                        let fh = oracle_font_hash(state, r_kind.1)
+                        state = fh.0
+                        let hash = fh.1
+                        let r_gid = lcg_below(state, 1000)
+                        state = r_gid.0
+                        let glyph_id = r_gid.1.to_u16()
+                        glyphs.push(oracle_gen_glyph(id, DecodedText.Unmapped(hash.clone(), glyph_id), page, x, y))
+                        x += 6.0
+                        unmapped.push(UnmappedToken {
+                            scalar_index: scalar_count,
+                            font_hash: hash,
+                            glyph_id,
+                            source: TextSource { atoms: [TextSourceAtom.Glyph(id)] },
+                        })
+                        token_count += 1
+                    } else {
+                        let r_cp = lcg_below(state, 5)
+                        state = r_cp.0
+                        let c = if r_cp.1 == 0 {
+                            let r_pi = lcg_below(state, 4)
+                            state = r_pi.0
+                            punct[r_pi.1].clone()
+                        } else {
+                            let r_ai = lcg_below(state, 12)
+                            state = r_ai.0
+                            alpha[r_ai.1].clone()
+                        }
+                        glyphs.push(oracle_gen_glyph(id, DecodedText.Mapped(c.clone()), page, x, y))
+                        x += 6.0
+                        source_map.push(SourceMapEntry {
+                            output_range: ScalarRange { start: scalar_count, end: scalar_count + 1 },
+                            source: TextSource { atoms: [TextSourceAtom.Glyph(id)] },
+                        })
+                        text.push(c)
+                        scalar_count += 1
+                        token_count += 1
+                    }
+                }
+            }
+        }
+        pages.sort_by { left, right =>
+            if left < right {
+                .Less
+            } else if left > right {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        let raw_tokens: Vec<Option<str>> = Vec.filled(token_count, Option.None)
+        let normalization: Vec<u8> = Vec.filled(token_count, 0u8)
+        let raw_text = text.clone()
+        blocks.push(ComparableBlock {
+            text: BlockText {
+                block: b,
+                role: BlockRole.Body,
+                raw: MappedText { text: raw_text, source_map: [], unmapped: [] },
+                canonical: MappedText { text, source_map, unmapped },
+                matching: "",
+                matching_tokens: [],
+                numeric_mask_applied: false,
+                normalization_events: [],
+                issues: [],
+                pages: pages.clone(),
+                font_size_signatures: Option.None,
+                position_signatures: Option.None,
+                line_breaks: Option.Some(line_breaks),
+                page_breaks: Option.Some(page_breaks),
+            },
+            raw_tokens,
+            normalization,
+        })
+    }
+    let r_ex = lcg_below(state, 8)
+    state = r_ex.0
+    let extras = r_ex.1
+    for _ei in 0..extras {
+        let id = next_id
+        next_id += 1
+        let r_ep = lcg_below(state, num_pages)
+        state = r_ep.0
+        let page = r_ep.1.to_u32()
+        let r_exx = lcg_below(state, 50)
+        state = r_exx.0
+        let x = r_exx.1.to_f64() * 6.0
+        let r_ey = lcg_below(state, 40)
+        state = r_ey.0
+        let y = r_ey.1.to_f64() * 20.0
+        let r_k = lcg_below(state, 4)
+        state = r_k.0
+        if r_k.1 == 0 {
+            let r_kind = lcg_below(state, 3)
+            state = r_kind.0
+            let fh = oracle_font_hash(state, r_kind.1)
+            state = fh.0
+            let r_gid = lcg_below(state, 1000)
+            state = r_gid.0
+            glyphs.push(oracle_gen_glyph(id, DecodedText.Unmapped(fh.1, r_gid.1.to_u16()), page, x, y))
+        } else {
+            let r_len = lcg_below(state, 4)
+            state = r_len.0
+            let len = 1 + r_len.1
+            let s = ""
+            for _ci in 0..len {
+                let r1 = lcg_below(state, 4)
+                state = r1.0
+                if r1.1 == 0 {
+                    let r_pi = lcg_below(state, 4)
+                    state = r_pi.0
+                    s.push(punct[r_pi.1])
+                } else {
+                    let r2 = lcg_below(state, 6)
+                    state = r2.0
+                    if r2.1 == 0 {
+                        s.push(" ")
+                    } else {
+                        let r_ai = lcg_below(state, 12)
+                        state = r_ai.0
+                        s.push(alpha[r_ai.1])
+                    }
+                }
+            }
+            glyphs.push(oracle_gen_glyph(id, DecodedText.Mapped(s), page, x, y))
+        }
+    }
+    (GlyphDocument { items: glyphs, vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] }, blocks)
+}
+
+priv fn oracle_stream_hash(stream: TokenStream) -> u64 {
+    let buf = std.bytes.Bytes.new()
+    buf.push_u64_le(stream.conservation.visible)
+    buf.push_u64_le(stream.conservation.used)
+    for i in 0..stream.conservation.pages.len() {
+        buf.push_u64_le(stream.conservation.pages[i].visible)
+        buf.push_u64_le(stream.conservation.pages[i].used)
+    }
+    for i in 0..stream.tokens.len() {
+        buf.push_str(stream.tokens[i].text)
+        buf.push_byte(0)
+        buf.push_u32_le(stream.tokens[i].page)
+        buf.push_u64_le(stream.tokens[i].block)
+        buf.push_byte(if stream.tokens[i].line_break_after { 1 } else { 0 })
+        buf.push_byte(if stream.tokens[i].page_break_after { 1 } else { 0 })
+        if stream.tokens[i].bounds is .Some(b) {
+            buf.push_byte(1)
+            buf.push_u64_le(std.f64.to_bits(b.x0))
+            buf.push_u64_le(std.f64.to_bits(b.y0))
+            buf.push_u64_le(std.f64.to_bits(b.x1))
+            buf.push_u64_le(std.f64.to_bits(b.y1))
+        } else {
+            buf.push_byte(0)
+        }
+    }
+    buf.push_bytes([255])
+    for i in 0..stream.furniture.len() {
+        buf.push_str(stream.furniture[i].text)
+        buf.push_byte(0)
+        buf.push_u64_le(stream.furniture[i].occurrences)
+        for p in stream.furniture[i].pages {
+            buf.push_u32_le(p)
+        }
+        for g in stream.furniture[i].glyphs {
+            buf.push_u64_le(g)
+        }
+    }
+    let bytes = std.bytes.Bytes.into_vec(move buf)
+    fnv1a_bytes(bytes)
+}
+
+test "token streams match the rust oracle on randomized documents" {
+    let expected: Vec<u64> = []
+    for h in [
+        15398033614894799088u64,
+        15334966948486166681,
+        18129754924493958644,
+        3154850664574855166,
+        15082769677427105264,
+        5505516834981365225,
+        6323075071055972464,
+        16939945239091687144,
+        1729879766507548748,
+        3459164041175439875,
+        840213029816180927,
+        4645070881314188298,
+        2299988331084186774,
+        11827037568598398041,
+        17560487057723375800,
+        5291972370278946097,
+        15637641323817549848,
+        4799908378436578775,
+        14704626698370141303,
+        11157236039537358339,
+        16896589413200567010,
+        16212750496814244478,
+        2389981933874055845,
+        4456770477147115813,
+        2326356745939573065,
+        6070635773975431789,
+        6130103723149347098,
+        3634626392641346362,
+        2444050778931902200,
+        15744478026397406694,
+        4142979390321646122,
+        4973821309259578088,
+        14489782166378153813,
+        11963360063817032532,
+        3695677598802628439,
+        15860604290252023505,
+        13395144822412404861,
+        2115902652872824430,
+        13627345591787975002,
+        13358258568352606311,
+        1622589313487631222,
+    ] {
+        expected.push(h)
+    }
+    for i in 0..expected.len() {
+        let seed = 100 + i
+        let generated = oracle_document(seed)
+        let stream = tokens_from_normalized(generated.0, generated.1) ??
+            TokenStream { tokens: [], source_glyphs: [], furniture: [], conservation: Conservation {} }
+        assert oracle_stream_hash(stream) == expected[i]
+    }
+}
+
+test "furniture split matches the rust oracle on randomized streams" {
+    let expected: Vec<u64> = [
+        2555381229423029084,
+        7713662140631452328,
+        10417114890441248152,
+        13117133714003048485,
+        9250338676741925576,
+        14145240325746913091,
+        8741519245469141909,
+        1361916703160377806,
+        2128944673768349437,
+        5911769198488471329,
+        6705179635377160004,
+        12318326906592800947,
+        17464530280360616089,
+        12627184026492177078,
+        6951143146369790084,
+        2759262346993090518,
+        3016092030255462843,
+        13637239398117678010,
+        8954307392079991300,
+        927245641888835668,
+        12906148718186367829,
+        3281963423760106941,
+        8198366519498842178,
+        15582547373208431317,
+    ]
+    for i in 0..expected.len() {
+        let seed = i + 1
+        let tokens = oracle_tokens(seed)
+        let result = furniture_split(tokens, [])
+        let got = oracle_hash(result.0, result.2)
+        assert got == expected[i]
+    }
+}
+
+priv fn fixture_form_stream(year: u32) -> Vec<pdfdelta.Token> {
+    let bodies: Vec<str> = ["alpha", "beta", "gamma", "delta"]
+    let tokens: Vec<pdfdelta.Token> = []
+    for i in 0..bodies.len() {
+        let page = i.to_u32()
+        tokens.push(fixture_line_token(bodies[i], page, 300.0))
+        let number = page + 1
+        tokens.push(fixture_line_token("form ${year} page ${number}", page, 20.0))
+    }
+    tokens
+}
+
+test "constant furniture digits are compared literally" {
+    let old_result = furniture_split(fixture_form_stream(2023), [])
+    let new_result = furniture_split(fixture_form_stream(2024), [])
+    assert old_result.2[0].text == "form 2023 page 0"
+    assert new_result.2[0].text == "form 2024 page 0"
+    let old = stream_of(old_result.0, old_result.2)
+    let new = stream_of(new_result.0, new_result.2)
+    let changes = furniture_changes(old, new)
+    let removed_found = false
+    let added_found = false
+    for i in 0..changes.len() {
+        if furniture_kind_ord(changes[i].kind) == 1 && changes[i].text == "form 2023 page 0" {
+            removed_found = true
+        }
+        if furniture_kind_ord(changes[i].kind) == 0 && changes[i].text == "form 2024 page 0" {
+            added_found = true
+        }
+    }
+    assert removed_found
+    assert added_found
+}
