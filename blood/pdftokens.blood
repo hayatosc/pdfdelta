@@ -685,7 +685,7 @@ priv fn unmapped_token_text(font_hash: [u8], glyph_id: u16) -> str {
 /// displacement sidecar is dropped rather than filtered: nothing on the token
 /// path ever reads displacements, so the difference against
 /// `Document::filtered_displacements` is unobservable (documented deviation).
-priv fn visible_document(document: GlyphDocument) -> GlyphDocument {
+pub fn visible_document(document: GlyphDocument) -> GlyphDocument {
     let kept: Vec<Glyph> = []
     for i in 0..document.items.len() {
         if glyph_is_comparison_visible(document.items[i]) {
@@ -922,7 +922,7 @@ priv fn referenced_contains(r: ReferencedGlyphs, id: u64) -> bool {
 /// At integration the full composition is:
 /// `visible_document` -> `reconstruct_lines` -> `reconstruct_blocks` ->
 /// `normalize_blocks_for_diff` -> `tokens_from_normalized`.
-priv fn tokens_from_normalized(
+pub fn tokens_from_normalized(
     document: GlyphDocument,
     blocks: [ComparableBlock],
 ) -> TokenStream fails { pdfdelta.PdfError } {
@@ -3459,4 +3459,203 @@ test "constant furniture digits are compared literally" {
     }
     assert removed_found
     assert added_found
+}
+
+// ---------------------------------------------------------------------------
+// Normalize-seam conversion + end-to-end driver. `normalize_blocks_for_diff`
+// lives in the `pdfdelta` namespace with its own structurally identical type
+// family; these converters deep-copy its output into this file's family.
+// ---------------------------------------------------------------------------
+
+priv fn conv_scalar_range(r: pdfdelta.ScalarRange) -> ScalarRange {
+    ScalarRange { start: r.start, end: r.end }
+}
+
+priv fn conv_text_source_atom(a: pdfdelta.TextSourceAtom) -> TextSourceAtom {
+    match a {
+        pdfdelta.TextSourceAtom.Glyph(id) => TextSourceAtom.Glyph(id),
+        pdfdelta.TextSourceAtom.SyntheticSpace(lo, hi) => TextSourceAtom.SyntheticSpace(lo, hi),
+        pdfdelta.TextSourceAtom.LineBreak(lo, hi) => TextSourceAtom.LineBreak(lo, hi),
+    }
+}
+
+priv fn conv_text_source(s: pdfdelta.TextSource) -> TextSource {
+    let atoms: Vec<TextSourceAtom> = []
+    for a in pdfdelta.text_source_atom_vec(s) {
+        atoms.push(conv_text_source_atom(a))
+    }
+    TextSource { atoms: atoms }
+}
+
+priv fn conv_source_map_entry(e: pdfdelta.SourceMapEntry) -> SourceMapEntry {
+    SourceMapEntry { output_range: conv_scalar_range(e.output_range), source: conv_text_source(e.source) }
+}
+
+priv fn conv_unmapped_token(u: pdfdelta.UnmappedToken) -> UnmappedToken {
+    UnmappedToken {
+        scalar_index: u.scalar_index,
+        font_hash: u.font_hash.clone(),
+        glyph_id: u.glyph_id,
+        source: conv_text_source(u.source),
+    }
+}
+
+priv fn conv_mapped_text(m: pdfdelta.MappedText) -> MappedText {
+    let sm: Vec<SourceMapEntry> = []
+    for e in m.source_map {
+        sm.push(conv_source_map_entry(e))
+    }
+    let un: Vec<UnmappedToken> = []
+    for u in m.unmapped {
+        un.push(conv_unmapped_token(u))
+    }
+    MappedText { text: m.text.clone(), source_map: sm, unmapped: un }
+}
+
+priv fn conv_comparable_token(t: pdfdelta.ComparableToken) -> ComparableToken {
+    match t {
+        pdfdelta.ComparableToken.Scalar(c) => ComparableToken.Scalar(c),
+        pdfdelta.ComparableToken.Unmapped(hash, glyph_id) => ComparableToken.Unmapped { font_hash: hash.clone(), glyph_id: glyph_id },
+    }
+}
+
+priv fn conv_normalization_kind(k: pdfdelta.NormalizationKind) -> NormalizationKind {
+    match k {
+        pdfdelta.NormalizationKind.Nfc => NormalizationKind.Nfc,
+        pdfdelta.NormalizationKind.SoftLineBreak => NormalizationKind.SoftLineBreak,
+        pdfdelta.NormalizationKind.WhitespaceCollapse => NormalizationKind.WhitespaceCollapse,
+        pdfdelta.NormalizationKind.HyphenationJoin => NormalizationKind.HyphenationJoin,
+        pdfdelta.NormalizationKind.LigatureExpansion => NormalizationKind.LigatureExpansion,
+    }
+}
+
+priv fn conv_normalization_event(e: pdfdelta.NormalizationEvent) -> NormalizationEvent {
+    NormalizationEvent {
+        kind: conv_normalization_kind(e.kind),
+        raw_range: conv_scalar_range(e.raw_range),
+        canonical_range: conv_scalar_range(e.canonical_range),
+        source: conv_text_source(e.source),
+    }
+}
+
+priv fn conv_normalization_issue(i: pdfdelta.NormalizationIssue) -> NormalizationIssue {
+    let kind = match i.kind {
+        pdfdelta.NormalizationIssueKind.AmbiguousLineBreak => NormalizationIssueKind.AmbiguousLineBreak,
+    }
+    NormalizationIssue { kind: kind, raw_range: conv_scalar_range(i.raw_range), source: conv_text_source(i.source) }
+}
+
+priv fn conv_font_size_signature(s: pdfdelta.FontSizeSignature) -> FontSizeSignature {
+    FontSizeSignature { bits: s.bits.clone() }
+}
+
+priv fn conv_position_signature(p: pdfdelta.PositionSignature) -> PositionSignature {
+    PositionSignature {
+        baseline_x: p.baseline_x,
+        baseline_y: p.baseline_y,
+        direction_x: p.direction_x,
+        direction_y: p.direction_y,
+    }
+}
+
+priv fn conv_block_role(r: pdfdelta.NormBlockRole) -> BlockRole {
+    match r {
+        pdfdelta.NormBlockRole.Body => BlockRole.Body,
+        pdfdelta.NormBlockRole.RepeatedHeader => BlockRole.RepeatedHeader,
+        pdfdelta.NormBlockRole.RepeatedFooter => BlockRole.RepeatedFooter,
+    }
+}
+
+priv fn conv_block_text(t: pdfdelta.BlockText) -> BlockText {
+    let mt: Vec<ComparableToken> = []
+    for tok in t.matching_tokens {
+        mt.push(conv_comparable_token(tok))
+    }
+    let events: Vec<NormalizationEvent> = []
+    for e in t.normalization_events {
+        events.push(conv_normalization_event(e))
+    }
+    let issues: Vec<NormalizationIssue> = []
+    for i in t.issues {
+        issues.push(conv_normalization_issue(i))
+    }
+    let font_sizes: Option<Vec<FontSizeSignature>> = match t.font_size_signatures {
+        .Some(list) => {
+            let out: Vec<FontSizeSignature> = []
+            for s in list {
+                out.push(conv_font_size_signature(s))
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+    let positions: Option<Vec<PositionSignature>> = match t.position_signatures {
+        .Some(list) => {
+            let out: Vec<PositionSignature> = []
+            for p in list {
+                out.push(conv_position_signature(p))
+            }
+            .Some(out)
+        },
+        .None => .None,
+    }
+    BlockText {
+        block: t.block,
+        role: conv_block_role(t.role),
+        raw: conv_mapped_text(t.raw),
+        canonical: conv_mapped_text(t.canonical),
+        matching: t.matching.clone(),
+        matching_tokens: mt,
+        numeric_mask_applied: t.numeric_mask_applied,
+        normalization_events: events,
+        issues: issues,
+        pages: t.pages.clone(),
+        font_size_signatures: font_sizes,
+        position_signatures: positions,
+        line_breaks: match t.line_breaks { .Some(v) => .Some(v.clone()), .None => .None },
+        page_breaks: match t.page_breaks { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+}
+
+priv fn conv_comparable_block(b: pdfdelta.ComparableBlock) -> ComparableBlock {
+    let raws: Vec<Option<str>> = []
+    for r in b.raw_tokens {
+        match r {
+            .Some(s) => raws.push(.Some(s.clone())),
+            .None => raws.push(.None),
+        }
+    }
+    ComparableBlock { text: conv_block_text(b.text), raw_tokens: raws, normalization: b.normalization.clone() }
+}
+
+/// `tokens_with_options` with default options, end to end: visible glyphs ->
+/// line reconstruction -> block reconstruction -> normalization -> token
+/// stream with furniture stripping.
+pub fn tokens_for_document(document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } {
+    let visible = visible_document(document)
+    let lines = pdfdelta.reconstruct_lines(visible, pdfdelta.line_options_default())?
+    let layout_blocks = pdfdelta.reconstruct_blocks(visible, lines, pdfdelta.block_options_default())?
+    let norm_lines: Vec<pdfdelta.NormLineInput> = []
+    for line in lines {
+        let spaces: Vec<pdfdelta.NormSyntheticSpace> = []
+        for space in line.synthetic_spaces {
+            spaces.push(pdfdelta.NormSyntheticSpace { preceding: space.preceding, following: space.following })
+        }
+        norm_lines.push(pdfdelta.NormLineInput { id: line.id, page: line.page, glyphs: line.glyphs.clone(), synthetic_spaces: spaces })
+    }
+    let norm_blocks: Vec<pdfdelta.NormBlockInput> = []
+    for block in layout_blocks {
+        let role = match block.role {
+            pdfdelta.BlockRole.Body => pdfdelta.NormBlockRole.Body,
+            pdfdelta.BlockRole.RepeatedHeader => pdfdelta.NormBlockRole.RepeatedHeader,
+            pdfdelta.BlockRole.RepeatedFooter => pdfdelta.NormBlockRole.RepeatedFooter,
+        }
+        norm_blocks.push(pdfdelta.NormBlockInput { id: block.id, lines: block.lines.clone(), role: role })
+    }
+    let comparable = pdfdelta.normalize_blocks_for_diff(visible, norm_lines, norm_blocks)?
+    let converted: Vec<ComparableBlock> = []
+    for cb in comparable {
+        converted.push(conv_comparable_block(cb))
+    }
+    tokens_from_normalized(visible, converted)?
 }

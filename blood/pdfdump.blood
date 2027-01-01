@@ -124,3 +124,123 @@ pub fn dump_objects(doc: LoadedPdf) -> str {
     }
     out
 }
+
+/// First line of a glyph dump; mirrors the Rust oracle `GLYPHS_HEADER`.
+const GLYPHS_HEADER: str = "#pdfdelta-glyphs-v1"
+
+/// Canonical glyph/vector-line inventory of one extracted document,
+/// byte-identical to the Rust `pdfbench flow-glyph-dump` oracle.
+pub fn dump_glyphs(document: GlyphDocument) -> str {
+    let out = GLYPHS_HEADER
+    std.text.push(mut out, "\n")
+    for glyph in document.items {
+        std.text.push(mut out, "glyph\t")
+        std.text.push_u64(mut out, glyph.id)
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, glyph.page.to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, glyph.font_id.to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.font_size))
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, render_mode_ord(glyph.render_mode).to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, crop_status_ord(glyph.crop_status).to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, path_clip_status_ord(glyph.path_clip_status).to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.bbox.min.x))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.bbox.min.y))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.bbox.max.x))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.bbox.max.y))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.baseline.x))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.baseline.y))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.direction.x))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(glyph.direction.y))
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, glyph.render_order.to_u64())
+        std.text.push(mut out, "\t")
+        push_hex(mut out, glyph.raw_code)
+        std.text.push(mut out, "\t")
+        match glyph.text {
+            DecodedText.Mapped(text) => {
+                std.text.push(mut out, "M")
+                let hb: Vec<u8> = []
+                let bi: u64 = 0
+                while bi < text.len() {
+                    hb.push(text.byte(bi))
+                    bi = bi + 1
+                }
+                push_hex(mut out, hb)
+            },
+            DecodedText.Unmapped(font_hash, glyph_id) => {
+                std.text.push(mut out, "U")
+                push_hex(mut out, font_hash)
+                std.text.push(mut out, "-")
+                std.text.push_u64(mut out, glyph_id.to_u64())
+            },
+        }
+        std.text.push(mut out, "\n")
+    }
+    for line in document.vector_lines {
+        std.text.push(mut out, "vline\t")
+        std.text.push_u64(mut out, line.page.to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(line.from.x))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(line.from.y))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(line.to.x))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(line.to.y))
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, fmt_f64_display(line.width))
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, line.render_order.to_u64())
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+/// First line of a token dump; mirrors the Rust oracle `TOKENS_HEADER`.
+const TOKENS_HEADER: str = "#pdfdelta-tokens-v1"
+
+/// Canonical token stream of one extracted document, byte-identical to the
+/// Rust `pdfbench flow-tsv-dump` oracle.
+pub fn dump_tokens(stream: TokenStream) -> str {
+    let out = TOKENS_HEADER
+    std.text.push(mut out, "\n")
+    for token in stream.tokens {
+        std.text.push(mut out, token.text)
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, token.page.to_u64())
+        std.text.push(mut out, "\t")
+        std.text.push_u64(mut out, token.block)
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, if token.line_break_after { "1" } else { "0" })
+        std.text.push(mut out, "\t")
+        std.text.push(mut out, if token.page_break_after { "1" } else { "0" })
+        match token.bounds {
+            .Some(bounds) => {
+                std.text.push(mut out, "\t")
+                std.text.push(mut out, fmt_f64_display(bounds.x0))
+                std.text.push(mut out, "\t")
+                std.text.push(mut out, fmt_f64_display(bounds.y0))
+                std.text.push(mut out, "\t")
+                std.text.push(mut out, fmt_f64_display(bounds.x1))
+                std.text.push(mut out, "\t")
+                std.text.push(mut out, fmt_f64_display(bounds.y1))
+            },
+            .None => std.text.push(mut out, "\t\t\t\t"),
+        }
+        std.text.push(mut out, "\n")
+    }
+    out
+}

@@ -152,6 +152,10 @@ fn decode_single_stage(dict: PdfDictPairs, filter: [u8], input: [u8]) -> Vec<u8>
     if std.slice.eq(filter, [82, 117, 110, 76, 101, 110, 103, 116, 104, 68, 101, 99, 111, 100, 101]) {
         return runlength_decode(input, MAX_DECODED_STREAM_BYTES)?
     }
+    // BrotliDecode: no raw fallback and no predictor application (lopdf).
+    if std.slice.eq(filter, [66, 114, 111, 116, 108, 105, 68, 101, 99, 111, 100, 101]) {
+        return brotli_decompress(input, MAX_DECODED_STREAM_BYTES)?
+    }
     fail PdfError.Syntax
 }
 
@@ -185,6 +189,8 @@ pub fn decode_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u64) -> Vec
             asciihex_decode(input, limit)?
         } else if std.slice.eq(filter, [82, 117, 110, 76, 101, 110, 103, 116, 104, 68, 101, 99, 111, 100, 101]) {
             runlength_decode(input, limit)?
+        } else if std.slice.eq(filter, [66, 114, 111, 116, 108, 105, 68, 101, 99, 111, 100, 101]) {
+            brotli_decompress(input, limit)?
         } else {
             fail PdfError.Syntax
         }
