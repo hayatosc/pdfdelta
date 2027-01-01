@@ -1572,7 +1572,7 @@ priv fn load_type1c_builtin_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs
     if bytes.len() > limits.max_decoded_font_bytes {
         return .None
     }
-    let encoding = cff_built_in_encoding(bytes) ?? return .None
+    let encoding = simp_cff_built_in_encoding(bytes) ?? return .None
     if encoding.standard {
         return .Some(Type1BuiltinEncodingResult {
             base: .Some(FallbackEncoding.Standard),
@@ -1623,26 +1623,26 @@ priv fn bytes_start_with(data: [u8], prefix: [u8]) -> bool {
 // `super::cff::built_in_encoding` for Type1C programs. Until a shared port
 // exists, the exact logic is replicated here as priv helpers.
 
-priv struct CffTopDict {
+priv struct simp_CffTopDict {
     charset: Option<i32>,
     encoding: Option<i32>,
     charstrings: Option<i32>,
     is_cid: bool,
 }
 
-priv struct CffBuiltInEncoding {
+priv struct simp_CffBuiltInEncoding {
     standard: bool,
     differences: Vec<(u8, Vec<u8>)>,
 }
 
-priv fn cff_read_u16(data: [u8], position: u64) -> Option<u16> {
+priv fn simp_cff_read_u16(data: [u8], position: u64) -> Option<u16> {
     if position + 2 > data.len() {
         return .None
     }
     .Some(data[position].to_u16() * 256 + data[position + 1].to_u16())
 }
 
-priv fn cff_read_offset(data: [u8], position: u64, size: u64) -> Option<u32> {
+priv fn simp_cff_read_offset(data: [u8], position: u64, size: u64) -> Option<u32> {
     if position + size > data.len() {
         return .None
     }
@@ -1655,8 +1655,8 @@ priv fn cff_read_offset(data: [u8], position: u64, size: u64) -> Option<u32> {
 }
 
 /// A CFF INDEX: item (start, end) bounds plus the position after it.
-priv fn cff_read_index(data: [u8], position: u64) -> Option<(Vec<(u64, u64)>, u64)> {
-    let count16 = cff_read_u16(data, position) ?? return .None
+priv fn simp_cff_read_index(data: [u8], position: u64) -> Option<(Vec<(u64, u64)>, u64)> {
+    let count16 = simp_cff_read_u16(data, position) ?? return .None
     let count = count16.to_u64()
     let pos = position + 2
     if count == 0 {
@@ -1673,7 +1673,7 @@ priv fn cff_read_index(data: [u8], position: u64) -> Option<(Vec<(u64, u64)>, u6
     let offsets: Vec<u32> = []
     let i: u64 = 0
     while i <= count {
-        let offset = cff_read_offset(data, pos, offset_size) ?? return .None
+        let offset = simp_cff_read_offset(data, pos, offset_size) ?? return .None
         offsets.push(offset)
         pos += offset_size
         i += 1
@@ -1708,8 +1708,8 @@ priv fn cff_read_index(data: [u8], position: u64) -> Option<(Vec<(u64, u64)>, u6
 }
 
 /// Operators and integer operands of a Top DICT.
-priv fn cff_read_dict(dict: [u8]) -> Option<CffTopDict> {
-    let top = CffTopDict { charset: .None, encoding: .None, charstrings: .None, is_cid: false }
+priv fn simp_cff_read_dict(dict: [u8]) -> Option<simp_CffTopDict> {
+    let top = simp_CffTopDict { charset: .None, encoding: .None, charstrings: .None, is_cid: false }
     let operands: Vec<i32> = []
     let position: u64 = 0
     while position < dict.len() {
@@ -1811,7 +1811,7 @@ priv fn cff_read_dict(dict: [u8]) -> Option<CffTopDict> {
 }
 
 /// Charset SIDs indexed by glyph id.
-priv fn cff_read_charset(data: [u8], offset: u64, glyph_count: u64) -> Option<Vec<u16>> {
+priv fn simp_cff_read_charset(data: [u8], offset: u64, glyph_count: u64) -> Option<Vec<u16>> {
     if offset == 1 || offset == 2 {
         return .None
     }
@@ -1838,7 +1838,7 @@ priv fn cff_read_charset(data: [u8], offset: u64, glyph_count: u64) -> Option<Ve
     let position = offset + 1
     if format == 0 {
         while sids.len() < glyph_count {
-            let sid = cff_read_u16(data, position) ?? return .None
+            let sid = simp_cff_read_u16(data, position) ?? return .None
             sids.push(sid)
             position += 2
         }
@@ -1846,7 +1846,7 @@ priv fn cff_read_charset(data: [u8], offset: u64, glyph_count: u64) -> Option<Ve
     }
     if format == 1 {
         while sids.len() < glyph_count {
-            let first = cff_read_u16(data, position) ?? return .None
+            let first = simp_cff_read_u16(data, position) ?? return .None
             position += 2
             if position >= data.len() {
                 return .None
@@ -1869,9 +1869,9 @@ priv fn cff_read_charset(data: [u8], offset: u64, glyph_count: u64) -> Option<Ve
     }
     if format == 2 {
         while sids.len() < glyph_count {
-            let first = cff_read_u16(data, position) ?? return .None
+            let first = simp_cff_read_u16(data, position) ?? return .None
             position += 2
-            let left = cff_read_u16(data, position) ?? return .None
+            let left = simp_cff_read_u16(data, position) ?? return .None
             position += 2
             let off: u16 = 0
             while off <= left {
@@ -1890,7 +1890,7 @@ priv fn cff_read_charset(data: [u8], offset: u64, glyph_count: u64) -> Option<Ve
 }
 
 /// Custom Encoding: code-to-glyph ids plus supplement SIDs per code.
-priv fn cff_read_encoding(data: [u8], offset: u64, glyph_count: u64) -> Option<(Vec<u16>, Vec<(u8, u16)>)> {
+priv fn simp_cff_read_encoding(data: [u8], offset: u64, glyph_count: u64) -> Option<(Vec<u16>, Vec<(u8, u16)>)> {
     if offset == 1 {
         return .None
     }
@@ -1977,7 +1977,7 @@ priv fn cff_read_encoding(data: [u8], offset: u64, glyph_count: u64) -> Option<(
             }
             let code = data[position]
             position += 1
-            let sid = cff_read_u16(data, position) ?? return .None
+            let sid = simp_cff_read_u16(data, position) ?? return .None
             position += 2
             supplements.push((code, sid))
             i += 1
@@ -1987,26 +1987,26 @@ priv fn cff_read_encoding(data: [u8], offset: u64, glyph_count: u64) -> Option<(
 }
 
 /// `cff::built_in_encoding` for a Type1C program.
-priv fn cff_built_in_encoding(data: [u8]) -> Option<CffBuiltInEncoding> {
+priv fn simp_cff_built_in_encoding(data: [u8]) -> Option<simp_CffBuiltInEncoding> {
     if data.len() < 4 {
         return .None
     }
     let header_size = data[2].to_u64()
-    let name_index = cff_read_index(data, header_size) ?? return .None
-    let top_index = cff_read_index(data, name_index.1) ?? return .None
-    let string_index = cff_read_index(data, top_index.1) ?? return .None
+    let name_index = simp_cff_read_index(data, header_size) ?? return .None
+    let top_index = simp_cff_read_index(data, name_index.1) ?? return .None
+    let string_index = simp_cff_read_index(data, top_index.1) ?? return .None
     let top_items = top_index.0
     let string_items = string_index.0
     if top_items.len() == 0 {
         return .None
     }
     let (top_start, top_end) = top_items[0]
-    let top = cff_read_dict(data[top_start..top_end]) ?? return .None
+    let top = simp_cff_read_dict(data[top_start..top_end]) ?? return .None
     let charstrings_value = top.charstrings ?? return .None
     if charstrings_value < 0 {
         return .None
     }
-    let charstrings_index = cff_read_index(data, charstrings_value.to_u64()) ?? return .None
+    let charstrings_index = simp_cff_read_index(data, charstrings_value.to_u64()) ?? return .None
     let glyph_count = charstrings_index.0.len()
     if glyph_count == 0 || glyph_count > 65535 {
         return .None
@@ -2014,14 +2014,14 @@ priv fn cff_built_in_encoding(data: [u8]) -> Option<CffBuiltInEncoding> {
     let encoding_offset = match top.encoding {
         .Some(v) => {
             if v == 0 {
-                return .Some(CffBuiltInEncoding { standard: true, differences: [] })
+                return .Some(simp_CffBuiltInEncoding { standard: true, differences: [] })
             }
             if v < 0 {
                 return .None
             }
             v.to_u64()
         },
-        .None => return .Some(CffBuiltInEncoding { standard: true, differences: [] }),
+        .None => return .Some(simp_CffBuiltInEncoding { standard: true, differences: [] }),
     }
     let charset_offset = match top.charset {
         .Some(v) => {
@@ -2032,8 +2032,8 @@ priv fn cff_built_in_encoding(data: [u8]) -> Option<CffBuiltInEncoding> {
         },
         .None => 0,
     }
-    let charset = cff_read_charset(data, charset_offset, glyph_count) ?? return .None
-    let enc = cff_read_encoding(data, encoding_offset, glyph_count) ?? return .None
+    let charset = simp_cff_read_charset(data, charset_offset, glyph_count) ?? return .None
+    let enc = simp_cff_read_encoding(data, encoding_offset, glyph_count) ?? return .None
     let (code_to_glyph, supplements) = enc
     let differences: Vec<(u8, Vec<u8>)> = []
     let code: u64 = 0
@@ -2063,7 +2063,7 @@ priv fn cff_built_in_encoding(data: [u8]) -> Option<CffBuiltInEncoding> {
         }
         code += 1
     }
-    .Some(CffBuiltInEncoding { standard: false, differences: differences })
+    .Some(simp_CffBuiltInEncoding { standard: false, differences: differences })
 }
 
 // ---- encoding loading ------------------------------------------------------
