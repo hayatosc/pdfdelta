@@ -78,7 +78,7 @@ pub fn identityhasher_vec2(mut h: IdentityHasher, point: Vec2) {
     identityhasher_f64(mut h, point.y)
 }
 
-pub fn identityhasher_rect(mut h: IdentityHasher, bounds: TxtRect) {
+pub fn identityhasher_rect(mut h: IdentityHasher, bounds: Rect) {
     identityhasher_vec2(mut h, bounds.min)
     identityhasher_vec2(mut h, bounds.max)
 }
@@ -153,7 +153,7 @@ pub fn path_paint_payload(path: CurrentPath, operation: Operation, state: Interp
 
 /// Combines page placement, operation, and a kind-specific payload into the
 /// paint identity compared across documents.
-fn paint_identity(kind: NonTextPaintKind, geometry: PageGeometry, operation: Operation, bounds: Option<TxtRect>, payload: Option<Vec<u8>>) -> Option<str> {
+fn paint_identity(kind: NonTextPaintKind, geometry: PageGeometry, operation: Operation, bounds: Option<Rect>, payload: Option<Vec<u8>>) -> Option<str> {
     if payload is .Some(pl) {
         let h = identityhasher_new()
         identityhasher_raw(mut h, std.bytes.of_str("non-text-paint-v1"))
@@ -193,7 +193,7 @@ fn paint_shape(kind: NonTextPaintKind, operation: Operation, payload: Option<Vec
 @derive(Copy)
 pub struct PageGeometry {
     pub transform: Matrix,
-    pub crop_bounds: TxtRect,
+    pub crop_bounds: Rect,
     pub rotation: u16,
 }
 
@@ -201,7 +201,7 @@ pub struct PageCoordinateFrame {
     pub geometry: PageGeometry,
 }
 
-pub fn pagecoordinateframe_canonical_bounds(frame: PageCoordinateFrame) -> TxtRect {
+pub fn pagecoordinateframe_canonical_bounds(frame: PageCoordinateFrame) -> Rect {
     frame.geometry.crop_bounds
 }
 
@@ -210,7 +210,7 @@ pub fn pagecoordinateframe_rotation(frame: PageCoordinateFrame) -> u16 {
 }
 
 /// Maps an unrotated PDF-space rectangle into native glyph coordinates.
-pub fn pagecoordinateframe_map_box(frame: PageCoordinateFrame, bounds: TxtRect) -> TxtRect fails { PdfError } {
+pub fn pagecoordinateframe_map_box(frame: PageCoordinateFrame, bounds: Rect) -> Rect fails { PdfError } {
     if !std.f64.is_finite(bounds.min.x) || !std.f64.is_finite(bounds.min.y)
         || !std.f64.is_finite(bounds.max.x) || !std.f64.is_finite(bounds.max.y)
         || bounds.min.x >= bounds.max.x || bounds.min.y >= bounds.max.y {
@@ -223,37 +223,13 @@ pub fn pagecoordinateframe_map_box(frame: PageCoordinateFrame, bounds: TxtRect) 
 // ClipCertainty / CurrentPath
 // ---------------------------------------------------------------------------
 
-/// Internal rectangle mirroring Rust `Rect { min, max }` exactly.
-/// NOTE: the bare name `Rect` in this package resolves to the diff-engine's
-/// flat Rect from model.blood outside pdfmodel.blood; the evidence model's
-/// min/max Rect cannot be named or constructed by literal here. All internal
-/// geometry uses this type; conversion into evidence types happens at
-/// construction sites via type-inferred literals.
-@derive(Copy, std.Eq)
-pub struct TxtRect {
-    pub min: Vec2,
-    pub max: Vec2,
-}
-
-@derive(Copy, std.Eq)
-pub struct PathSegment {
-    pub from: Vec2,
-    pub to: Vec2,
-}
-
-@derive(Copy, std.Eq)
-pub enum ClipCertainty {
-    Exact,
-    Unproven,
-}
-
 pub struct CurrentPath {
     pub segments: Vec<PathSegment>,
     pub current_point: Option<Vec2>,
     pub subpath_start: Option<Vec2>,
     pub drawn_subpaths: u64,
     pub current_subpath_has_segment: bool,
-    pub clip_rectangle: Option<TxtRect>,
+    pub clip_rectangle: Option<Rect>,
     pub primitive_certainty: ClipCertainty,
     pub has_unsupported_segments: bool,
     pub clip_pending: bool,
@@ -262,7 +238,7 @@ pub struct CurrentPath {
     pub subpath_starts: Vec<Vec2>,
     pub witness_source: Option<FrozenPath>,
     pub boundary: Vec<BoundaryEdge>,
-    pub paint_bounds: Bounds,
+    pub paint_bounds: PaintBounds,
 }
 
 pub fn currentpath_default() -> CurrentPath {
@@ -409,12 +385,12 @@ pub fn currentpath_curve_to(mut path: CurrentPath, controls: Vec<Vec2>) fails { 
     path.has_unsupported_segments = true
 }
 
-pub fn currentpath_curved_clip(path: CurrentPath, even_odd: bool, bounds: TxtRect, move reason: str) -> Option<CurvedPolygonClip> {
+pub fn currentpath_curved_clip(path: CurrentPath, even_odd: bool, bounds: Rect, move reason: str) -> Option<CurvedPolygonClip> {
     curvedpolygonclip_new(path.boundary.clone(), even_odd, bounds, move reason)
 }
 
 /// `corners` must hold exactly four corners.
-pub fn currentpath_append_rectangle(mut path: CurrentPath, corners: Vec<Vec2>, clip_rectangle: Option<TxtRect>, certainty: ClipCertainty) {
+pub fn currentpath_append_rectangle(mut path: CurrentPath, corners: Vec<Vec2>, clip_rectangle: Option<Rect>, certainty: ClipCertainty) {
     currentpath_finish_subpath_certificate(mut path)
     let was_empty = path.drawn_subpaths == 0 && !path.has_unsupported_segments
     path.drawn_subpaths = txt_saturating_add_u64(path.drawn_subpaths, 1)
@@ -445,11 +421,11 @@ pub fn currentpath_append_rectangle(mut path: CurrentPath, corners: Vec<Vec2>, c
 }
 
 /// Outward control-point bound of the current path in page coordinates.
-pub fn currentpath_unsupported_clip_bounds(path: CurrentPath) -> Option<TxtRect> {
+pub fn currentpath_unsupported_clip_bounds(path: CurrentPath) -> Option<Rect> {
     bounds_rectangle(path.paint_bounds)
 }
 
-fn currentpath_clipping_rectangle(path: CurrentPath) -> Option<(TxtRect, ClipCertainty)> {
+fn currentpath_clipping_rectangle(path: CurrentPath) -> Option<(Rect, ClipCertainty)> {
     if path.clip_rectangle is .Some(rectangle) {
         return .Some((rectangle, path.primitive_certainty))
     }
@@ -465,7 +441,7 @@ fn currentpath_clipping_rectangle(path: CurrentPath) -> Option<(TxtRect, ClipCer
     }
 }
 
-pub fn currentpath_line_built_clipping_rectangle(path: CurrentPath) -> Option<(TxtRect, ClipCertainty)> {
+pub fn currentpath_line_built_clipping_rectangle(path: CurrentPath) -> Option<(Rect, ClipCertainty)> {
     if path.has_unsupported_segments || path.drawn_subpaths != 1 {
         return .None
     }
@@ -520,11 +496,11 @@ pub fn currentpath_clipping_quad(path: CurrentPath) -> Option<Quad> {
         path.segments[1].to,
         path.segments[2].to,
     ]
-    quad_new(move points)
+    quad_new(points)
 }
 
 /// Certifies an implicitly closed rectangle starting inside one edge.
-pub fn currentpath_split_start_clipping_rectangle(path: CurrentPath) -> Option<TxtRect> {
+pub fn currentpath_split_start_clipping_rectangle(path: CurrentPath) -> Option<Rect> {
     if path.has_unsupported_segments
         || path.drawn_subpaths != 1
         || path.has_unclosed_prior_subpath
@@ -567,7 +543,7 @@ pub fn currentpath_split_start_clipping_rectangle(path: CurrentPath) -> Option<T
 
 /// Pays for a complete optional certificate or preserves the old refusal.
 /// Returns (result, updated used).
-pub fn currentpath_prepaid_split_start_rectangle(path: CurrentPath, used: u64, limit: u64) -> (Option<TxtRect>, u64) {
+pub fn currentpath_prepaid_split_start_rectangle(path: CurrentPath, used: u64, limit: u64) -> (Option<Rect>, u64) {
     if path.segments.len() != 4
         || path.drawn_subpaths != 1
         || path.has_unsupported_segments
@@ -587,7 +563,7 @@ pub fn currentpath_prepaid_split_start_rectangle(path: CurrentPath, used: u64, l
 
 /// Two explicitly closed, strictly axis-aligned rectangular subpaths.
 /// Returns exactly two rectangles on success.
-fn currentpath_clipping_rectangle_pair(path: CurrentPath) -> Option<Vec<TxtRect>> {
+fn currentpath_clipping_rectangle_pair(path: CurrentPath) -> Option<Vec<Rect>> {
     if path.has_unsupported_segments || path.drawn_subpaths != 2 || path.segments.len() != 8 {
         return .None
     }
@@ -609,7 +585,7 @@ fn currentpath_clipping_rectangle_pair(path: CurrentPath) -> Option<Vec<TxtRect>
 }
 
 /// `segments` must hold exactly four segments.
-pub fn currentpath_strict_rectangle(segments: Vec<PathSegment>) -> Option<TxtRect> {
+pub fn currentpath_strict_rectangle(segments: Vec<PathSegment>) -> Option<Rect> {
     if segments.len() != 4 {
         return .None
     }
@@ -875,7 +851,7 @@ fn path_point(page_geometry: PageGeometry, ctm: Matrix, x: f64, y: f64) -> Vec2 
 }
 
 /// Returns (corners, axis-aligned rectangle, certainty).
-fn transformed_rectangle_path(page_geometry: PageGeometry, ctm: Matrix, x: f64, y: f64, width: f64, height: f64) -> (Vec<Vec2>, Option<TxtRect>, ClipCertainty) fails { PdfError } {
+fn transformed_rectangle_path(page_geometry: PageGeometry, ctm: Matrix, x: f64, y: f64, width: f64, height: f64) -> (Vec<Vec2>, Option<Rect>, ClipCertainty) fails { PdfError } {
     let max_x = x + width
     let max_y = y + height
     if !std.f64.is_finite(max_x) || !std.f64.is_finite(max_y) {
@@ -907,12 +883,12 @@ fn transformed_rectangle_path(page_geometry: PageGeometry, ctm: Matrix, x: f64, 
     } else {
         ClipCertainty.Unproven
     }
-    let rect_opt: Option<TxtRect> = if axis_aligned { .Some(rectangle) } else { .None }
+    let rect_opt: Option<Rect> = if axis_aligned { .Some(rectangle) } else { .None }
     (corners, rect_opt, certainty)
 }
 
 /// bounding_rect over exactly four points.
-pub fn bounding_rect4(points: Vec<Vec2>) -> TxtRect {
+pub fn bounding_rect4(points: Vec<Vec2>) -> Rect {
     let min_x: f64 = std.f64.INFINITY
     let min_y: f64 = std.f64.INFINITY
     let max_x: f64 = std.f64.NEG_INFINITY
@@ -923,7 +899,7 @@ pub fn bounding_rect4(points: Vec<Vec2>) -> TxtRect {
         max_x = std.f64.max(max_x, point.x)
         max_y = std.f64.max(max_y, point.y)
     }
-    TxtRect {
+    Rect {
         min: Vec2 { x: min_x, y: min_y },
         max: Vec2 { x: max_x, y: max_y },
     }
@@ -931,7 +907,7 @@ pub fn bounding_rect4(points: Vec<Vec2>) -> TxtRect {
 
 /// Recognizes a four-edge axis-aligned rectangle and records whether every
 /// edge-endpoint match was exact. `segments` must hold exactly four segments.
-pub fn rectangle_from_segments(segments: Vec<PathSegment>) -> Option<(TxtRect, ClipCertainty)> {
+pub fn rectangle_from_segments(segments: Vec<PathSegment>) -> Option<(Rect, ClipCertainty)> {
     if segments.len() != 4 {
         return .None
     }
@@ -989,7 +965,7 @@ pub fn coordinate_match(left: f64, right: f64) -> (bool, bool) {
 }
 
 /// Returns (bit, exact) where bit is 1<<(x+2y).
-pub fn rectangle_corner_bit(point: Vec2, rectangle: TxtRect) -> Option<(u64, bool)> {
+pub fn rectangle_corner_bit(point: Vec2, rectangle: Rect) -> Option<(u64, bool)> {
     let x: u64 = 0
     let exact_x = false
     let first = coordinate_match(point.x, rectangle.min.x)
@@ -1048,7 +1024,7 @@ fn transformed_line_width(page_geometry: PageGeometry, ctm: Matrix, width: f64) 
     }
 }
 
-fn transformed_rect(matrix: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) -> TxtRect fails { PdfError } {
+fn transformed_rect(matrix: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) -> Rect fails { PdfError } {
     let c0 = matrix_transform_point(matrix, x0, y0)?
     let c1 = matrix_transform_point(matrix, x0, y1)?
     let c2 = matrix_transform_point(matrix, x1, y0)?
@@ -1067,13 +1043,13 @@ fn transformed_rect(matrix: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) -> TxtRe
         min_y = std.f64.min(min_y, y)
         max_y = std.f64.max(max_y, y)
     }
-    TxtRect {
+    Rect {
         min: Vec2 { x: min_x, y: min_y },
         max: Vec2 { x: max_x, y: max_y },
     }
 }
 
-fn glyph_crop_status(glyph: TxtRect, crop: TxtRect) -> GlyphCropStatus {
+fn glyph_crop_status(glyph: Rect, crop: Rect) -> GlyphCropStatus {
     if glyph.max.x <= crop.min.x
         || glyph.min.x >= crop.max.x
         || glyph.max.y <= crop.min.y
@@ -1237,7 +1213,7 @@ pub struct GraphicsState {
     pub stroke_adjustment: bool,
     pub clip_region: ClipRegion,
     pub clip_certainty: ClipCertainty,
-    pub form_paint_bounds: Option<TxtRect>,
+    pub form_paint_bounds: Option<Rect>,
     pub character_spacing: f64,
     pub word_spacing: f64,
     pub horizontal_scale: f64,
@@ -1282,7 +1258,7 @@ fn clipregion_is_rectangular_concave_family(cregion: ClipRegion) -> bool {
     }
 }
 
-pub fn graphicsstate_rectangle_clip_update(graphics: GraphicsState, rectangle: TxtRect, incoming: ClipCertainty) -> ClipRegion {
+pub fn graphicsstate_rectangle_clip_update(graphics: GraphicsState, rectangle: Rect, incoming: ClipCertainty) -> ClipRegion {
     if clipregion_is_rectangular_concave_family(graphics.clip_region) && !(incoming == ClipCertainty.Exact) {
         clipregion_intersect_unsupported_with_bounds(
             graphics.clip_region,
@@ -1391,7 +1367,7 @@ pub fn cachedcontentnode_summary(node: CachedContentNode) -> ContentStreamSummar
 @derive(Copy)
 pub struct XObjectFailure {
     pub error: PdfError,
-    pub bounds: Option<TxtRect>,
+    pub bounds: Option<Rect>,
 }
 
 // ---------------------------------------------------------------------------
@@ -2007,7 +1983,7 @@ fn extraction_interpret_stream(
                     }
                     if affordable {
                         let tail: Vec<Operation> = operations.slice(index + 1, operations.len())
-                        let demand_result = near_text_demand(tail, ext.page_convex_clip_work, ext.limits.max_operators)
+                        let demand_result = glue_near_text_demand(tail, ext.page_convex_clip_work, ext.limits.max_operators)
                         // The demand scan charges the page work counter even
                         // when it returns false; persist it unconditionally.
                         ext.page_convex_clip_work = demand_result.1
@@ -2677,7 +2653,7 @@ fn extraction_record_non_text_paint(
     page: u32,
     stream: ObjectRef,
     operation: Operation,
-    bounds: Option<TxtRect>,
+    bounds: Option<Rect>,
     kind: NonTextPaintKind,
     move identity: Option<str>,
     move shape: Option<str>,
@@ -2970,9 +2946,9 @@ fn extraction_finish_path(
             let reason = "curved clipping path at content operator index ${operation.index}"
             clip_update.push(clipregion_intersect_unsupported(state.graphics.clip_region, move reason))
         } else {
-            clipregion_downgrade_unaffordable_polygon(mut state.graphics.clip_region, txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work))
+            state.graphics.clip_region = clipregion_downgrade_unaffordable_polygon(state.graphics.clip_region, txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work))
             extraction_charge_convex_clip_work(mut ext, clipregion_work(state.graphics.clip_region))?
-            let rectangle: Vec<(TxtRect, ClipCertainty)> = []
+            let rectangle: Vec<(Rect, ClipCertainty)> = []
             match currentpath_clipping_rectangle(state.current_path) {
                 .Some(pair) => rectangle.push(pair),
                 .None => {
@@ -2995,7 +2971,7 @@ fn extraction_finish_path(
                     && state.current_path.primitive_certainty == ClipCertainty.Exact
                     && clipregion_is_unbounded_or_rectangle(state.graphics.clip_region)
                 {
-                    extraction_charge_convex_clip_work(mut ext, SEPARATEDCUTOUT_PROOF_WORK)?
+                    extraction_charge_convex_clip_work(mut ext, SEPARATED_CUTOUT_PROOF_WORK)?
                     match currentpath_clipping_separated_cutout(state.current_path) {
                         .Some(clip) => {
                             incoming_certainty = ClipCertainty.Exact
@@ -3009,7 +2985,7 @@ fn extraction_finish_path(
                     match currentpath_clipping_rectangle_pair(state.current_path) {
                         .Some(parts) => {
                             incoming_certainty = state.current_path.primitive_certainty
-                            clip_update.push(clipregion_intersect_rectangle_pair(state.graphics.clip_region, parts))
+                            clip_update.push(glue_clipregion_intersect_rectangle_pair(state.graphics.clip_region, parts))
                         },
                         .None => {
                             clip_update.push(clipregion_intersect_unsupported(state.graphics.clip_region, "non-rectangular clipping path is not a certified convex quadrilateral at content operator index ${operation.index}"))
@@ -3022,7 +2998,7 @@ fn extraction_finish_path(
                 && state.current_path.primitive_certainty == ClipCertainty.Exact
                 && clipregion_is_unbounded_or_rectangle(state.graphics.clip_region)
             {
-                extraction_charge_convex_clip_work(mut ext, RECTANGULARCUTOUT_PROOF_WORK)?
+                extraction_charge_convex_clip_work(mut ext, RECTANGULAR_CUTOUT_PROOF_WORK)?
                 match currentpath_clipping_corner_cutout(state.current_path) {
                     .Some(clip) => {
                         incoming_certainty = ClipCertainty.Exact
@@ -3039,7 +3015,7 @@ fn extraction_finish_path(
                 && clipregion_is_unbounded_or_rectangle(state.graphics.clip_region)
             {
                 extraction_charge_convex_clip_work(mut ext, 16)?
-                extraction_charge_convex_clip_work(mut ext, RECTANGULARCUTOUT_EDGE_PROOF_WORK)?
+                extraction_charge_convex_clip_work(mut ext, RECTANGULAR_CUTOUT_EDGE_PROOF_WORK)?
                 match currentpath_clipping_edge_notch(state.current_path) {
                     .Some(clip) => {
                         incoming_certainty = ClipCertainty.Exact
@@ -3087,7 +3063,7 @@ fn extraction_finish_path(
             let reason = clipregion_unsupported_reason(clip_update[0])
             let pending = pendingorthogonal_new(state.current_path.segments.clone(), state.current_path.clip_even_odd, move reason, unsupported_clip_bounds, ext.next_orthogonal_cache_id)
             ext.next_orthogonal_cache_id = ext.next_orthogonal_cache_id + 1
-            let crop: Option<TxtRect> = match state.graphics.clip_region.clone() {
+            let crop: Option<Rect> = match state.graphics.clip_region.clone() {
                 ClipRegion.Rectangle(rect) => .Some(rect),
                 _ => .None,
             }
@@ -3119,7 +3095,7 @@ fn extraction_finish_path(
         state.current_path.witness_source = .None
         let source = source_opt ?? fail PdfError.UnresolvedContent
         let prior_parent: Vec<PathWitness> = []
-        let prior_crop: Option<TxtRect> = .None
+        let prior_crop: Option<Rect> = .None
         let prior_ok = false
         match state.graphics.clip_region.clone() {
             ClipRegion.Unbounded => {
@@ -3150,7 +3126,7 @@ fn extraction_finish_path(
             let node = pathwitness_new(move source, move parent_opt, move reason, ext.limits.max_nesting_depth)
             if node is .Some(witness) {
                 let previous = clipregion_bounds(state.graphics.clip_region)
-                let bounds: Option<TxtRect> = .None
+                let bounds: Option<Rect> = .None
                 match previous {
                     .Some(prev) => {
                         match unsupported_clip_bounds {
@@ -3197,7 +3173,7 @@ fn extraction_finish_path(
     if flags.stroke && !state.current_path.has_unsupported_segments {
         let width = transformed_line_width(page_geometry, state.graphics.ctm, state.graphics.line_width)?
         for segment in state.current_path.segments.clone() {
-            clipregion_downgrade_unaffordable_polygon(mut state.graphics.clip_region, txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work))
+            state.graphics.clip_region = clipregion_downgrade_unaffordable_polygon(state.graphics.clip_region, txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work))
             extraction_charge_convex_clip_work(mut ext, clipregion_work(state.graphics.clip_region))?
             if clipregion_segment_is_visible(state.graphics.clip_region, segment) {
                 extraction_emit_vector_line(mut ext, segment, width, operation, stream, page)?
@@ -3243,8 +3219,8 @@ fn clipregion_unsupported_reason(cregion: ClipRegion) -> str {
     }
 }
 
-fn txtrect_zero() -> TxtRect {
-    TxtRect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 0.0, y: 0.0 } }
+fn txtrect_zero() -> Rect {
+    Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 0.0, y: 0.0 } }
 }
 
 fn fmt_u64(v: u64) -> str {
@@ -3289,7 +3265,7 @@ fn extraction_emit_vector_line(
 /// activate_orthogonal_clip (lines 2396-2472). Mutates graphics in place.
 fn extraction_activate_orthogonal_clip(mut ext: Extraction, mut state: InterpreterState) fails { PdfError } {
     let pending_vec: Vec<PendingOrthogonal> = []
-    let crop: Option<TxtRect> = .None
+    let crop: Option<Rect> = .None
     match state.graphics.clip_region.clone() {
         ClipRegion.PendingOrthogonal(p, c) => {
             pending_vec.push(p)
@@ -3640,17 +3616,17 @@ fn extraction_emit_glyph(
         let unsupported_reason: Vec<str> = []
         match state.graphics.clip_region.clone() {
             ClipRegion.Convex(clip) => {
-                let gs = convexclip_glyph_status_with_witness(clip, bbox, ext.page_convex_clip_work, ext.limits.max_operators)?
+                let gs = glue_convex_glyph_status_with_witness(clip, bbox, ext.page_convex_clip_work, ext.limits.max_operators)?
                 ext.page_convex_clip_work = gs.1
                 status_result = gs.0
             },
             ClipRegion.Witness(node, crop, _) => {
-                let gs = pathwitness_glyph_status(node, bbox, crop, page, ext.page_convex_clip_work, ext.limits.max_operators)?
+                let gs = glue_witness_glyph_status(node, bbox, crop, page, ext.page_convex_clip_work, ext.limits.max_operators)?
                 ext.page_convex_clip_work = gs.1
                 status_result = gs.0
             },
             other => {
-                let status_r = try { clipregion_glyph_status(other, bbox)? }
+                let status_r = try { glue_clip_glyph_status(other, bbox)? }
                 match status_r {
                     .Ok(s) => status_result = s,
                     .Err(e) => {
@@ -4156,7 +4132,7 @@ fn extraction_invoke_xobject(
     }
     ext.active_forms.push(form_key)
 
-    let bounds: Option<TxtRect> = .None
+    let bounds: Option<Rect> = .None
     if bbox.len() == 1 {
         bounds = paintbounds_form_paint_bounds(
             page_geometry,
@@ -4212,7 +4188,7 @@ fn extraction_invoke_xobject(
                 proceed = false
             },
             .Ok(triple) => {
-                clipregion_downgrade_unaffordable_polygon(mut form_state.graphics.clip_region, txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work))
+                form_state.graphics.clip_region = clipregion_downgrade_unaffordable_polygon(form_state.graphics.clip_region, txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work))
                 let charge_result = try {
                     extraction_charge_convex_clip_work(mut ext, clipregion_work(form_state.graphics.clip_region))?
                 }
@@ -4841,7 +4817,7 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
     }
     PageGeometry {
         transform: transform,
-        crop_bounds: TxtRect {
+        crop_bounds: Rect {
             min: Vec2 { x: 0.0, y: 0.0 },
             max: Vec2 { x: canonical_width, y: canonical_height },
         },
@@ -5043,7 +5019,7 @@ fn extraction_note_unexamined_image(mut ext: Extraction, page_geometry: PageGeom
     }
     extraction_charge_convex_clip_work(mut ext, clipregion_work(state.graphics.clip_region))?
     let outside = false
-    let image_status_r = try { clipregion_glyph_status(state.graphics.clip_region, bounds)? }
+    let image_status_r = try { glue_clip_glyph_status(state.graphics.clip_region, bounds)? }
     match image_status_r {
         .Ok(status) => {
             if status == GlyphPathClipStatus.Outside {
@@ -5260,9 +5236,9 @@ pub fn extraction_page_frames(move pdf: ParsedPdfDoc, move limits: ExtractionLim
 }
 
 /// page_bounds (lines 59-70): per-page frames mapped to canonical bounds.
-pub fn extraction_page_bounds(move pdf: ParsedPdfDoc, move limits: ExtractionLimits, max_pages: u64) -> Vec<TxtRect> fails { PdfError } {
+pub fn extraction_page_bounds(move pdf: ParsedPdfDoc, move limits: ExtractionLimits, max_pages: u64) -> Vec<Rect> fails { PdfError } {
     let frames = extraction_page_frames(move pdf, move limits, max_pages)?
-    let out: Vec<TxtRect> = []
+    let out: Vec<Rect> = []
     for frame in frames {
         out.push(frame.crop_bounds)
     }
@@ -5282,7 +5258,7 @@ const TEST_F64_EPSILON: f64 = 0.000000000000000222044604925031308084726333618164
 fn test_geometry() -> PageGeometry {
     PageGeometry {
         transform: matrix_identity(),
-        crop_bounds: TxtRect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 500.0, y: 500.0 } },
+        crop_bounds: Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 500.0, y: 500.0 } },
         rotation: 0,
     }
 }
@@ -5375,33 +5351,33 @@ test "transformed_line_width uses the determinant magnitude" {
 }
 
 test "glyph_crop_status classifies edge contact as outside" {
-    let crop = TxtRect { min: v2(0.0, 0.0), max: v2(10.0, 10.0) }
-    let inside = TxtRect { min: v2(2.0, 2.0), max: v2(8.0, 8.0) }
+    let crop = Rect { min: v2(0.0, 0.0), max: v2(10.0, 10.0) }
+    let inside = Rect { min: v2(2.0, 2.0), max: v2(8.0, 8.0) }
     assert glyph_crop_status(inside, crop) == GlyphCropStatus.Inside
     // Exact fit is inside.
     assert glyph_crop_status(crop, crop) == GlyphCropStatus.Inside
     // Touching the crop edge counts as outside (strict inequality).
-    let touching = TxtRect { min: v2(10.0, 2.0), max: v2(12.0, 8.0) }
+    let touching = Rect { min: v2(10.0, 2.0), max: v2(12.0, 8.0) }
     assert glyph_crop_status(touching, crop) == GlyphCropStatus.Outside
-    let left_touch = TxtRect { min: v2(0.0 - 2.0, 2.0), max: v2(0.0, 8.0) }
+    let left_touch = Rect { min: v2(0.0 - 2.0, 2.0), max: v2(0.0, 8.0) }
     assert glyph_crop_status(left_touch, crop) == GlyphCropStatus.Outside
     // Crossing an edge is partial.
-    let crossing = TxtRect { min: v2(0.0 - 1.0, 2.0), max: v2(5.0, 8.0) }
+    let crossing = Rect { min: v2(0.0 - 1.0, 2.0), max: v2(5.0, 8.0) }
     assert glyph_crop_status(crossing, crop) == GlyphCropStatus.PartiallyOutside
-    let crossing_top = TxtRect { min: v2(2.0, 2.0), max: v2(5.0, 11.0) }
+    let crossing_top = Rect { min: v2(2.0, 2.0), max: v2(5.0, 11.0) }
     assert glyph_crop_status(crossing_top, crop) == GlyphCropStatus.PartiallyOutside
-    let away = TxtRect { min: v2(20.0, 20.0), max: v2(30.0, 30.0) }
+    let away = Rect { min: v2(20.0, 20.0), max: v2(30.0, 30.0) }
     assert glyph_crop_status(away, crop) == GlyphCropStatus.Outside
 }
 
 test "transformed_rect envelopes all four corners" {
     let m = matrix_new(2.0, 0.0, 0.0, 3.0, 10.0, 20.0) ?? matrix_identity()
-    let r = transformed_rect(m, 0.0, 0.0, 4.0, 5.0) ?? TxtRect { min: v2(0.0, 0.0), max: v2(0.0, 0.0) }
+    let r = transformed_rect(m, 0.0, 0.0, 4.0, 5.0) ?? Rect { min: v2(0.0, 0.0), max: v2(0.0, 0.0) }
     assert r.min.x == 10.0 && r.min.y == 20.0
     assert r.max.x == 18.0 && r.max.y == 35.0
     // Rotation by 90 degrees swaps extents.
     let rot = matrix_new(0.0, 1.0, 0.0 - 1.0, 0.0, 0.0, 0.0) ?? matrix_identity()
-    let rr = transformed_rect(rot, 0.0, 0.0, 4.0, 5.0) ?? TxtRect { min: v2(0.0, 0.0), max: v2(0.0, 0.0) }
+    let rr = transformed_rect(rot, 0.0, 0.0, 4.0, 5.0) ?? Rect { min: v2(0.0, 0.0), max: v2(0.0, 0.0) }
     assert rr.min.x == 0.0 - 5.0 && rr.min.y == 0.0
     assert rr.max.x == 0.0 && rr.max.y == 4.0
 }

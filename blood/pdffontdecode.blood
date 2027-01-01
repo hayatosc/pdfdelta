@@ -1,0 +1,114 @@
+// Font decoder dispatch: a faithful port of pdfdelta-core
+// `pdf/font/decoder.rs`. Selects the simple or composite decoder from the
+// font dictionary subtype, shares composite width tables inside one
+// extraction, and forwards decode/metric calls.
+//
+// Every control-flow decision mirrors the Rust original exactly.
+
+namespace pdfdelta
+
+pub enum FontDecoder {
+    Composite(CompositeFontDecoder),
+    Simple(SimpleFontDecoder),
+}
+
+pub struct LoadedFont {
+    pub decoder: FontDecoder,
+    pub identity_source: Option<FontIdentitySource>,
+    pub external_base_font: Option<Vec<u8>>,
+    pub decoded_font_bytes: u64,
+    pub cid_width_entries: u64,
+}
+
+/// Shares immutable width tables within exactly one parsed PDF. The
+/// extraction owner charges each load's newly retained entries to its
+/// document-wide limit.
+pub struct FontDecoderCache {
+    priv widths: CompositeWidthTables,
+}
+
+pub fn fontdecodercache_new() -> FontDecoderCache {
+    FontDecoderCache { widths: composite_width_tables_new() }
+}
+
+fn subtype_is_type0(dictionary: PdfDictPairs) -> bool {
+    let value: Option<PdfObj> = dict_get(dictionary, [83u8, 117, 98, 116, 121, 112, 101].to_vec())
+    match value {
+        .Some(PdfObj.Name(name)) => name == [84u8, 121, 112, 101, 48].to_vec(),
+        _ => false,
+    }
+}
+
+pub fn fontdecodercache_load(mut cache: FontDecoderCache, pdf: ParsedPdfDoc, move font: PdfObj, move limits: FontDecoderLimits) -> LoadedFont fails { PdfError } {
+    let resolved = font_resolve_object(pdf, font.clone(), limits.max_indirections)?
+    match resolved {
+        PdfObj.Dictionary(dictionary) => {
+            if subtype_is_type0(dictionary) {
+                let loaded = composite_load_shared(pdf, dictionary.clone(), limits, mut cache.widths)?
+                let external_base_font: Option<Vec<u8>> = if loaded.identity_source is .None && loaded.external_identity_allowed {
+                    let bf: Option<PdfObj> = dict_get(dictionary, [66u8, 97, 115, 101, 70, 111, 110, 116].to_vec())
+                    match bf {
+                        .Some(PdfObj.Name(name)) => .Some(name.clone()),
+                        _ => .None,
+                    }
+                } else {
+                    .None
+                }
+                return LoadedFont {
+                    decoder: FontDecoder.Composite(loaded.decoder),
+                    identity_source: match loaded.identity_source {
+                        .Some(kind) => .Some(FontIdentitySource { kind: kind }),
+                        .None => .None,
+                    },
+                    external_base_font,
+                    decoded_font_bytes: loaded.decoded_font_bytes,
+                    cid_width_entries: loaded.cid_width_entries,
+                }
+            }
+        },
+        _ => {},
+    }
+    let loaded = simplefont_load(pdf, font, limits)?
+    LoadedFont {
+        decoder: FontDecoder.Simple(loaded.decoder),
+        identity_source: loaded.identity_source,
+        external_base_font: .None,
+        decoded_font_bytes: loaded.decoded_font_bytes,
+        cid_width_entries: 0,
+    }
+}
+
+pub fn fontdecoder_decode(decoder: FontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } {
+    match decoder {
+        FontDecoder.Composite(dec) => composite_decode(dec, input, max_output_glyphs, max_mapped_text_bytes)?,
+        FontDecoder.Simple(dec) => simplefont_decode(dec, input, max_output_glyphs, max_mapped_text_bytes)?,
+    }
+}
+
+pub fn fontdecoder_cmap_entry_count(decoder: FontDecoder) -> u64 {
+    match decoder {
+        FontDecoder.Composite(dec) => composite_cmap_entry_count(dec),
+        FontDecoder.Simple(dec) => simplefont_cmap_entry_count(dec),
+    }
+}
+
+pub fn fontdecoder_writing_mode(decoder: FontDecoder) -> WritingMode {
+    match decoder {
+        FontDecoder.Composite(dec) => composite_writing_mode(dec),
+        FontDecoder.Simple(_) => WritingMode.Horizontal,
+    }
+}
+
+pub fn fontdecoder_ascent_1000_em(decoder: FontDecoder) -> f64 {
+    match decoder {
+        FontDecoder.Composite(dec) => composite_ascent_1000_em(dec),
+        FontDecoder.Simple(dec) => simplefont_ascent_1000_em(dec),
+    }
+}
+
+pub fn fontdecoder_descent_1000_em(decoder: FontDecoder) -> f64 {
+    match decoder {
+        FontDecoder.Composite(dec) => composite_descent_1000_em(dec),
+        FontDecoder.Simple(dec) => simplefont_descent_1000_em(dec),
+    }
+}

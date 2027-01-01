@@ -1,0 +1,163 @@
+//! Glue between the extraction interpreter (pdftext.blood, namespace pdfdelta)
+//! and the root-namespace clipping engine (pdfclip.blood): thin adapters that
+//! preserve the interpreter's call shapes while delegating to the real clip
+//! implementations. Meter-threading wrappers convert ClipWork into the
+//! `(value, used)` tuples the interpreter threads through its counters, and
+//! glyph-status wrappers convert ClipGlyphOutcome into the PdfError channel.
+namespace pdfdelta
+
+// ---------------------------------------------------------------------------
+// Checked/saturating u64 helpers shared by the interpreter's budget paths.
+// ---------------------------------------------------------------------------
+
+pub fn txt_saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a != 0 && b > 18446744073709551615 / a {
+        return 18446744073709551615
+    }
+    a * b
+}
+
+pub fn txt_saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > 18446744073709551615 - a {
+        return 18446744073709551615
+    }
+    a + b
+}
+
+pub fn txt_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > 18446744073709551615 / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+pub fn txt_checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > 18446744073709551615 - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+// ---------------------------------------------------------------------------
+// Rectangle helper forwarders (exact ports live in pdfclip.blood).
+// ---------------------------------------------------------------------------
+
+pub fn clipping_empty(rect: Rect) -> bool {
+    clip_empty(rect)
+}
+
+pub fn clipping_intersection(a: Rect, b: Rect) -> Rect {
+    clip_intersection(a, b)
+}
+
+// ---------------------------------------------------------------------------
+// Paint-bounds wrappers matching the interpreter's call shapes. The real
+// interval machinery lives in pdfclip.blood; these adapt PageGeometry /
+// InterpreterState arguments.
+// ---------------------------------------------------------------------------
+
+pub fn bounds_default() -> PaintBounds {
+    paintbounds_new()
+}
+
+pub fn bounds_rectangle(b: PaintBounds) -> Option<Rect> {
+    paintbounds_rectangle(b)
+}
+
+pub fn bounds_include(mut b: PaintBounds, rectangle: Option<Rect>) {
+    paintbounds_include(mut b, rectangle)
+}
+
+pub fn paintbounds_point_bounds(frame: PageGeometry, ctm: MatrixBounds, x: f64, y: f64) -> Option<Rect> {
+    paint_point_bounds(frame.transform, ctm, x, y)
+}
+
+pub fn paintbounds_rectangle_bounds(frame: PageGeometry, ctm: MatrixBounds, x: f64, y: f64, width: f64, height: f64) -> Option<Rect> {
+    paint_rectangle_bounds(frame.transform, ctm, x, y, width, height)
+}
+
+pub fn paintbounds_image_paint_bounds(frame: PageGeometry, state: InterpreterState) -> Option<Rect> {
+    paint_image_paint_bounds(frame.transform, state.graphics.paint_ctm)
+}
+
+/// `bbox` must contain exactly four values x0, y0, x1, y1.
+pub fn paintbounds_form_paint_bounds(frame: PageGeometry, ctm: MatrixBounds, bbox: [f64]) -> Option<Rect> {
+    if bbox.len() != 4 {
+        return Option.None
+    }
+    paint_form_paint_bounds(frame.transform, ctm, bbox[0], bbox[1], bbox[2], bbox[3])
+}
+
+pub fn paintbounds_path_paint_bounds(frame: PageGeometry, state: InterpreterState, stroke: bool) -> Option<Rect> {
+    paint_path_paint_bounds(
+        frame.transform,
+        state.graphics.paint_ctm,
+        state.graphics.line_width,
+        state.graphics.stroke_adjustment,
+        state.graphics.miter_limit,
+        state.graphics.form_paint_bounds.is_some(),
+        state.current_path.paint_bounds,
+        state.current_path.drawn_subpaths,
+        state.current_path.has_unsupported_segments,
+        state.current_path.segments.len(),
+        stroke,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Glyph-status adapters: ClipGlyphOutcome -> PdfError channel.
+// ---------------------------------------------------------------------------
+
+fn glue_outcome_status(outcome: ClipGlyphOutcome) -> GlyphPathClipStatus fails { PdfError } {
+    match outcome {
+        ClipGlyphOutcome.OkStatus(status) => status,
+        ClipGlyphOutcome.UnsupportedReason(_) => fail PdfError.UnsupportedContent,
+        ClipGlyphOutcome.UnresolvedReason(_) => fail PdfError.UnresolvedContent,
+        ClipGlyphOutcome.LimitWork(_) => fail PdfError.LimitContentOperators,
+    }
+}
+
+pub fn glue_clip_glyph_status(cregion: ClipRegion, glyph: Rect) -> GlyphPathClipStatus fails { PdfError } {
+    glue_outcome_status(clipregion_glyph_status(cregion, glyph))?
+}
+
+pub fn glue_convex_glyph_status_with_witness(clip: ConvexClip, glyph: Rect, used: u64, limit: u64) -> (GlyphPathClipStatus, u64) fails { PdfError } {
+    let meter = ClipWork { used: used }
+    let outcome = convexclip_glyph_status_with_witness(clip, glyph, mut meter, limit)
+    let charged = meter.used
+    (glue_outcome_status(outcome)?, charged)
+}
+
+pub fn glue_witness_glyph_status(node: PathWitness, glyph: Rect, crop: Option<Rect>, page: u32, used: u64, limit: u64) -> (GlyphPathClipStatus, u64) fails { PdfError } {
+    let meter = ClipWork { used: used }
+    let outcome = pathwitness_glyph_status(node, glyph, crop, page, mut meter, limit)
+    let charged = meter.used
+    (glue_outcome_status(outcome)?, charged)
+}
+
+pub fn glue_near_text_demand(operations: [Operation], used: u64, limit: u64) -> (bool, u64) {
+    let meter = ClipWork { used: used }
+    let demand = near_text_demand(operations, mut meter, limit)
+    (demand, meter.used)
+}
+
+/// Adapter: the interpreter collects the two rectangles in a Vec; the clip
+/// engine takes them as separate arguments (mirroring Rust `[Rect; 2]`).
+pub fn glue_clipregion_intersect_rectangle_pair(cregion: ClipRegion, parts: Vec<Rect>) -> ClipRegion {
+    clipregion_intersect_rectangle_pair(cregion, parts[0].clone(), parts[1].clone())
+}
+
+/// ClipRegion::glyph_status_unsupported_reason — the reason a glyph_status
+/// classification was unsupported: the witness/unsupported reasons where
+/// present, else empty.
+pub fn clipregion_glyph_status_unsupported_reason(cregion: ClipRegion) -> str {
+    match cregion {
+        ClipRegion.Unsupported(reason) => reason.clone(),
+        ClipRegion.UnsupportedBounded(reason, _) => reason.clone(),
+        ClipRegion.PendingOrthogonal(p, _) => p.reason.clone(),
+        ClipRegion.Witness(node, _, _) => pathwitness_reason(node),
+        ClipRegion.Polygon(p) => polygonclip_reason(p),
+        ClipRegion.CurvedPolygon(p) => curvedpolygonclip_reason(p),
+        _ => "",
+    }
+}

@@ -1827,6 +1827,8 @@ pub struct PendingOrthogonal {
     /// OnceLock<Option<Arc<OrthogonalGrid>>>: outer None means unset; the
     /// first cached value wins.
     pub proof: std.Option<std.Option<OrthogonalGrid>>,
+    /// Identity key for the interpreter's external proof-cache emulation.
+    pub cache_id: u64,
 }
 
 pub fn pendingorthogonal_retention_work(n: u64) -> std.Option<u64> {
@@ -1839,6 +1841,7 @@ pub fn pendingorthogonal_new(
     even_odd: bool,
     move reason: str,
     bounds: std.Option<Rect>,
+    cache_id: u64,
 ) -> PendingOrthogonal {
     PendingOrthogonal {
         segments: segments.to_vec(),
@@ -1846,6 +1849,7 @@ pub fn pendingorthogonal_new(
         reason,
         bounds,
         proof: std.Option.None,
+        cache_id,
     }
 }
 

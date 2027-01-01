@@ -6,7 +6,7 @@ namespace pdfdelta
 
 /// Axis-aligned glyph bounds in PDF user space.
 @derive(Copy, Eq)
-pub struct Rect {
+pub struct EvidenceRect {
     x0: f64,
     y0: f64,
     x1: f64,
@@ -17,7 +17,7 @@ pub struct Rect {
 pub struct Token {
     text: str,
     page: u32,
-    bounds: Option<Rect>,
+    bounds: Option<EvidenceRect>,
     block: u64,
     line_break_after: bool,
     page_break_after: bool,

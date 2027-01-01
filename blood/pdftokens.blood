@@ -3,7 +3,7 @@
 //! `stream_from_layout` path) and all of `crates/pdfdelta-diff/src/furniture.rs`.
 //!
 //! This file is deliberately in the root namespace (no `namespace` line):
-//! `pdfdelta.Rect` in `model.blood` is the token-bounds rectangle
+//! `pdfdelta.EvidenceRect` in `model.blood` is the token-bounds rectangle
 //! `{x0, y0, x1, y1}` while `Rect`/`Vec2`/`Glyph` here are the glyph-geometry
 //! types of `pdfmodel.blood`; the two `Rect` definitions would collide inside
 //! `namespace pdfdelta`.
@@ -1144,7 +1144,7 @@ priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str,
         pdfdelta.Token {
             text,
             page: glyph.page,
-            bounds: .Some(pdfdelta.Rect {
+            bounds: .Some(pdfdelta.EvidenceRect {
                 x0: glyph.bbox.min.x,
                 y0: glyph.bbox.min.y,
                 x1: glyph.bbox.max.x,
@@ -1311,14 +1311,14 @@ priv fn source_page(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> 
 }
 
 /// `source_bounds`: union of the source glyph bounding boxes.
-priv fn source_bounds(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.Rect> {
-    let bounds: Option<pdfdelta.Rect> = .None
+priv fn source_bounds(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.EvidenceRect> {
+    let bounds: Option<pdfdelta.EvidenceRect> = .None
     for i in 0..source.atoms.len() {
         if source.atoms[i] is .Glyph(id) {
             let found = glyph_lookup_get(glyphs, id)
             if found is .Some(idx) {
                 let bbox = items[idx].bbox
-                merge_bounds(mut bounds, .Some(pdfdelta.Rect {
+                merge_bounds(mut bounds, .Some(pdfdelta.EvidenceRect {
                     x0: bbox.min.x,
                     y0: bbox.min.y,
                     x1: bbox.max.x,
@@ -1331,7 +1331,7 @@ priv fn source_bounds(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -
 }
 
 /// `merge_bounds`: componentwise min/max merging in exact IEEE operations.
-priv fn merge_bounds(mut target: Option<pdfdelta.Rect>, addition: Option<pdfdelta.Rect>) {
+priv fn merge_bounds(mut target: Option<pdfdelta.EvidenceRect>, addition: Option<pdfdelta.EvidenceRect>) {
     if addition is .None {
         return
     }
@@ -1339,7 +1339,7 @@ priv fn merge_bounds(mut target: Option<pdfdelta.Rect>, addition: Option<pdfdelt
         if target is .None {
             target = .Some(add)
         } else if target is .Some(current) {
-            target = .Some(pdfdelta.Rect {
+            target = .Some(pdfdelta.EvidenceRect {
                 x0: std.f64.min(current.x0, add.x0),
                 y0: std.f64.min(current.y0, add.y0),
                 x1: std.f64.max(current.x1, add.x1),
@@ -2129,7 +2129,7 @@ priv fn test_token(page: u32, text: str, y: f64, line_break: bool) -> pdfdelta.T
     pdfdelta.Token {
         text: text.clone(),
         page,
-        bounds: .Some(pdfdelta.Rect { x0: 0.0, y0: y, x1: 10.0, y1: y + 10.0 }),
+        bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 10.0, y1: y + 10.0 }),
         block: 0,
         line_break_after: line_break,
         page_break_after: false,
@@ -2799,7 +2799,7 @@ priv fn fixture_line_token(text: str, page: u32, y: f64) -> pdfdelta.Token {
     pdfdelta.Token {
         text: text.clone(),
         page,
-        bounds: .Some(pdfdelta.Rect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 }),
+        bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 }),
         block: 0,
         line_break_after: true,
         page_break_after: false,
@@ -2971,8 +2971,8 @@ priv fn oracle_tokens(seed: u64) -> Vec<pdfdelta.Token> {
                 }
                 let r_b = lcg_below(state, 8)
                 state = r_b.0
-                let bounds: Option<pdfdelta.Rect> = if r_b.1 != 0 {
-                    Option.Some(pdfdelta.Rect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 })
+                let bounds: Option<pdfdelta.EvidenceRect> = if r_b.1 != 0 {
+                    Option.Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 })
                 } else {
                     Option.None
                 }

@@ -93,13 +93,13 @@ fn parse_token_line(line: str, line_number: u64) -> Token fails { InputError } {
     if fields.len() != 9 {
         fail InputError.BadLine { line: line_number }
     }
-    let bounds: Option<Rect> = if fields[5].is_empty() {
+    let bounds: Option<EvidenceRect> = if fields[5].is_empty() {
         if !fields[6].is_empty() || !fields[7].is_empty() || !fields[8].is_empty() {
             fail InputError.BadLine { line: line_number }
         }
         Option.None
     } else {
-        Option.Some(Rect {
+        Option.Some(EvidenceRect {
             x0: parse_field_f64(fields[5], line_number)?,
             y0: parse_field_f64(fields[6], line_number)?,
             x1: parse_field_f64(fields[7], line_number)?,
