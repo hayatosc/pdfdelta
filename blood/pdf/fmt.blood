@@ -133,6 +133,190 @@ fn render_plain(negative: bool, digits: u64, digit_count: u64, exp: i64) -> str 
     out
 }
 
+fn strip_fraction_zeros(move text: str) -> str {
+    let bytes = std.bytes.of_str(text)
+    let has_point = false
+    for b in bytes {
+        if b == 46 {
+            has_point = true
+        }
+    }
+    if !has_point {
+        return text
+    }
+    let end = text.len()
+    while end > 0 && bytes[end - 1] == 48 {
+        end -= 1
+    }
+    if end > 0 && bytes[end - 1] == 46 {
+        end -= 1
+    }
+    text[0..end].clone()
+}
+
+fn render_compact_plain(move compact: str) -> str {
+    let bytes = std.bytes.of_str(compact)
+    let scientific = false
+    for b in bytes {
+        if b == 101 || b == 69 {
+            scientific = true
+        }
+    }
+    if !scientific {
+        return compact
+    }
+    let parsed = parse_sci(bytes) ?? return compact
+    let significant = parsed.1
+    let significant_count = parsed.2
+    while significant_count > 1 && significant % 10 == 0 {
+        significant /= 10
+        significant_count -= 1
+    }
+    render_plain(parsed.0, significant, significant_count, parsed.3)
+}
+
+struct CompactDecimalInfo {
+    significant_digits: u64,
+    decimal_exponent: i64,
+    scientific: bool,
+}
+
+fn compact_decimal_info(text: [u8]) -> CompactDecimalInfo fails { PdfError } {
+    let start: u64 = if text.len() > 0 && text[0] == 45 { 1 } else { 0 }
+    let mantissa_end = text.len()
+    let scientific = false
+    let in_exponent = false
+    let exponent_sign: i64 = 1
+    let exponent_value: i64 = 0
+    let exponent_digits = false
+    let point = text.len()
+    let significant_digits: u64 = 0
+    let started = false
+    let first_significant = text.len()
+    for i in start..text.len() {
+        let b = text[i]
+        if in_exponent {
+            if !exponent_digits && b == 45 {
+                exponent_sign = -1
+            } else if !exponent_digits && b == 43 {
+            } else if b >= 48 && b <= 57 {
+                exponent_digits = true
+                exponent_value = exponent_value * 10 + (b - 48).to_i64()
+            } else {
+                fail PdfError.Syntax
+            }
+        } else if b == 101 || b == 69 {
+            mantissa_end = i
+            scientific = true
+            in_exponent = true
+        } else if b == 46 {
+            point = i
+        } else if b >= 48 && b <= 57 {
+            if b != 48 {
+                if !started {
+                    first_significant = i
+                }
+                started = true
+            }
+            if started {
+                significant_digits += 1
+            }
+        }
+    }
+    if !started || (scientific && !exponent_digits) {
+        fail PdfError.Syntax
+    }
+    if scientific {
+        return CompactDecimalInfo { significant_digits: significant_digits, decimal_exponent: exponent_sign * exponent_value, scientific: true }
+    }
+    CompactDecimalInfo {
+        significant_digits: significant_digits,
+        decimal_exponent: point.to_i64() - first_significant.to_i64() - (if first_significant < point { 1 } else { 0 }),
+        scientific: false,
+    }
+}
+
+const POW5_U64: [u64; 23] = [1, 5, 25, 125, 625, 3125, 15625, 78125, 390625, 1953125, 9765625, 48828125, 244140625, 1220703125, 6103515625, 30517578125, 152587890625, 762939453125, 3814697265625, 19073486328125, 95367431640625, 476837158203125, 2384185791015625]
+
+fn exact_decimal_tie(x: f64, significant_digits: u64, decimal_exponent: i64) -> bool {
+    let bits = std.f64.to_bits(std.f64.abs(x))
+    let ieee_exp = (bits / 4503599627370496) % 2048
+    let ieee_mant = bits % 4503599627370496
+    let subnormal = ieee_exp == 0
+    let m = if subnormal { ieee_mant } else { ieee_mant + 4503599627370496 }
+    if m == 0 {
+        return false
+    }
+    let k: i64 = if subnormal { -1074 } else { ieee_exp.to_i64() - 1075 }
+    let s = significant_digits.to_i64() - 1 - decimal_exponent
+    if s < 0 {
+        let fives = 0 - s
+        if fives > 22 || m % POW5_U64[fives.to_u64()] != 0 {
+            return false
+        }
+    }
+    let needed_v2 = -1 - k - s
+    if needed_v2 < 0 || needed_v2 > 52 {
+        return false
+    }
+    let shift = needed_v2.to_u64()
+    let divisor = 1u64 << shift
+    if shift >= 63 || m % divisor != 0 {
+        return false
+    }
+    (m / divisor) % 2 == 1
+}
+
+fn rust_corrected_compact(x: f64, input_is_plain: bool) -> str {
+    let compact = ""
+    std.text.push_f64_shortest_compact(mut compact, x)
+    if input_is_plain && compact.len() < 15 {
+        return compact
+    }
+    let info = compact_decimal_info(std.bytes.of_str(compact)) ?? return render_compact_plain(compact)
+    let digits = info.significant_digits
+    if digits < 15 || digits > 18 {
+        if info.scientific {
+            return render_compact_plain(compact)
+        }
+        return compact
+    }
+    if !exact_decimal_tie(x, digits, info.decimal_exponent) {
+        if info.scientific {
+            return render_compact_plain(compact)
+        }
+        return compact
+    }
+    let sci = ""
+    std.text.push_f64_sci(mut sci, x, (digits - 1).to_u8())
+    let parsed = parse_sci(std.bytes.of_str(sci)) ?? return render_compact_plain(compact)
+    let significant = parsed.1
+    let significant_count = parsed.2
+    while significant_count > 1 && significant % 10 == 0 {
+        significant /= 10
+        significant_count -= 1
+    }
+    let corrected = strip_fraction_zeros(render_plain(parsed.0, significant, significant_count, parsed.3))
+    if corrected == compact {
+        return compact
+    }
+    let reparsed: Option<f64> = try {
+        .Some(std.num.parse_f64(corrected)?)
+    } catch {
+        _ => .None,
+    }
+    match reparsed {
+        .Some(value) => {
+            if std.f64.to_bits(value) == std.f64.to_bits(x) {
+                corrected
+            } else {
+                render_compact_plain(compact)
+            }
+        },
+        .None => render_compact_plain(compact),
+    }
+}
+
 /// Appends `x` exactly as Rust's `{}` Display formats finite f64 values.
 pub fn push_f64_display(mut out: str, x: f64) {
     if std.f64.is_nan(x) {
@@ -147,26 +331,12 @@ pub fn push_f64_display(mut out: str, x: f64) {
         }
         return
     }
-    let magnitude = std.f64.abs(x)
-    if magnitude == 0.0 || (magnitude >= 0.0001 && magnitude < 10000000000000000.0) {
+    if x == 0.0 {
         std.text.push_f64_shortest_compact(mut out, x)
         return
     }
-    let sci = ""
-    std.text.push_f64_shortest_compact(mut sci, x)
-    let sci_bytes = std.bytes.of_str(sci)
-    let scientific = false
-    for b in sci_bytes {
-        if b == 101 {
-            scientific = true
-        }
-    }
-    if !scientific {
-        std.text.push(mut out, sci)
-        return
-    }
-    let parsed = parse_sci(sci_bytes) ?? (false, 0, 1, 0)
-    render_plain_into(mut out, parsed.0, parsed.1, parsed.2, parsed.3)
+    let magnitude = std.f64.abs(x)
+    std.text.push(mut out, rust_corrected_compact(x, magnitude >= 0.0001 && magnitude < 10000000000000000.0))
 }
 
 /// Formats `x` exactly as Rust's `{}` Display does for finite f64 values.
@@ -186,6 +356,7 @@ test "rust display compatibility" {
         (-42.5, "-42.5"),
         (1234.5678, "1234.5678"),
         (0.30000000000000004, "0.30000000000000004"),
+        (1.00000762939453125, "1.0000076293945313"),
         (1e15, "1000000000000000"),
         (1e16, "10000000000000000"),
         (1e21, "1000000000000000000000"),
@@ -203,4 +374,10 @@ test "rust display compatibility" {
     std.test.assert_eq_str("fmt", fmt_f64_display(-0.0), "-0")
     std.test.assert_eq_str("fmt", fmt_f64_display(1e100), "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
     std.test.assert_eq_str("fmt", fmt_f64_display(1.7976931348623157e308), "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+}
+
+
+test "decimal parse exact boundary" {
+    let x = std.num.parse_f64("9.486738116444451") ?? 0.0
+    assert std.f64.to_bits(x) == 0x4022f935bd07b0ed
 }
