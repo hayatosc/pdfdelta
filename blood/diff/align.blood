@@ -327,6 +327,7 @@ fn align_segment(
     let old_boundaries: Option<[bool]> = if boundaries is .Some(pair) { .Some(pair.0) } else { Option.None }
     let new_boundaries: Option<[bool]> = if boundaries is .Some(pair) { .Some(pair.1) } else { Option.None }
     let work: Vec<(u64, u64, u64, u64)> = [(0, old.len(), 0, new.len())]
+    let lcs_table: Vec<u64> = []
     while !work.is_empty() {
         let item = work.pop() ?? (0, 0, 0, 0)
         let old_start = item.0
@@ -361,13 +362,14 @@ fn align_segment(
             .None => false,
         }
         if small && mode == MODE_INFORMATION {
-            bounded_lcs(
+            bounded_lcs_with_scratch(
                 old_gap,
                 new_gap,
                 weights,
                 old_base + old_start,
                 new_base + new_start,
                 mut matches,
+                mut lcs_table,
             )
             continue
         }
@@ -404,13 +406,14 @@ fn align_segment(
         }
         if small {
             let lcs_matches: Vec<(u64, u64)> = []
-            bounded_lcs(
+            bounded_lcs_with_scratch(
                 old_gap,
                 new_gap,
                 weights,
                 old_base + old_start,
                 new_base + new_start,
                 mut lcs_matches,
+                mut lcs_table,
             )
             if anchored {
                 matches.append_move(move anchor_matches)
@@ -795,6 +798,19 @@ fn bounded_lcs(
     new_start: u64,
     mut matches: Vec<(u64, u64)>,
 ) {
+    let table: Vec<u64> = []
+    bounded_lcs_with_scratch(old, new, weights, old_start, new_start, mut matches, mut table)
+}
+
+fn bounded_lcs_with_scratch(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+    mut table: Vec<u64>,
+) {
     let old_len = old.len()
     let new_len = new.len()
     if old_len == 0 || new_len == 0 {
@@ -809,7 +825,15 @@ fn bounded_lcs(
         return
     }
     let width = new_len + 1
-    let table: Vec<u64> = Vec.filled(cells, 0)
+    while table.len() < cells {
+        table.push(0)
+    }
+    for j in 0..width {
+        table[old_len * width + j] = 0
+    }
+    for i in 0..(old_len + 1) {
+        table[i * width + new_len] = 0
+    }
     for i_rev in 0..old_len {
         let i = old_len - 1 - i_rev
         for j_rev in 0..new_len {

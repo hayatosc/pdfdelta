@@ -10,34 +10,41 @@ fn digit_bytes_of(b: u8) -> u8 {
     b + 48
 }
 
-/// Extracts (sign_negative, digits, exponent) from `[-]d[.ddd]e±X` sci text.
-fn parse_sci(text: [u8]) -> (bool, Vec<u8>, i64) fails { PdfError } {
+/// Extracts sign, significant digits, and exponent from `[-]d[.ddd]e±X` sci text.
+/// At most 17 significant digits are produced by `push_f64_sci`, so they fit in u64.
+fn parse_sci(text: [u8]) -> (bool, u64, u64, i64) fails { PdfError } {
     let i: u64 = 0
     let negative = false
     if text.len() > 0 && text[0] == 45 {
         negative = true
         i = 1
     }
-    let digits: Vec<u8> = []
+    let digits: u64 = 0
+    let digit_count: u64 = 0
     let exp: i64 = 0
     let in_exp = false
     let exp_negative = false
+    let seen_point = false
+    let fraction_digits: u64 = 0
     let seen_first = false
     while i < text.len() {
         let c = text[i]
         if c == 46 {
-            // skip decimal point
+            seen_point = true
         } else if c == 101 {
             in_exp = true
         } else if in_exp && c == 45 {
             exp_negative = true
         } else if in_exp && c == 43 {
-            // skip plus
         } else if c >= 48 && c <= 57 {
             if in_exp {
                 exp = exp * 10 + (c - 48).to_i64()
             } else {
-                digits.push(c - 48)
+                digits = digits * 10 + (c - 48).to_u64()
+                digit_count += 1
+                if seen_point {
+                    fraction_digits += 1
+                }
                 seen_first = true
             }
         } else {
@@ -51,19 +58,42 @@ fn parse_sci(text: [u8]) -> (bool, Vec<u8>, i64) fails { PdfError } {
     if exp_negative {
         exp = 0 - exp
     }
-    (negative, digits, exp)
+    if !in_exp {
+        exp = (digit_count - fraction_digits).to_i64() - 1
+    }
+    (negative, digits, digit_count, exp)
 }
 
-fn render_plain(negative: bool, digits: [u8], exp: i64) -> str {
-    let out = ""
+fn pow10_u64(n: u64) -> u64 {
+    let out: u64 = 1
+    let i: u64 = 0
+    while i < n {
+        out *= 10
+        i += 1
+    }
+    out
+}
+
+fn digit_at(digits: u64, digit_count: u64, index: u64) -> u8 {
+    ((digits / pow10_u64(digit_count - index - 1)) % 10).to_u8()
+}
+
+fn render_plain_into(mut out: str, negative: bool, digits: u64, digit_count: u64, exp: i64) {
+    let digitbuf: [u8; 17] = [48; 17]
+    let divisor = pow10_u64(digit_count - 1)
+    for i in 0..digit_count {
+        digitbuf[i] = digit_bytes_of(((digits / divisor) % 10).to_u8())
+        divisor /= 10
+    }
     if negative {
         std.text.push_byte(mut out, 45)
     }
-    let p = digits.len().to_i64()
+    let p = digit_count.to_i64()
     if exp >= p - 1 {
-        // all digits in the integer part, zero-padded
-        for d in digits {
-            std.text.push_byte(mut out, digit_bytes_of(d))
+        let i: u64 = 0
+        while i < digit_count {
+            std.text.push_byte(mut out, digitbuf[i])
+            i += 1
         }
         let z: i64 = 0
         while z < exp - (p - 1) {
@@ -74,12 +104,12 @@ fn render_plain(negative: bool, digits: [u8], exp: i64) -> str {
         let ipoint = (exp + 1).to_u64()
         let i: u64 = 0
         while i < ipoint {
-            std.text.push_byte(mut out, digit_bytes_of(digits[i]))
+            std.text.push_byte(mut out, digitbuf[i])
             i = i + 1
         }
         std.text.push_byte(mut out, 46)
-        while i < digits.len() {
-            std.text.push_byte(mut out, digit_bytes_of(digits[i]))
+        while i < digit_count {
+            std.text.push_byte(mut out, digitbuf[i])
             i = i + 1
         }
     } else {
@@ -89,64 +119,56 @@ fn render_plain(negative: bool, digits: [u8], exp: i64) -> str {
             std.text.push_byte(mut out, 48)
             z = z + 1
         }
-        for d in digits {
-            std.text.push_byte(mut out, digit_bytes_of(d))
+        let i: u64 = 0
+        while i < digit_count {
+            std.text.push_byte(mut out, digitbuf[i])
+            i += 1
         }
     }
+}
+
+fn render_plain(negative: bool, digits: u64, digit_count: u64, exp: i64) -> str {
+    let out = ""
+    render_plain_into(mut out, negative, digits, digit_count, exp)
     out
+}
+
+/// Appends `x` exactly as Rust's `{}` Display formats finite f64 values.
+pub fn push_f64_display(mut out: str, x: f64) {
+    if std.f64.is_nan(x) {
+        std.text.push(mut out, "NaN")
+        return
+    }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            std.text.push(mut out, "inf")
+        } else {
+            std.text.push(mut out, "-inf")
+        }
+        return
+    }
+    let sci = ""
+    std.text.push_f64_shortest_compact(mut sci, x)
+    let sci_bytes = std.bytes.of_str(sci)
+    let scientific = false
+    for b in sci_bytes {
+        if b == 101 {
+            scientific = true
+        }
+    }
+    if !scientific {
+        std.text.push(mut out, sci)
+        return
+    }
+    let parsed = parse_sci(sci_bytes) ?? (false, 0, 1, 0)
+    render_plain_into(mut out, parsed.0, parsed.1, parsed.2, parsed.3)
 }
 
 /// Formats `x` exactly as Rust's `{}` Display does for finite f64 values.
 pub fn fmt_f64_display(x: f64) -> str {
-    if std.f64.is_nan(x) {
-        return "NaN"
-    }
-    if std.f64.is_infinite(x) {
-        if x > 0.0 {
-            return "inf"
-        }
-        return "-inf"
-    }
-    let bits = std.f64.to_bits(x)
-    if x == 0.0 {
-        if bits >= 9223372036854775808 {
-            return "-0"
-        }
-        return "0"
-    }
-    let p: u8 = 1
-    while p <= 17 {
-        let sci = ""
-        std.text.push_f64_sci(mut sci, x, p - 1)
-        let sci_bytes = std.bytes.of_str(sci)
-        let fallback: (bool, Vec<u8>, i64) = (false, [48 - 48], 0)
-        let parsed = try {
-            parse_sci(sci_bytes)?
-        } catch {
-            _ => fallback,
-        }
-        let plain = render_plain(parsed.0, parsed.1, parsed.2)
-        let _p = plain.len()
-        let roundtrip: Option<f64> = try {
-            .Some(std.num.parse_f64(sci)?)
-        } catch {
-            std.Malformed { .. } => .None,
-        }
-        match roundtrip {
-            .Some(v) => {
-                if std.f64.to_bits(v) == bits {
-                    return plain
-                }
-            },
-            .None => {},
-        }
-        p = p + 1
-    }
-    // 17 significant digits always round-trip for binary64; unreachable in practice
-    let sci = ""
-    std.text.push_f64_sci(mut sci, x, 16)
-    let parsed = parse_sci(std.bytes.of_str(sci)) ?? (false, [0], 0)
-    render_plain(parsed.0, parsed.1, parsed.2)
+    let out = ""
+    push_f64_display(mut out, x)
+    out
 }
 
 test "rust display compatibility" {

@@ -1990,7 +1990,7 @@ pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyph
         },
         .None => {},
     }
-    let glyphs: Vec<DecodedGlyph> = []
+    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(input.len())
     let mapped_text_bytes: u64 = 0
     let position: u64 = 0
     while position < input.len() {

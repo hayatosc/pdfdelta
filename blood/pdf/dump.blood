@@ -3,22 +3,22 @@
 /// (`pdfbench flow-obj-dump`).
 namespace pdfdelta
 
+const HEX_DIGITS: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
 pub const OBJECTS_HEADER: str = "#pdfdelta-objects-v1"
 
 fn push_hex(mut out: str, bytes: [u8]) {
-    let digits: Vec<u8> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
     for b in bytes {
-        std.text.push_byte(mut out, digits[(b / 16).to_u64()])
-        std.text.push_byte(mut out, digits[(b % 16).to_u64()])
+        std.text.push_byte(mut out, HEX_DIGITS[(b / 16).to_u64()])
+        std.text.push_byte(mut out, HEX_DIGITS[(b % 16).to_u64()])
     }
 }
 
 fn push_hex_u64(mut out: str, v: u64, width: u64) {
-    let digits: Vec<u8> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
     let i: u64 = 0
     while i < width {
         let shift = (width - 1 - i) * 4
-        std.text.push_byte(mut out, digits[(v >> shift.to_u32()) & 15])
+        std.text.push_byte(mut out, HEX_DIGITS[(v >> shift.to_u32()) & 15])
         i += 1
     }
 }
@@ -141,7 +141,7 @@ pub fn dump_glyphs(document: GlyphDocument) -> str {
         std.text.push(mut out, "\t")
         std.text.push_u64(mut out, glyph.font_id.to_u64())
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.font_size))
+        push_f64_display(mut out, glyph.font_size)
         std.text.push(mut out, "\t")
         std.text.push_u64(mut out, render_mode_ord(glyph.render_mode).to_u64())
         std.text.push(mut out, "\t")
@@ -149,21 +149,21 @@ pub fn dump_glyphs(document: GlyphDocument) -> str {
         std.text.push(mut out, "\t")
         std.text.push_u64(mut out, path_clip_status_ord(glyph.path_clip_status).to_u64())
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.bbox.min.x))
+        push_f64_display(mut out, glyph.bbox.min.x)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.bbox.min.y))
+        push_f64_display(mut out, glyph.bbox.min.y)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.bbox.max.x))
+        push_f64_display(mut out, glyph.bbox.max.x)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.bbox.max.y))
+        push_f64_display(mut out, glyph.bbox.max.y)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.baseline.x))
+        push_f64_display(mut out, glyph.baseline.x)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.baseline.y))
+        push_f64_display(mut out, glyph.baseline.y)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.direction.x))
+        push_f64_display(mut out, glyph.direction.x)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(glyph.direction.y))
+        push_f64_display(mut out, glyph.direction.y)
         std.text.push(mut out, "\t")
         std.text.push_u64(mut out, glyph.render_order.to_u64())
         std.text.push(mut out, "\t")

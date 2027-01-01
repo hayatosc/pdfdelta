@@ -2404,7 +2404,7 @@ pub fn simplefont_decode(dec: SimpleFontDecoder, input: [u8], max_output_glyphs:
     if input.len() > max_output_glyphs {
         fail PdfError.LimitGlyphs
     }
-    let glyphs: Vec<DecodedGlyph> = []
+    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(input.len())
     let mapped_text_bytes: u64 = 0
     for code in input {
         let mapping = match dec.to_unicode {
@@ -2427,7 +2427,7 @@ pub fn simplefont_decode(dec: SimpleFontDecoder, input: [u8], max_output_glyphs:
             },
             _ => {},
         }
-        glyphs.push(decoded_glyph(dec, code, move mapping.clone())?)
+        glyphs.push(decoded_glyph(dec, code, move mapping)?)
     }
     glyphs
 }

@@ -180,9 +180,9 @@ pub struct GlyphDisplacement {
     pub rise: f64,
     pub horizontal: bool,
     pub run: u32,
-    pub text_matrix: Vec<f64>,
-    pub ctm: Vec<f64>,
-    pub page_transform: Vec<f64>,
+    pub text_matrix: [f64; 6],
+    pub ctm: [f64; 6],
+    pub page_transform: [f64; 6],
 }
 
 pub struct MarkedContent {

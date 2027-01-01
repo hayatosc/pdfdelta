@@ -877,7 +877,12 @@ pub fn ToUnicodeCMap.entry_count(c: ToUnicodeCMap) -> u64 {
 }
 
 pub fn ToUnicodeCMap.exact_mapping_entry(c: ToUnicodeCMap, source: [u8]) -> Option<UnicodeMapping> {
-    c.mappings.lookup(source.to_vec())
+    let index = c.mappings.index_of_slice_opt(source)
+    if index is .Some(i) {
+        .Some(c.mappings.values_view()[i].clone())
+    } else {
+        .None
+    }
 }
 
 pub fn ToUnicodeCMap.contains_code(c: ToUnicodeCMap, code: [u8]) -> bool {

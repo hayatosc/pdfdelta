@@ -1033,16 +1033,10 @@ fn transformed_rect(matrix: Matrix, x0: f64, y0: f64, x1: f64, y1: f64) -> Rect 
     let min_y: f64 = std.f64.INFINITY
     let max_x: f64 = std.f64.NEG_INFINITY
     let max_y: f64 = std.f64.NEG_INFINITY
-    let xs: Vec<f64> = [c0.0, c1.0, c2.0, c3.0]
-    let ys: Vec<f64> = [c0.1, c1.1, c2.1, c3.1]
-    for x in xs {
-        min_x = std.f64.min(min_x, x)
-        max_x = std.f64.max(max_x, x)
-    }
-    for y in ys {
-        min_y = std.f64.min(min_y, y)
-        max_y = std.f64.max(max_y, y)
-    }
+    min_x = std.f64.min(std.f64.min(c0.0, c1.0), std.f64.min(c2.0, c3.0))
+    max_x = std.f64.max(std.f64.max(c0.0, c1.0), std.f64.max(c2.0, c3.0))
+    min_y = std.f64.min(std.f64.min(c0.1, c1.1), std.f64.min(c2.1, c3.1))
+    max_y = std.f64.max(std.f64.max(c0.1, c1.1), std.f64.max(c2.1, c3.1))
     Rect {
         min: Vec2 { x: min_x, y: min_y },
         max: Vec2 { x: max_x, y: max_y },
@@ -3422,14 +3416,14 @@ fn extraction_show_text(
     if run.glyph_name_identity {
         sorted_u32_insert(mut ext.glyph_name_identity_pages, page)
     }
-    for glyph in run.glyphs {
+    for glyph in move run.glyphs {
         extraction_emit_glyph(
             mut ext,
-            glyph,
+            move glyph,
             run.font_id,
             run.ascent,
             run.descent,
-            run.font_hash.clone(),
+            run.font_hash,
             operation,
             stream,
             page,
@@ -3497,11 +3491,11 @@ fn extraction_show_text_array(
 /// emit_glyph (lines 2616-2894).
 fn extraction_emit_glyph(
     mut ext: Extraction,
-    glyph: DecodedGlyph,
+    move glyph: DecodedGlyph,
     font_id: u32,
     ascent: f64,
     descent: f64,
-    move font_hash: Option<Vec<u8>>,
+    font_hash: Option<Vec<u8>>,
     operation: Operation,
     stream: ObjectRef,
     page: u32,
@@ -3657,13 +3651,12 @@ fn extraction_emit_glyph(
         }
     }
     let render_order = extraction_allocate_render_order(mut ext)?
-    let raw_code = glyph.raw_code.clone()
-    let is_word_space = raw_code == std.bytes.of_str(" ")
+    let is_word_space = glyph.raw_code == std.bytes.of_str(" ")
     let crop_status = glyph_crop_status(bbox, page_geometry.crop_bounds)
     ext.glyphs.push(Glyph {
         id: id,
         text: text,
-        raw_code: raw_code.clone(),
+        raw_code: glyph.raw_code.clone(),
         page: page,
         bbox: .{ min: bbox.min, max: bbox.max },
         baseline: Vec2 { x: baseline.0, y: baseline.1 },
@@ -3711,7 +3704,7 @@ fn extraction_emit_glyph(
         ext.displacements.push(GlyphDisplacement {
             glyph: id,
             page: page,
-            raw_code: raw_code,
+            raw_code: glyph.raw_code,
             width_1000_em: glyph.width_1000_em,
             font_size: state.graphics.font_size,
             character_spacing: state.graphics.character_spacing,
@@ -5171,14 +5164,14 @@ pub fn extraction_extract_outcome_inner(
         ei = ei + 1
     }
     let document = GlyphDocument {
-        items: ext.glyphs.clone(),
-        vector_lines: ext.vector_lines.clone(),
-        marked_content: if options.retain_marked_content { ext.marked_content.clone() } else { [] },
-        displacements: if options.retain_displacements { ext.displacements.clone() } else { [] },
-        non_text_paint_bounds: ext.non_text_paint_bounds.clone(),
+        items: ext.glyphs,
+        vector_lines: ext.vector_lines,
+        marked_content: if options.retain_marked_content { ext.marked_content } else { [] },
+        displacements: if options.retain_displacements { ext.displacements } else { [] },
+        non_text_paint_bounds: ext.non_text_paint_bounds,
     }
     let outcome = text_extraction_outcome_new(move document, move issues)?
-    outcome.glyph_name_identity_pages = ext.glyph_name_identity_pages.clone()
+    outcome.glyph_name_identity_pages = ext.glyph_name_identity_pages
     outcome
 }
 
@@ -5370,7 +5363,16 @@ test "glyph_crop_status classifies edge contact as outside" {
     assert glyph_crop_status(away, crop) == GlyphCropStatus.Outside
 }
 
+@budget(max_heap_allocs: 0)
+priv fn transformed_rect_zero_alloc() -> Rect fails { PdfError } {
+    let m = matrix_new(2.0, 0.0, 0.0, 3.0, 10.0, 20.0)?
+    transformed_rect(m, 0.0, 0.0, 4.0, 5.0)?
+}
+
 test "transformed_rect envelopes all four corners" {
+    let zero_alloc = transformed_rect_zero_alloc() ?? Rect { min: v2(0.0, 0.0), max: v2(0.0, 0.0) }
+    assert zero_alloc.min.x == 10.0 && zero_alloc.min.y == 20.0
+    assert zero_alloc.max.x == 18.0 && zero_alloc.max.y == 35.0
     let m = matrix_new(2.0, 0.0, 0.0, 3.0, 10.0, 20.0) ?? matrix_identity()
     let r = transformed_rect(m, 0.0, 0.0, 4.0, 5.0) ?? Rect { min: v2(0.0, 0.0), max: v2(0.0, 0.0) }
     assert r.min.x == 10.0 && r.min.y == 20.0

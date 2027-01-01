@@ -685,20 +685,16 @@ priv fn unmapped_token_text(font_hash: [u8], glyph_id: u16) -> str {
 /// displacement sidecar is dropped rather than filtered: nothing on the token
 /// path ever reads displacements, so the difference against
 /// `Document::filtered_displacements` is unobservable (documented deviation).
-pub fn visible_document(document: GlyphDocument) -> GlyphDocument {
-    let kept: Vec<Glyph> = []
-    for i in 0..document.items.len() {
-        if glyph_is_comparison_visible(document.items[i]) {
-            kept.push(clone_glyph(document.items[i]))
+pub fn visible_document(move document: GlyphDocument) -> GlyphDocument {
+    let kept: Vec<Glyph> = Vec.with_capacity(document.items.len())
+    for glyph in move document.items {
+        if glyph_is_comparison_visible(glyph) {
+            kept.push(move glyph)
         }
-    }
-    let vector_lines: Vec<VectorLine> = []
-    for i in 0..document.vector_lines.len() {
-        vector_lines.push(document.vector_lines[i])
     }
     GlyphDocument {
         items: kept,
-        vector_lines,
+        vector_lines: document.vector_lines,
         marked_content: [],
         displacements: [],
         non_text_paint_bounds: [],
@@ -923,10 +919,10 @@ priv fn referenced_contains(r: ReferencedGlyphs, id: u64) -> bool {
 /// `visible_document` -> `reconstruct_lines` -> `reconstruct_blocks` ->
 /// `normalize_blocks_for_diff` -> `tokens_from_normalized`.
 pub fn tokens_from_normalized(
-    document: GlyphDocument,
+    move document: GlyphDocument,
     blocks: [ComparableBlock],
 ) -> TokenStream fails { pdfdelta.PdfError } {
-    let visible = visible_document(document)
+    let visible = visible_document(move document)
     let glyphs = glyph_lookup_new(visible.items)
     let conservation = conservation_of(visible)
     stream_from_layout(visible, glyphs, conservation, blocks, true, false)?
@@ -3631,8 +3627,8 @@ priv fn conv_comparable_block(b: pdfdelta.ComparableBlock) -> ComparableBlock {
 /// `tokens_with_options` with default options, end to end: visible glyphs ->
 /// line reconstruction -> block reconstruction -> normalization -> token
 /// stream with furniture stripping.
-pub fn tokens_for_document(document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } {
-    let visible = visible_document(document)
+pub fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } {
+    let visible = visible_document(move document)
     let lines = pdfdelta.reconstruct_lines(visible, pdfdelta.line_options_default())?
     let layout_blocks = pdfdelta.reconstruct_blocks(visible, lines, pdfdelta.block_options_default())?
     let norm_lines: Vec<pdfdelta.NormLineInput> = []

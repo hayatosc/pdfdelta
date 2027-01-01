@@ -3477,6 +3477,14 @@ priv fn text_source_atoms_len(source: TextSource) -> u64 {
     }
 }
 
+
+priv fn text_source_atom_at(source: TextSource, index: u64) -> Option<TextSourceAtom> {
+    match source.atoms {
+        TextSourceAtoms.Single(atom) => if index == 0 { .Some(atom) } else { .None },
+        TextSourceAtoms.Many(atoms) => if index < atoms.len() { .Some(atoms[index]) } else { .None },
+    }
+}
+
 pub fn text_source_first(source: TextSource) -> Option<TextSourceAtom> {
     match source.atoms {
         TextSourceAtoms.Single(atom) => .Some(atom),
@@ -6331,7 +6339,8 @@ fn norm_canonical_font_size_signatures(
     for pair in tokens {
         let source = pair.1
         let sizes: Vec<f64> = []
-        for atom in text_source_atom_vec(source) {
+        for atom_index in 0..text_source_atoms_len(source) {
+            let atom = text_source_atom_at(source, atom_index) ?? continue
             match atom {
                 TextSourceAtom.Glyph(glyph) => {
                     norm_push_font_size(mut sizes, glyph, document, glyphs)?
@@ -6391,7 +6400,9 @@ fn norm_canonical_breaks(tokens: [(ComparableToken, TextSource)], following_glyp
     }
     let glyph_offsets: std.Map<u64, u64> = std.Map.new()
     for offset in 0..tokens.len() {
-        for atom in text_source_atom_vec(tokens[offset].1) {
+        let source = tokens[offset].1
+        for atom_index in 0..text_source_atoms_len(source) {
+            let atom = text_source_atom_at(source, atom_index) ?? continue
             match atom {
                 TextSourceAtom.Glyph(glyph) => {
                     if !glyph_offsets.contains(glyph) {
@@ -6444,7 +6455,8 @@ fn norm_raw_token_texts(block: BlockText, tokens: [(ComparableToken, TextSource)
         while entry_index < block.raw.source_map.len() {
             let entry = block.raw.source_map[entry_index]
             let touches = false
-            for atom in text_source_atom_vec(entry.source) {
+            for atom_index in 0..text_source_atoms_len(entry.source) {
+                let atom = text_source_atom_at(entry.source, atom_index) ?? continue
                 if text_source_contains(source, atom) {
                     touches = true
                 }
@@ -6518,10 +6530,27 @@ fn norm_normalization_masks(tokens: [(ComparableToken, TextSource)], events: [No
         }
         ranges.push((start, scalar))
     }
+    let cursor: u64 = 0
     for event in events {
         let bit = norm_kind_bit(event.kind)
-        for index in 0..ranges.len() {
+        while cursor < ranges.len() {
+            let (start, end) = ranges[cursor]
+            let before = if start == end {
+                start < event.canonical_range.start
+            } else {
+                end <= event.canonical_range.start
+            }
+            if !before {
+                break
+            }
+            cursor += 1
+        }
+        let index = cursor
+        while index < ranges.len() {
             let (start, end) = ranges[index]
+            if start > event.canonical_range.end {
+                break
+            }
             let touches = if start == end {
                 event.canonical_range.start <= start && start <= event.canonical_range.end
             } else {
@@ -6530,6 +6559,7 @@ fn norm_normalization_masks(tokens: [(ComparableToken, TextSource)], events: [No
             if touches {
                 masks[index] = masks[index] | bit
             }
+            index += 1
         }
     }
     masks
