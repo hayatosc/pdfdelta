@@ -290,12 +290,14 @@ fn parse_object_value(
             PdfObj.Dictionary(dict) => {
                 skip_space(mut c)
                 if starts_with_pub(c, [115, 116, 114, 101, 97, 109]) {
+                    let stream_pos = c.pos
                     c.pos += 6
                     while peek_pub(c) == .Some(32) || peek_pub(c) == .Some(9) {
                         c.pos += 1
                     }
                     if !parse_eol_pub(mut c) {
-                        fail PdfError.StreamLength
+                        c.pos = stream_pos
+                        return PdfObj.Dictionary(dict)
                     }
                     return finish_stream(data, ctx, dict, mut c, mut already_seen, recover_stream_length, recovery_end)?
                 }
@@ -513,7 +515,7 @@ fn recover_stream(
         }
         let after = cursor_at(data, pos + 9)
         skip_space(mut after)
-        if !starts_with_pub(after, [101, 110, 100, 111, 98, 106]) {
+        if after.pos + 6 > scan_end || !starts_with_pub(after, [101, 110, 100, 111, 98, 106]) {
             pos += 1
             continue
         }
@@ -676,9 +678,6 @@ fn xref_and_trailer_at(data: [u8], offset: u64) -> std.Option<(Xref, PdfDictPair
     let obj = parsed ?? return .None
     match obj {
         PdfObj.Stream(dict, content, _start) => {
-            if !dict_type_is(dict, [88, 82, 101, 102]) {
-                return .None
-            }
             let decoded: std.Option<Vec<u8>> = try {
                 .Some(decode_stream_bytes(dict, content, MAX_DECODED_STREAM_BYTES)?)
             } catch {
@@ -1102,7 +1101,7 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore) fails { PdfError
     let objstm_members: Vec<(u32, PdfObj)> = []
     let deferred_streams: Vec<(u32, u16)> = []
     for i in 0..xref_len(ctx.xref) {
-        let id = ctx.xref.ids[i]
+        let _id = ctx.xref.ids[i]
         match ctx.xref.entries[i] {
             XrefEntry.Normal(offset, generation) => {
                 let end = object_end(ctx.xref_start, ctx.normal_offsets, data.len(), offset.to_u64())
@@ -1290,6 +1289,12 @@ pub fn load_document(data: Vec<u8>) -> LoadedPdf fails { PdfError } {
         fail PdfError.LimitObjects
     }
     let max_id = xref_max_id(ctx.xref)
+    for key in store.objects.keys_view() {
+        let object_number = (key / 65536).to_u32()
+        if object_number > max_id {
+            max_id = object_number
+        }
+    }
     let version = parse_version_token(version_token)
     LoadedPdf {
         data: trimmed,

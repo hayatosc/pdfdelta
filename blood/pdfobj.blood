@@ -573,12 +573,7 @@ pub fn parse_reference(mut c: Cursor) -> Option<(u32, u16)> {
         c.pos = start
         return .None
     }
-    let before_space = c.pos
     skip_space(mut c)
-    if c.pos == before_space {
-        c.pos = start
-        return .None
-    }
     let generation = parse_u64_digits(mut c) ?? {
         c.pos = start
         return .None
@@ -587,12 +582,7 @@ pub fn parse_reference(mut c: Cursor) -> Option<(u32, u16)> {
         c.pos = start
         return .None
     }
-    let before_space2 = c.pos
     skip_space(mut c)
-    if c.pos == before_space2 {
-        c.pos = start
-        return .None
-    }
     if peek(c) != .Some(82) {
         c.pos = start
         return .None
@@ -869,7 +859,7 @@ pub fn parse_xref_table(mut c: Cursor) -> Xref fails { PdfError } {
             break
         }
         c.pos += 1
-        let count = parse_u64_digits(mut c) ?? {
+        let _count = parse_u64_digits(mut c) ?? {
             c.pos = save
             break
         }
@@ -880,12 +870,18 @@ pub fn parse_xref_table(mut c: Cursor) -> Xref fails { PdfError } {
             c.pos = save
             break
         }
-        for index in 0..count {
+        let index: u64 = 0
+        loop {
+            let before = c.pos
             let line = parse_xref_line(mut c) ?? break
+            if c.pos == before {
+                break
+            }
             let (offset, generation, is_normal) = line
             if is_normal && generation <= 65535 && start_id + index <= 4294967295 {
                 xref_insert(mut xref, (start_id + index).to_u32(), XrefEntry.Normal(offset.to_u32(), generation.to_u16()))
             }
+            index += 1
         }
         sections += 1
     }
@@ -1109,6 +1105,20 @@ test "references require R" {
     let c2 = cursor_at(src2, 0)
     assert parse_reference(mut c2).is_none()
     assert c2.pos == 0
+    let compact: Vec<u8> = [49, 50, 32, 48, 82]
+    let cc = cursor_at(compact, 0)
+    let cr = parse_reference(mut cc) ?? (0, 0)
+    assert cr.0 == 12 && cr.1 == 0
+}
+
+test "xref tables ignore declared entry counts" {
+    let src = b"xref\n0 1\n0000000016 00000 n\r\n0000000068 00000 n\r\n".to_vec()
+    let c = cursor_at(src, 0)
+    let parsed: Option<Xref> = try { Option.Some(parse_xref_table(mut c)?) } catch { _ => Option.None }
+    let x = parsed ?? assert false
+    assert xref_lookup(x, 0).is_some()
+    assert xref_lookup(x, 1).is_some()
+    assert xref_max_id(x) == 1
 }
 
 test "reals parse through single precision" {
