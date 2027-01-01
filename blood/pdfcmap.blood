@@ -1,0 +1,37 @@
+//! TEMPORARY interface shim for pdfcmap.blood. The real port (child session
+//! pdfport-cmap) replaces this file at integration; signatures here are the
+//! contract: parse_to_unicode/parse_to_unicode_for_width/CMapLimits/UnicodeMapping/ToUnicodeCMap.
+namespace pdfdelta
+
+@derive(Copy)
+pub struct CMapLimits {
+    pub max_entries: u64,
+    pub max_code_bytes: u64,
+    pub max_output_scalars: u64,
+}
+
+pub enum UnicodeMapping {
+    Mapped(str),
+    Unmapped,
+}
+
+pub struct ToUnicodeCMap {
+    pub entries: u64,
+}
+
+pub fn parse_to_unicode(bytes: [u8], limits: CMapLimits) -> ToUnicodeCMap fails { PdfError } {
+    let _ = bytes
+    let _ = limits
+    fail PdfError.UnsupportedContent
+}
+
+pub fn parse_to_unicode_for_width(bytes: [u8], limits: CMapLimits, width: u64) -> ToUnicodeCMap fails { PdfError } {
+    let _ = bytes
+    let _ = limits
+    let _ = width
+    fail PdfError.UnsupportedContent
+}
+
+pub fn tounicode_entry_count(cmap: ToUnicodeCMap) -> u64 {
+    cmap.entries
+}

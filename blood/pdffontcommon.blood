@@ -1,0 +1,767 @@
+//! Font glue shared by the simple and composite decoder ports: a faithful
+//! port of `pdf/font/common.rs` plus the shared types of `pdf/font/decoder.rs`
+//! (the decoder dispatch itself lives in pdffontdecode.blood).
+
+namespace pdfdelta
+
+// ---------------------------------------------------------------------------
+// decoder.rs shared types
+// ---------------------------------------------------------------------------
+
+@derive(Copy)
+pub struct FontDecoderLimits {
+    pub max_indirections: u64,
+    pub max_simple_width_entries: u64,
+    pub max_cid_width_entries: u64,
+    pub max_decoded_font_bytes: u64,
+    pub cmap: CMapLimits,
+}
+
+@derive(Copy, std.Eq)
+pub enum WritingMode {
+    Horizontal,
+    Vertical,
+}
+
+@derive(Copy)
+pub struct VerticalGlyphMetrics {
+    pub displacement_y_1000_em: f64,
+    pub origin_x_1000_em: f64,
+    pub origin_y_1000_em: f64,
+}
+
+pub struct DecodedGlyph {
+    pub raw_code: Vec<u8>,
+    pub mapping: UnicodeMapping,
+    pub glyph_id: u16,
+    pub identity: Option<Vec<u8>>,
+    pub width_1000_em: f64,
+    pub vertical: Option<VerticalGlyphMetrics>,
+}
+
+// ---------------------------------------------------------------------------
+// common.rs
+// ---------------------------------------------------------------------------
+
+fn be8(x: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let shift: u64 = 56
+    loop {
+        out.push(((x / pow2_u64(shift)) % 256).to_u8())
+        if shift == 0 {
+            break
+        }
+        shift = shift - 8
+    }
+    out
+}
+
+fn pow2_u64(shift: u64) -> u64 {
+    let r: u64 = 1
+    let i: u64 = 0
+    while i < shift {
+        r = r * 2
+        i = i + 1
+    }
+    r
+}
+
+fn sha256_vec(move h: std.crypto.Sha256) -> Vec<u8> {
+    let arr = h.finish()
+    std.slice.to_vec(arr)
+}
+
+/// `identity_digest`: the v1 domain separator.
+fn identity_digest() -> std.crypto.Sha256 {
+    let d = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut d, std.bytes.of_str("pdfdelta-font-glyph-identity\u{0}v1\u{0}"))
+    d
+}
+
+fn tagged_hash(tag: [u8], value: [u8]) -> Vec<u8> {
+    let d = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut d, tag)
+    std.crypto.Sha256.update(mut d, [0])
+    std.crypto.Sha256.update(mut d, be8(value.len()))
+    std.crypto.Sha256.update(mut d, value)
+    sha256_vec(move d)
+}
+
+@derive(Copy, std.Eq)
+pub enum FontIdentityDomain {
+    SimpleType1BuiltIn,
+    SimpleType1C,
+    SimpleTrueTypeSymbolic,
+    SimpleTrueTypeNonsymbolic,
+    CidFontType0,
+    CidFontType2Identity,
+}
+
+pub fn font_identity_domain_tag(domain: FontIdentityDomain) -> Vec<u8> {
+    match domain {
+        FontIdentityDomain.SimpleType1BuiltIn => std.bytes.of_str("simple-type1-built-in"),
+        FontIdentityDomain.SimpleType1C => std.bytes.of_str("simple-type1c"),
+        FontIdentityDomain.SimpleTrueTypeSymbolic => std.bytes.of_str("simple-truetype-symbolic"),
+        FontIdentityDomain.SimpleTrueTypeNonsymbolic => std.bytes.of_str("simple-truetype-nonsymbolic"),
+        FontIdentityDomain.CidFontType0 => std.bytes.of_str("cidfont-type0-cid"),
+        FontIdentityDomain.CidFontType2Identity => std.bytes.of_str("cidfont-type2-identity"),
+    }
+}
+
+fn font_identity_domain_program_key(domain: FontIdentityDomain) -> Vec<u8> {
+    match domain {
+        FontIdentityDomain.SimpleType1BuiltIn => std.bytes.of_str("FontFile"),
+        FontIdentityDomain.SimpleType1C => std.bytes.of_str("FontFile3"),
+        FontIdentityDomain.SimpleTrueTypeSymbolic => std.bytes.of_str("FontFile2"),
+        FontIdentityDomain.SimpleTrueTypeNonsymbolic => std.bytes.of_str("FontFile2"),
+        FontIdentityDomain.CidFontType0 => std.bytes.of_str("FontFile3"),
+        FontIdentityDomain.CidFontType2Identity => std.bytes.of_str("FontFile2"),
+    }
+}
+
+fn font_identity_domain_file3_subtype(domain: FontIdentityDomain) -> Option<Vec<u8>> {
+    match domain {
+        FontIdentityDomain.SimpleType1C => .Some(std.bytes.of_str("Type1C")),
+        FontIdentityDomain.CidFontType0 => .Some(std.bytes.of_str("CIDFontType0C")),
+        _ => .None,
+    }
+}
+
+pub struct Type3CharProcIdentitySource {
+    pub name: Vec<u8>,
+    pub reference: ObjectRef,
+}
+
+pub enum FontIdentitySourceKind {
+    Standard14(Vec<u8>, Vec<u8>),
+    Embedded(ObjectRef, FontIdentityDomain),
+    EmbeddedWithSelector(ObjectRef, FontIdentityDomain, Vec<u8>),
+    Type3(Vec<Type3CharProcIdentitySource>, Option<PdfObj>, u64),
+    PredefinedCid(Vec<u8>, Vec<u8>),
+}
+
+pub struct FontIdentitySource {
+    pub kind: FontIdentitySourceKind,
+}
+
+pub fn font_identity_standard14(move name: Vec<u8>, move encoding: Vec<u8>) -> FontIdentitySource {
+    FontIdentitySource { kind: FontIdentitySourceKind.Standard14(name, encoding) }
+}
+
+pub fn font_identity_embedded_with_selector(reference: ObjectRef, domain: FontIdentityDomain, move selector: Vec<u8>) -> FontIdentitySource {
+    FontIdentitySource { kind: FontIdentitySourceKind.EmbeddedWithSelector(reference, domain, selector) }
+}
+
+pub fn font_identity_selector_bytes(source: FontIdentitySource) -> u64 {
+    match source.kind {
+        FontIdentitySourceKind.EmbeddedWithSelector(_, _, selector) => selector.len(),
+        _ => 0,
+    }
+}
+
+pub fn font_identity_predefined_cid(move registry: Vec<u8>, move ordering: Vec<u8>) -> FontIdentitySource {
+    FontIdentitySource { kind: FontIdentitySourceKind.PredefinedCid(registry, ordering) }
+}
+
+pub fn font_identity_into_embedded(source: FontIdentitySource) -> Option<(ObjectRef, FontIdentityDomain)> {
+    match source.kind {
+        FontIdentitySourceKind.Embedded(reference, domain) => .Some((reference, domain)),
+        _ => .None,
+    }
+}
+
+pub struct Type3FontIdentityBinding {
+    pub source: FontIdentitySource,
+    pub glyph_ids_by_name: Vec<(Vec<u8>, u16)>,
+}
+
+/// `resolve_font_identity_source`.
+pub fn resolve_font_identity_source(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, max_indirections: u64, domain: FontIdentityDomain) -> Option<FontIdentitySource> fails { PdfError } {
+    match dict_get(dictionary, std.bytes.of_str("FontDescriptor")) {
+        .None => .None,
+        .Some(descriptor_obj) => {
+            let descriptor = font_resolve_object(pdf, move descriptor_obj, max_indirections)?
+            match descriptor {
+                PdfObj.Dictionary(d) => {
+                    let program_key = font_identity_domain_program_key(domain)
+                    let programs: u64 = 0
+                    let has_expected = false
+                    for pair in d.pairs {
+                        if pair.0 == std.bytes.of_str("FontFile") || pair.0 == std.bytes.of_str("FontFile2") || pair.0 == std.bytes.of_str("FontFile3") {
+                            programs = programs + 1
+                            if pair.0 == program_key {
+                                has_expected = true
+                            }
+                        }
+                    }
+                    if programs != 1 || !has_expected {
+                        return .None
+                    }
+                    let program = dict_get(d, program_key) ?? fail PdfError.UnresolvedContent
+                    let resolved = resolve_identity_stream_reference(pdf, move program, max_indirections)?
+                    match resolved {
+                        .None => .None,
+                        .Some((reference, stream_dictionary)) => {
+                            match font_identity_domain_file3_subtype(domain) {
+                                .Some(required_subtype) => {
+                                    let ok = match dict_get(stream_dictionary, std.bytes.of_str("Subtype")) {
+                                        .Some(PdfObj.Name(subtype)) => subtype == required_subtype,
+                                        _ => false,
+                                    }
+                                    if !ok {
+                                        return .None
+                                    }
+                                    .Some(FontIdentitySource { kind: FontIdentitySourceKind.Embedded(reference, domain) })
+                                },
+                                .None => .Some(FontIdentitySource { kind: FontIdentitySourceKind.Embedded(reference, domain) }),
+                            }
+                        },
+                    }
+                },
+                PdfObj.Null => .None,
+                _ => fail PdfError.UnresolvedContent,
+            }
+        },
+    }
+}
+
+/// `type3_font_identity_source`.
+pub fn type3_font_identity_source(pdf: ParsedPdfDoc, char_procs: PdfDictPairs, move resources: Option<PdfObj>, max_indirections: u64) -> Option<Type3FontIdentityBinding> fails { PdfError } {
+    if char_procs.pairs.len() == 0 {
+        return .None
+    }
+    let sources: Vec<Type3CharProcIdentitySource> = []
+    let glyph_ids: Vec<(Vec<u8>, u16)> = []
+    let index: u64 = 0
+    for pair in char_procs.pairs {
+        let owned = pair.clone()
+        let resolved = resolve_identity_stream_reference(pdf, move owned.1.clone(), max_indirections)?
+        match resolved {
+            .None => return .None,
+            .Some((reference, _stream_dict)) => {
+                if index > 65535 {
+                    fail PdfError.LimitGlyphs
+                }
+                sources.push(Type3CharProcIdentitySource { name: owned.0.clone(), reference: reference })
+                glyph_ids.push((owned.0.clone(), index.to_u16()))
+            },
+        }
+        index = index + 1
+    }
+    .Some(Type3FontIdentityBinding {
+        source: FontIdentitySource {
+            kind: FontIdentitySourceKind.Type3(sources, resources.clone(), max_indirections),
+        },
+        glyph_ids_by_name: glyph_ids,
+    })
+}
+
+fn ensure_identity_bytes(decoded_bytes: u64, limit: u64) -> u64 fails { PdfError } {
+    if decoded_bytes > limit {
+        fail PdfError.LimitTotalDecodedBytes
+    }
+    decoded_bytes
+}
+
+struct Type3ResourceHasher {
+    cached: std.Map<u64, Vec<u8>>,
+    resolving: Vec<u64>,
+    max_graph_depth: u64,
+    max_identity_bytes: u64,
+    identity_bytes: u64,
+}
+
+fn t3_charge(mut h: Type3ResourceHasher, bytes: u64) -> u64 fails { PdfError } {
+    if bytes > 18446744073709551615 - h.identity_bytes {
+        fail PdfError.LimitTotalDecodedBytes
+    }
+    h.identity_bytes = h.identity_bytes + bytes
+    ensure_identity_bytes(h.identity_bytes, h.max_identity_bytes)?
+    h.identity_bytes
+}
+
+fn is_standard_14_name(name: [u8]) -> bool {
+    let names = [
+        "Courier", "Courier-Bold", "Courier-Oblique", "Courier-BoldOblique",
+        "Helvetica", "Helvetica-Bold", "Helvetica-Oblique", "Helvetica-BoldOblique",
+        "Times-Roman", "Times-Bold", "Times-Italic", "Times-BoldItalic",
+        "Symbol", "ZapfDingbats",
+    ]
+    for n in names {
+        if name == std.bytes.of_str(n) {
+            return true
+        }
+    }
+    false
+}
+
+fn validate_type3_resource_font(dictionary: PdfDictPairs) -> bool fails { PdfError } {
+    let declared_font = match dict_get(dictionary, std.bytes.of_str("Type")) {
+        .Some(PdfObj.Name(name)) => name == std.bytes.of_str("Font"),
+        _ => false,
+    }
+    let font_shaped = dict_has_key(dictionary, std.bytes.of_str("BaseFont")) || (dict_has_key(dictionary, std.bytes.of_str("CharProcs")) && dict_has_key(dictionary, std.bytes.of_str("FontMatrix")))
+    if !declared_font && !font_shaped {
+        return true
+    }
+    match dict_get(dictionary, std.bytes.of_str("Subtype")) {
+        .Some(PdfObj.Name(subtype)) => {
+            if subtype == std.bytes.of_str("Type3") {
+                true
+            } else if subtype == std.bytes.of_str("Type1") && !dict_has_key(dictionary, std.bytes.of_str("FontDescriptor")) {
+                match dict_get(dictionary, std.bytes.of_str("BaseFont")) {
+                    .Some(PdfObj.Name(name)) => {
+                        if is_standard_14_name(name) {
+                            true
+                        } else {
+                            fail PdfError.UnresolvedContent
+                        }
+                    },
+                    _ => fail PdfError.UnresolvedContent,
+                }
+            } else {
+                fail PdfError.UnresolvedContent
+            }
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn t3_hash(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, object: PdfObj, depth: u64) -> Vec<u8> fails { PdfError } {
+    if depth > h.max_graph_depth {
+        fail PdfError.LimitNestingDepth
+    }
+    let _c = t3_charge(mut h, 1)?
+    match object.clone() {
+        PdfObj.Reference(num, gen) => t3_hash_reference(mut h, pdf, num, gen, depth)?,
+        PdfObj.Stream(_, _, _) => fail PdfError.UnresolvedContent,
+        PdfObj.Null => tagged_hash(std.bytes.of_str("null"), []),
+        PdfObj.Boolean(value) => {
+            let b: u8 = if value { 1 } else { 0 }
+            tagged_hash(std.bytes.of_str("boolean"), [b])
+        },
+        PdfObj.Integer(value) => tagged_hash(std.bytes.of_str("integer"), be8(value.to_u64())),
+        PdfObj.Real(value) => {
+            if !std.f64.is_finite(value) {
+                fail PdfError.UnresolvedContent
+            }
+            let normalized = if value == 0.0 { 0.0 } else { value }
+            tagged_hash(std.bytes.of_str("real"), be8(std.f64.to_bits(normalized)))
+        },
+        PdfObj.Name(value) => {
+            let _c2 = t3_charge(mut h, value.len())?
+            tagged_hash(std.bytes.of_str("name"), value)
+        },
+        PdfObj.String(value) => {
+            let _c2 = t3_charge(mut h, value.len())?
+            tagged_hash(std.bytes.of_str("string"), value)
+        },
+        PdfObj.Array(values) => {
+            let d = std.crypto.Sha256.new()
+            std.crypto.Sha256.update(mut d, std.bytes.of_str("array\u{0}"))
+            std.crypto.Sha256.update(mut d, be8(values.len()))
+            for value in values {
+                let sub = t3_hash(mut h, pdf, value, depth + 1)?
+                std.crypto.Sha256.update(mut d, sub)
+            }
+            sha256_vec(move d)
+        },
+        PdfObj.Dictionary(dictionary) => t3_hash_dictionary(mut h, pdf, dictionary, depth + 1, false)?,
+    }
+}
+
+fn t3_hash_reference(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, num: u32, gen: u16, depth: u64) -> Vec<u8> fails { PdfError } {
+    let key = num.to_u64() * 65536 + gen.to_u64()
+    let cached_hit: Vec<u8> = try {
+        h.cached.get(key)?
+    } catch {
+        std.NotFound { .. } => {
+            if h.resolving.contains(key) {
+                fail PdfError.UnresolvedContent
+            }
+            h.resolving.push(key)
+            let object = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
+            let result = match object.clone() {
+                PdfObj.Stream(_, _, _) => {
+                    let decoded = try {
+                        backend_decoded_stream(pdf, ObjectRef { object_number: num, generation: gen })?
+                    } catch {
+                        PdfError.UnsupportedContent { .. } => fail PdfError.UnresolvedContent,
+                        e => fail e,
+                    }
+                    let stream_dict = decoded.0
+                    let bytes = decoded.1
+                    let _c = t3_charge(mut h, bytes.len())?
+                    let d = std.crypto.Sha256.new()
+                    std.crypto.Sha256.update(mut d, std.bytes.of_str("stream\u{0}"))
+                    let dict_hash = t3_hash_dictionary(mut h, pdf, stream_dict, depth + 1, true)?
+                    std.crypto.Sha256.update(mut d, dict_hash)
+                    std.crypto.Sha256.update(mut d, be8(bytes.len()))
+                    std.crypto.Sha256.update(mut d, bytes)
+                    sha256_vec(move d)
+                },
+                _ => t3_hash(mut h, pdf, object, depth + 1)?,
+            }
+            let ri = h.resolving.len()
+            while ri > 0 {
+                ri = ri - 1
+                if h.resolving[ri] == key {
+                    let _removed = h.resolving.remove(ri) ?? 0
+                }
+            }
+            let _ir = h.cached.insert(key, result.clone())
+            return result
+        },
+    }
+    cached_hit
+}
+
+fn t3_hash_dictionary(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, dictionary: PdfDictPairs, depth: u64, decoded_stream: bool) -> Vec<u8> fails { PdfError } {
+    let _v = validate_type3_resource_font(dictionary)?
+    let d = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut d, std.bytes.of_str("dictionary\u{0}"))
+    for pair in dictionary.pairs {
+        let owned = pair.clone()
+        if decoded_stream && (owned.0 == std.bytes.of_str("Length") || owned.0 == std.bytes.of_str("Filter") || owned.0 == std.bytes.of_str("DecodeParms")) {
+            continue
+        }
+        let _c = t3_charge(mut h, owned.0.len())?
+        std.crypto.Sha256.update(mut d, be8(owned.0.len()))
+        std.crypto.Sha256.update(mut d, owned.0)
+        let sub = t3_hash(mut h, pdf, owned.1, depth + 1)?
+        std.crypto.Sha256.update(mut d, sub)
+    }
+    sha256_vec(move d)
+}
+
+pub struct LoadedFontIdentity {
+    pub hash: Vec<u8>,
+    pub decoded_bytes: u64,
+}
+
+/// `load_font_identity`.
+pub fn load_font_identity(pdf: ParsedPdfDoc, source: FontIdentitySource, max_decoded_bytes: u64) -> LoadedFontIdentity fails { PdfError } {
+    let digest = identity_digest()
+    let decoded_bytes: u64 = 0
+    match source.kind.clone() {
+        FontIdentitySourceKind.Standard14(name, encoding) => {
+            std.crypto.Sha256.update(mut digest, std.bytes.of_str("standard-14\u{0}"))
+            std.crypto.Sha256.update(mut digest, name)
+            std.crypto.Sha256.update(mut digest, [0])
+            std.crypto.Sha256.update(mut digest, encoding)
+            decoded_bytes = 0
+        },
+        FontIdentitySourceKind.Embedded(reference, domain) => {
+            let (_, bytes) = backend_decoded_stream(pdf, reference)?
+            if bytes.len() > max_decoded_bytes {
+                fail PdfError.LimitTotalDecodedBytes
+            }
+            std.crypto.Sha256.update(mut digest, font_identity_domain_tag(domain))
+            std.crypto.Sha256.update(mut digest, [0])
+            std.crypto.Sha256.update(mut digest, bytes.clone())
+            decoded_bytes = bytes.len()
+        },
+        FontIdentitySourceKind.EmbeddedWithSelector(reference, domain, selector) => {
+            let (_, bytes) = backend_decoded_stream(pdf, reference)?
+            if bytes.len() > max_decoded_bytes {
+                fail PdfError.LimitTotalDecodedBytes
+            }
+            std.crypto.Sha256.update(mut digest, std.bytes.of_str("embedded-with-selector\u{0}"))
+            std.crypto.Sha256.update(mut digest, font_identity_domain_tag(domain))
+            std.crypto.Sha256.update(mut digest, [0])
+            std.crypto.Sha256.update(mut digest, be8(selector.len()))
+            std.crypto.Sha256.update(mut digest, selector)
+            std.crypto.Sha256.update(mut digest, bytes.clone())
+            decoded_bytes = bytes.len()
+        },
+        FontIdentitySourceKind.PredefinedCid(registry, ordering) => {
+            std.crypto.Sha256.update(mut digest, std.bytes.of_str("predefined-cid\u{0}"))
+            std.crypto.Sha256.update(mut digest, be8(registry.len()))
+            std.crypto.Sha256.update(mut digest, registry)
+            std.crypto.Sha256.update(mut digest, be8(ordering.len()))
+            std.crypto.Sha256.update(mut digest, ordering)
+            decoded_bytes = 0
+        },
+        FontIdentitySourceKind.Type3(char_procs, resources, max_graph_depth) => {
+            std.crypto.Sha256.update(mut digest, std.bytes.of_str("simple-type3-charprocs\u{0}"))
+            let total: u64 = 0
+            for char_proc in char_procs {
+                let owned = char_proc.clone()
+                if owned.name.len() > 18446744073709551615 - total {
+                    fail PdfError.LimitTotalDecodedBytes
+                }
+                total = total + owned.name.len()
+                let _e = ensure_identity_bytes(total, max_decoded_bytes)?
+                let decoded = try {
+                    backend_decoded_stream(pdf, owned.reference)?
+                } catch {
+                    PdfError.UnsupportedContent { .. } => fail PdfError.UnresolvedContent,
+                    e => fail e,
+                }
+                let bytes = decoded.1
+                if bytes.len() > 18446744073709551615 - total {
+                    fail PdfError.LimitTotalDecodedBytes
+                }
+                total = total + bytes.len()
+                let _e2 = ensure_identity_bytes(total, max_decoded_bytes)?
+                std.crypto.Sha256.update(mut digest, be8(owned.name.len()))
+                std.crypto.Sha256.update(mut digest, owned.name)
+                std.crypto.Sha256.update(mut digest, be8(bytes.len()))
+                std.crypto.Sha256.update(mut digest, bytes)
+            }
+            match resources {
+                .Some(resource_obj) => {
+                    let hasher = Type3ResourceHasher {
+                        cached: std.Map.new(),
+                        resolving: [],
+                        max_graph_depth: max_graph_depth,
+                        max_identity_bytes: max_decoded_bytes,
+                        identity_bytes: total,
+                    }
+                    let resource_hash = t3_hash(mut hasher, pdf, resource_obj, 0)?
+                    total = hasher.identity_bytes
+                    std.crypto.Sha256.update(mut digest, std.bytes.of_str("type3-resources\u{0}"))
+                    std.crypto.Sha256.update(mut digest, resource_hash)
+                },
+                .None => {},
+            }
+            decoded_bytes = total
+        },
+    }
+    let hash = font_hash_tagged(FONT_PROGRAM_TAG, sha256_vec(move digest))
+    LoadedFontIdentity { hash: hash, decoded_bytes: decoded_bytes }
+}
+
+/// `stripped_base_font`: removes a six-uppercase-letter subset prefix.
+pub fn stripped_base_font(dictionary: PdfDictPairs) -> Option<Vec<u8>> {
+    match dict_get(dictionary, std.bytes.of_str("BaseFont")) {
+        .Some(PdfObj.Name(name)) => {
+            if name.len() > 7 && name[6] == 43 {
+                let all_upper = true
+                for i in 0..6 {
+                    if name[i] < 65 || name[i] > 90 {
+                        all_upper = false
+                    }
+                }
+                if all_upper {
+                    return .Some(std.slice.to_vec(name[7..name.len()]))
+                }
+            }
+            .Some(name)
+        },
+        _ => .None,
+    }
+}
+
+/// `decoded_embedded_program`.
+pub fn decoded_embedded_program(pdf: ParsedPdfDoc, source: FontIdentitySource, max_decoded_bytes: u64) -> Option<Vec<u8>> fails { PdfError } {
+    let reference = match source.kind {
+        FontIdentitySourceKind.Embedded(r, _) => r,
+        FontIdentitySourceKind.EmbeddedWithSelector(r, _, _) => r,
+        _ => return .None,
+    }
+    let (_, bytes) = backend_decoded_stream(pdf, reference)?
+    if bytes.len() > max_decoded_bytes {
+        fail PdfError.LimitTotalDecodedBytes
+    }
+    .Some(bytes)
+}
+
+/// `named_glyph_identity`.
+pub fn named_glyph_identity(base_font: [u8], glyph_name: [u8]) -> Vec<u8> {
+    let d = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut d, std.bytes.of_str("pdfdelta-glyph-name-identity\u{0}v1\u{0}"))
+    std.crypto.Sha256.update(mut d, be8(base_font.len()))
+    std.crypto.Sha256.update(mut d, base_font)
+    std.crypto.Sha256.update(mut d, be8(glyph_name.len()))
+    std.crypto.Sha256.update(mut d, glyph_name)
+    font_hash_tagged(FONT_NAME_TAG, sha256_vec(move d))
+}
+
+/// `outline_glyph_identity`.
+pub fn outline_glyph_identity(base_font: [u8], outline: [u8]) -> Vec<u8> {
+    let d = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut d, std.bytes.of_str("pdfdelta-glyph-outline-identity\u{0}v1\u{0}"))
+    std.crypto.Sha256.update(mut d, be8(base_font.len()))
+    std.crypto.Sha256.update(mut d, base_font)
+    std.crypto.Sha256.update(mut d, be8(outline.len()))
+    std.crypto.Sha256.update(mut d, outline)
+    font_hash_tagged(FONT_OUTLINE_TAG, sha256_vec(move d))
+}
+
+/// `resolve_stream_reference`.
+pub fn resolve_stream_reference(pdf: ParsedPdfDoc, move object: PdfObj, max_indirections: u64) -> ObjectRef fails { PdfError } {
+    let current = object
+    let depth: u64 = 0
+    while depth <= max_indirections {
+        match current.clone() {
+            PdfObj.Reference(num, gen) => {
+                if depth == max_indirections {
+                    fail PdfError.LimitReferenceDepth
+                }
+                let resolved = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
+                match resolved {
+                    PdfObj.Stream(_, _, _) => return ObjectRef { object_number: num, generation: gen },
+                    _ => {
+                        current = resolved
+                        depth = depth + 1
+                    },
+                }
+            },
+            PdfObj.Stream(_, _, _) => fail PdfError.UnsupportedContent,
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+    fail PdfError.LimitReferenceDepth
+}
+
+fn resolve_identity_stream_reference(pdf: ParsedPdfDoc, move object: PdfObj, max_indirections: u64) -> Option<(ObjectRef, PdfDictPairs)> fails { PdfError } {
+    let current = object
+    let depth: u64 = 0
+    while depth <= max_indirections {
+        match current.clone() {
+            PdfObj.Reference(num, gen) => {
+                if depth == max_indirections {
+                    fail PdfError.LimitReferenceDepth
+                }
+                let resolved = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
+                match resolved.clone() {
+                    PdfObj.Stream(d, _, _) => {
+                        return .Some((ObjectRef { object_number: num, generation: gen }, d))
+                    },
+                    _ => {
+                        current = resolved
+                        depth = depth + 1
+                    },
+                }
+            },
+            _ => return .None,
+        }
+    }
+    fail PdfError.LimitReferenceDepth
+}
+
+/// `resolve_object` (font common variant following indirection chains).
+pub fn font_resolve_object(pdf: ParsedPdfDoc, move object: PdfObj, max_indirections: u64) -> PdfObj fails { PdfError } {
+    let current = object
+    let depth: u64 = 0
+    while depth <= max_indirections {
+        match current.clone() {
+            PdfObj.Reference(num, gen) => {
+                if depth == max_indirections {
+                    fail PdfError.LimitReferenceDepth
+                }
+                current = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
+                depth = depth + 1
+            },
+            _ => return current.clone(),
+        }
+    }
+    fail PdfError.LimitReferenceDepth
+}
+
+/// `optional_number`.
+pub fn optional_number(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, key: [u8], max_indirections: u64) -> Option<f64> fails { PdfError } {
+    match dict_get(dictionary, key) {
+        .None => .None,
+        .Some(value) => {
+            let resolved = font_resolve_object(pdf, move value, max_indirections)?
+            .Some(finite_number(resolved)?)
+        },
+    }
+}
+
+/// `load_descriptor_bbox`.
+pub fn load_descriptor_bbox(pdf: ParsedPdfDoc, descriptor: PdfDictPairs, max_indirections: u64) -> Option<(f64, f64)> fails { PdfError } {
+    match dict_get(descriptor, std.bytes.of_str("FontBBox")) {
+        .None => .None,
+        .Some(bbox_obj) => {
+            let resolved = font_resolve_object(pdf, move bbox_obj, max_indirections)?
+            match resolved.clone() {
+                PdfObj.Array(values) => {
+                    if values.len() != 4 {
+                        fail PdfError.UnresolvedContent
+                    }
+                    let nums: Vec<f64> = []
+                    for v in values {
+                        let rv = font_resolve_object(pdf, move v.clone(), max_indirections)?
+                        nums.push(finite_number(rv)?)
+                    }
+                    if nums[0] > nums[2] || nums[1] >= nums[3] {
+                        fail PdfError.UnresolvedContent
+                    }
+                    .Some((nums[3], nums[1]))
+                },
+                _ => fail PdfError.UnresolvedContent,
+            }
+        },
+    }
+}
+
+/// `non_negative_number`.
+pub fn non_negative_number(object: PdfObj) -> f64 fails { PdfError } {
+    let value = finite_number(object)?
+    if value < 0.0 {
+        fail PdfError.UnresolvedContent
+    }
+    value
+}
+
+/// `finite_number`.
+pub fn finite_number(object: PdfObj) -> f64 fails { PdfError } {
+    let value = match object {
+        PdfObj.Integer(v) => v.to_f64(),
+        PdfObj.Real(v) => v,
+        _ => fail PdfError.UnresolvedContent,
+    }
+    if !std.f64.is_finite(value) {
+        fail PdfError.UnresolvedContent
+    }
+    value
+}
+
+/// `apply_bbox_vertical_fallback` decision half: whether the declared
+/// metrics cannot form a positive vertical extent. When true, the caller must
+/// load the descriptor FontBBox lazily (propagating its errors) and replace
+/// both metrics with the bbox extent only if the load yields a pair.
+pub fn bbox_vertical_fallback_needed(ascent: Option<f64>, descent: Option<f64>) -> bool {
+    match ascent {
+        .Some(a) => {
+            match descent {
+                .Some(d) => a <= d,
+                .None => true,
+            }
+        },
+        .None => true,
+    }
+}
+
+/// `load_to_unicode`.
+pub fn load_to_unicode(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, move limits: FontDecoderLimits, source_width: u64) -> (Option<ToUnicodeCMap>, u64) fails { PdfError } {
+    load_to_unicode_with_width(pdf, dictionary, move limits, .Some(source_width))?
+}
+
+/// `load_to_unicode_with_width`.
+pub fn load_to_unicode_with_width(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, move limits: FontDecoderLimits, source_width: Option<u64>) -> (Option<ToUnicodeCMap>, u64) fails { PdfError } {
+    match dict_get(dictionary, std.bytes.of_str("ToUnicode")) {
+        .None => (.None, 0),
+        .Some(obj) => {
+            match obj {
+                PdfObj.Null => (.None, 0),
+                _ => {
+                    let reference = resolve_stream_reference(pdf, move obj.clone(), limits.max_indirections)?
+                    let (_, bytes) = backend_decoded_stream(pdf, reference)?
+                    if bytes.len() > limits.max_decoded_font_bytes {
+                        fail PdfError.LimitTotalDecodedBytes
+                    }
+                    let byte_count = bytes.len()
+                    let cmap = match source_width {
+                        .Some(width) => parse_to_unicode_for_width(bytes, limits.cmap, width)?,
+                        .None => parse_to_unicode(bytes, limits.cmap)?,
+                    }
+                    (.Some(cmap), byte_count)
+                },
+            }
+        },
+    }
+}

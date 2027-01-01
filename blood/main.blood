@@ -166,6 +166,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             },
         }
     }
+    if args.len() == 2 && args[0] == "pdfpages" {
+        // Validation harness: page count, version, and per-page object ids.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
+            let pdf = backend_build(move doc, move parse_limits_default())?
+            let out = ""
+            std.text.push(mut out, "version ")
+            std.text.push_u64(mut out, pdf.version.major.to_u64())
+            std.text.push(mut out, ".")
+            std.text.push_u64(mut out, pdf.version.minor.to_u64())
+            std.text.push(mut out, "\n")
+            for page in pdf.pages {
+                std.text.push(mut out, "page ")
+                std.text.push_u64(mut out, page.object_number.to_u64())
+                std.text.push(mut out, " ")
+                std.text.push_u64(mut out, page.generation.to_u64())
+                std.text.push(mut out, "\n")
+            }
+            std.text.push(mut out, "issues ")
+            std.text.push_u64(mut out, pdf.issues.len())
+            std.text.push(mut out, "\n")
+            write_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            _ => {
+                write_stderr("error: pdf backend failed\n")
+                2
+            },
+        }
+    }
     if args.len() != 3 || args[0] != "diff" {
         write_stderr("usage: pdfdelta-blood diff <old.tsv> <new.tsv>\n")
         return 2
