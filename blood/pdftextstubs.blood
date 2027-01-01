@@ -1,0 +1,2144 @@
+//! TEST STUBS for the parallel-work seams of pdftext.blood — THIS FILE IS
+//! DELETED AT INTEGRATION. It exists only so the content-stream interpreter
+//! port compiles and its unit tests run. The real implementations land in
+//! pdffontdecode.blood (font decoders), pdfclip.blood (clipping engine) and
+//! the clipping worker's paint_bounds port.
+//!
+//! Interface contract the integrator must wire (receiver-first free
+//! functions mirroring the Rust methods):
+//!
+//! Font decoders (crates/pdfdelta-core/src/pdf/font/decoder.rs):
+//!   fontdecoder_decode(decoder, input, max_output_glyphs, max_mapped_text_bytes) -> Vec<DecodedGlyph> fails { PdfError }
+//!   fontdecoder_cmap_entry_count(decoder) -> u64
+//!   fontdecoder_writing_mode(decoder) -> WritingMode
+//!   fontdecoder_ascent_1000_em(decoder) -> f64
+//!   fontdecoder_descent_1000_em(decoder) -> f64
+//!   fontdecodercache_new() -> FontDecoderCache
+//!   fontdecodercache_load(mut cache, pdf, font, move limits) -> LoadedFont fails { PdfError }
+//!
+//! Clipping (crates/pdfdelta-core/src/source/content_stream/clipping*.rs):
+//!   every clipregion_*/quad_*/rectangularcutout_*/separatedcutout_*/
+//!   polygonclip_*/curvedpolygonclip_*/convexclip_*/pendingorthogonal_*/
+//!   orthogonalgrid_*/preparedorthogonal_*/frozenpath_*/pathwitness_* below,
+//!   plus near_text_demand, MAX_DEMAND_WORK, clipping_empty,
+//!   clipping_intersection. The ClipRegion enum shape (variant names +
+//!   payloads) is the shared design: see the enum below. Rust Arc<T>
+//!   payloads become plain values; Arc<str> becomes str; [TxtRect; 2] and
+//!   [Vec2; N] become Vec. The interpreter never clones a witness chain it
+//!   does not own; PathWitness recursion is boxed through a Vec of length
+//!   at most one.
+//!
+//! paint_bounds (crates/pdfdelta-core/src/source/content_stream/paint_bounds.rs):
+//!   MatrixBounds/matrixbounds_from/matrixbounds_then, Bounds/bounds_default/
+//!   bounds_rectangle/bounds_include, paintbounds_point_bounds,
+//!   paintbounds_rectangle_bounds, paintbounds_image_paint_bounds,
+//!   paintbounds_form_paint_bounds, paintbounds_path_paint_bounds.
+//!   NOTE: this file implements paint_bounds EXACTLY (it is pure outward
+//!   interval arithmetic); the integrator may keep or replace it.
+//!
+//! Where a constructor or classifier is pure geometry it is ported exactly
+//! below (quad_new, rectangularcutout_from_l_shape/from_edge_notch,
+//! separatedcutout_new, polygonclip_new, curvedpolygonclip_new validation,
+//! rectangular cutout/separated cutout intersection + classification,
+//! convex clip classification, polygon classification); witness replay
+//! (exact integer arithmetic), orthogonal grid preparation and curved
+//! flattening are conservative trivial implementations. frozenpath /
+//! pathwitness constructors implement the exact validation gates but use
+//! operand-buffer LENGTHS where Rust charges Vec CAPACITIES ( capacities
+//! are not observable in Blood); see the integration report.
+
+namespace pdfdelta
+
+// ===========================================================================
+// Font decoder stubs
+// ===========================================================================
+
+/// Unit-ish stand-in for the real simple/composite decoder enum.
+@derive(Copy)
+pub struct FontDecoder {
+    pub unsupported: bool,
+}
+
+@derive(Copy)
+pub struct FontDecoderCache {
+    pub unused: bool,
+}
+
+pub fn fontdecodercache_new() -> FontDecoderCache {
+    FontDecoderCache { unused: true }
+}
+
+pub struct LoadedFont {
+    pub decoder: FontDecoder,
+    pub identity_source: Option<FontIdentitySource>,
+    pub external_base_font: Option<Vec<u8>>,
+    pub decoded_font_bytes: u64,
+    pub cid_width_entries: u64,
+}
+
+pub fn fontdecoder_decode(decoder: FontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } {
+    fail PdfError.UnsupportedContent
+}
+
+pub fn fontdecoder_cmap_entry_count(decoder: FontDecoder) -> u64 {
+    0
+}
+
+pub fn fontdecoder_writing_mode(decoder: FontDecoder) -> WritingMode {
+    WritingMode.Horizontal
+}
+
+pub fn fontdecoder_ascent_1000_em(decoder: FontDecoder) -> f64 {
+    0.0
+}
+
+pub fn fontdecoder_descent_1000_em(decoder: FontDecoder) -> f64 {
+    0.0
+}
+
+pub fn fontdecodercache_load(mut cache: FontDecoderCache, pdf: ParsedPdfDoc, move font: PdfObj, move limits: FontDecoderLimits) -> LoadedFont fails { PdfError } {
+    fail PdfError.UnsupportedContent
+}
+
+// ===========================================================================
+// Shared small helpers (exact ports of clipping.rs free functions)
+// ===========================================================================
+
+fn txt_saturating_mul_u64(a: u64, b: u64) -> u64 {
+    if a != 0 && b > 18446744073709551615 / a {
+        return 18446744073709551615
+    }
+    a * b
+}
+
+fn txt_saturating_add_u64(a: u64, b: u64) -> u64 {
+    if b > 18446744073709551615 - a {
+        return 18446744073709551615
+    }
+    a + b
+}
+
+fn txt_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+    if a != 0 && b > 18446744073709551615 / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+fn txt_checked_add_u64(a: u64, b: u64) -> Option<u64> {
+    if b > 18446744073709551615 - a {
+        return .None
+    }
+    .Some(a + b)
+}
+
+pub fn clipping_empty(rect: TxtRect) -> bool {
+    rect.max.x <= rect.min.x || rect.max.y <= rect.min.y
+}
+
+pub fn clipping_intersection(a: TxtRect, b: TxtRect) -> TxtRect {
+    TxtRect {
+        min: Vec2 {
+            x: std.f64.max(a.min.x, b.min.x),
+            y: std.f64.max(a.min.y, b.min.y),
+        },
+        max: Vec2 {
+            x: std.f64.min(a.max.x, b.max.x),
+            y: std.f64.min(a.max.y, b.max.y),
+        },
+    }
+}
+
+fn clipping_hull(a: TxtRect, b: TxtRect) -> TxtRect {
+    TxtRect {
+        min: Vec2 {
+            x: std.f64.min(a.min.x, b.min.x),
+            y: std.f64.min(a.min.y, b.min.y),
+        },
+        max: Vec2 {
+            x: std.f64.max(a.max.x, b.max.x),
+            y: std.f64.max(a.max.y, b.max.y),
+        },
+    }
+}
+
+fn clipping_separated(a: TxtRect, b: TxtRect) -> bool {
+    a.max.x < b.min.x || b.max.x < a.min.x || a.max.y < b.min.y || b.max.y < a.min.y
+}
+
+fn clipping_inside(point: Vec2, rect: TxtRect) -> bool {
+    point.x >= rect.min.x && point.x <= rect.max.x && point.y >= rect.min.y && point.y <= rect.max.y
+}
+
+fn clipping_contains(outer: TxtRect, inner: TxtRect) -> bool {
+    clipping_inside(inner.min, outer) && clipping_inside(inner.max, outer)
+}
+
+fn clipping_disjoint(glyph: TxtRect, clip: TxtRect) -> bool {
+    glyph.max.x <= clip.min.x
+        || glyph.min.x >= clip.max.x
+        || glyph.max.y <= clip.min.y
+        || glyph.min.y >= clip.max.y
+}
+
+fn clipping_rectangle_status(glyph: TxtRect, clip: TxtRect) -> GlyphPathClipStatus {
+    if clipping_disjoint(glyph, clip) {
+        GlyphPathClipStatus.Outside
+    } else if clipping_inside(glyph.min, clip) && clipping_inside(glyph.max, clip) {
+        GlyphPathClipStatus.Inside
+    } else {
+        GlyphPathClipStatus.PartiallyOutside
+    }
+}
+
+fn clipping_corners(rect: TxtRect) -> Vec<Vec2> {
+    [
+        rect.min,
+        Vec2 { x: rect.max.x, y: rect.min.y },
+        rect.max,
+        Vec2 { x: rect.min.x, y: rect.max.y },
+    ]
+}
+
+/// Intersections of separated rectangles remain separated or become empty.
+/// `parts` must have exactly two elements.
+fn clipping_rectangle_pair(move parts: Vec<TxtRect>) -> ClipRegion {
+    let e0 = clipping_empty(parts[0])
+    let e1 = clipping_empty(parts[1])
+    if e0 && e1 {
+        ClipRegion.Empty
+    } else if !e0 && e1 {
+        ClipRegion.Rectangle(parts[0])
+    } else if e0 && !e1 {
+        ClipRegion.Rectangle(parts[1])
+    } else {
+        ClipRegion.RectanglePair(parts)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// `side` interval orientation arithmetic (exact port).
+// Ordering is returned as i64: 1 = Greater, 0 = Equal, -1 = Less.
+// ---------------------------------------------------------------------------
+
+fn clip_difference(a: f64, b: f64) -> Option<(f64, f64)> {
+    let value = a - b
+    let low = std.f64.next_down(value)
+    let high = std.f64.next_up(value)
+    if std.f64.is_finite(low) && std.f64.is_finite(high) {
+        .Some((low, high))
+    } else {
+        .None
+    }
+}
+
+fn clip_multiply(a: (f64, f64), b: (f64, f64)) -> Option<(f64, f64)> {
+    let p0 = a.0 * b.0
+    let p1 = a.0 * b.1
+    let p2 = a.1 * b.0
+    let p3 = a.1 * b.1
+    if !std.f64.is_finite(p0) || !std.f64.is_finite(p1) || !std.f64.is_finite(p2) || !std.f64.is_finite(p3) {
+        return .None
+    }
+    let low = std.f64.next_down(std.f64.min(std.f64.min(std.f64.min(p0, p1), p2), p3))
+    let high = std.f64.next_up(std.f64.max(std.f64.max(std.f64.max(p0, p1), p2), p3))
+    if std.f64.is_finite(low) && std.f64.is_finite(high) {
+        .Some((low, high))
+    } else {
+        .None
+    }
+}
+
+fn clip_side(a: Vec2, b: Vec2, p: Vec2) -> Option<i64> {
+    if !std.f64.is_finite(a.x) || !std.f64.is_finite(a.y)
+        || !std.f64.is_finite(b.x) || !std.f64.is_finite(b.y)
+        || !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+        return .None
+    }
+    if (p.x == a.x && p.y == a.y) || (p.x == b.x && p.y == b.y)
+        || (a.x == b.x && p.x == a.x) || (a.y == b.y && p.y == a.y) {
+        return .Some(0)
+    }
+    let d1 = clip_difference(b.x, a.x) ?? return .None
+    let d2 = clip_difference(p.y, a.y) ?? return .None
+    let left = clip_multiply(d1, d2) ?? return .None
+    let d3 = clip_difference(b.y, a.y) ?? return .None
+    let d4 = clip_difference(p.x, a.x) ?? return .None
+    let right = clip_multiply(d3, d4) ?? return .None
+    let low = std.f64.next_down(left.0 - right.1)
+    let high = std.f64.next_up(left.1 - right.0)
+    if !std.f64.is_finite(low) || !std.f64.is_finite(high) {
+        return .None
+    }
+    if low > 0.0 {
+        .Some(1)
+    } else if high < 0.0 {
+        .Some(0 - 1)
+    } else {
+        .None
+    }
+}
+
+// ===========================================================================
+// Clipping types (the shared enum shape — see the header contract)
+// ===========================================================================
+
+pub enum BoundaryEdge {
+    Line(PathSegment),
+    /// Exactly four control points: from, c1, c2, to.
+    Cubic(Vec<Vec2>),
+}
+
+pub struct ConvexClip {
+    pub bounds: TxtRect,
+    pub quads: Vec<Quad>,
+}
+
+@derive(Copy)
+pub struct RectangularCutout {
+    pub bounds: TxtRect,
+    pub removed: TxtRect,
+}
+
+pub struct SeparatedCutout {
+    pub rectangle: TxtRect,
+    pub corner: RectangularCutout,
+}
+
+pub struct CurvedPolygonClip {
+    pub edges: Vec<BoundaryEdge>,
+    pub even_odd: bool,
+    pub bounds: TxtRect,
+    pub reason: str,
+}
+
+pub struct PolygonClip {
+    pub edges: Vec<PathSegment>,
+    pub even_odd: bool,
+    pub bounds: TxtRect,
+    pub reason: str,
+}
+
+pub struct Quad {
+    /// Exactly four counterclockwise vertices with strictly convex turns.
+    pub points: Vec<Vec2>,
+}
+
+pub struct OrthogonalGrid {
+    pub xs: Vec<f64>,
+    pub ys: Vec<f64>,
+    pub filled: Vec<bool>,
+}
+
+pub struct PendingOrthogonal {
+    pub segments: Vec<PathSegment>,
+    pub even_odd: bool,
+    pub reason: str,
+    pub bounds: Option<TxtRect>,
+    /// Interpreter-allocated identity for the OnceLock-proof cache the
+    /// interpreter owns; see pdftext.blood activate_orthogonal_clip.
+    pub cache_id: u64,
+}
+
+pub enum ClipRegion {
+    Unbounded,
+    Rectangle(TxtRect),
+    /// Two strictly separated rectangles; the gap remains excluded.
+    RectanglePair(Vec<TxtRect>),
+    RectangularCutout(RectangularCutout),
+    SeparatedCutout(SeparatedCutout),
+    /// (pending, crop)
+    PendingOrthogonal(PendingOrthogonal, Option<TxtRect>),
+    /// (grid, crop)
+    Orthogonal(OrthogonalGrid, TxtRect),
+    /// (node, crop, bounds)
+    Witness(PathWitness, Option<TxtRect>, Option<TxtRect>),
+    Polygon(PolygonClip),
+    CurvedPolygon(CurvedPolygonClip),
+    Convex(ConvexClip),
+    Empty,
+    Unsupported(str),
+    UnsupportedBounded(str, TxtRect),
+}
+
+// ---------------------------------------------------------------------------
+// Quad (exact port)
+// ---------------------------------------------------------------------------
+
+pub fn quad_new(move points: Vec<Vec2>) -> Option<Quad> {
+    if points.len() != 4 {
+        return .None
+    }
+    let turns: Vec<Option<i64>> = []
+    for i in 0..4 {
+        turns.push(clip_side(points[i], points[(i + 1) % 4], points[(i + 2) % 4]))
+    }
+    let all_less = true
+    let all_greater = true
+    for turn in turns {
+        match turn {
+            .Some(v) => {
+                if v != 0 - 1 {
+                    all_less = false
+                }
+                if v != 1 {
+                    all_greater = false
+                }
+            },
+            .None => {
+                all_less = false
+                all_greater = false
+            },
+        }
+    }
+    if all_less {
+        let reversed: Vec<Vec2> = []
+        reversed.push(points[3])
+        reversed.push(points[2])
+        reversed.push(points[1])
+        reversed.push(points[0])
+        return .Some(Quad { points: reversed })
+    }
+    if !all_greater {
+        return .None
+    }
+    .Some(Quad { points: points })
+}
+
+pub fn quad_rectangle(rect: TxtRect) -> Quad {
+    Quad { points: clipping_corners(rect) }
+}
+
+fn quad_edge(quad: Quad, i: u64) -> (Vec2, Vec2) {
+    (quad.points[i], quad.points[(i + 1) % 4])
+}
+
+// ---------------------------------------------------------------------------
+// RectangularCutout constructors (exact ports) and methods
+// ---------------------------------------------------------------------------
+
+pub const RECTANGULARCUTOUT_PROOF_WORK: u64 = 512
+pub const RECTANGULARCUTOUT_EDGE_PROOF_WORK: u64 = 1024
+pub const SEPARATEDCUTOUT_PROOF_WORK: u64 = 640
+
+fn vec2_transpose(p: Vec2) -> Vec2 {
+    Vec2 { x: p.y, y: p.x }
+}
+
+pub fn rectangularcutout_from_edge_notch(move points: Vec<Vec2>) -> Option<RectangularCutout> {
+    if points.len() != 8 {
+        return .None
+    }
+    let finite = true
+    for p in points {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            finite = false
+        }
+    }
+    if !finite {
+        return .None
+    }
+    let axis_ok = true
+    for i in 0..8 {
+        let next = points[(i + 1) % 8]
+        if (points[i].x == next.x) == (points[i].y == next.y) {
+            axis_ok = false
+        }
+    }
+    if !axis_ok {
+        return .None
+    }
+    let bounds = TxtRect { min: points[0], max: points[0] }
+    for i in 1..8 {
+        bounds.min.x = std.f64.min(bounds.min.x, points[i].x)
+        bounds.min.y = std.f64.min(bounds.min.y, points[i].y)
+        bounds.max.x = std.f64.max(bounds.max.x, points[i].x)
+        bounds.max.y = std.f64.max(bounds.max.y, points[i].y)
+    }
+    let original_bounds = bounds
+    let interiors: Vec<Vec2> = []
+    for p in points {
+        if bounds.min.x < p.x && p.x < bounds.max.x && bounds.min.y < p.y && p.y < bounds.max.y {
+            if interiors.len() == 2 {
+                return .None
+            }
+            interiors.push(p)
+        }
+    }
+    if interiors.len() != 2 {
+        return .None
+    }
+    let a = interiors[0]
+    let b = interiors[1]
+    let transposed = false
+    if a.y == b.y {
+        transposed = false
+    } else if a.x == b.x {
+        transposed = true
+    } else {
+        return .None
+    }
+    if transposed {
+        let tp: Vec<Vec2> = []
+        for p in points {
+            tp.push(vec2_transpose(p))
+        }
+        points = tp
+        a = vec2_transpose(a)
+        b = vec2_transpose(b)
+        bounds = TxtRect {
+            min: vec2_transpose(bounds.min),
+            max: vec2_transpose(bounds.max),
+        }
+    }
+    let left = std.f64.min(a.x, b.x)
+    let right = std.f64.max(a.x, b.x)
+    if left >= right {
+        return .None
+    }
+    for base_index in 0..2 {
+        let base = if base_index == 0 { bounds.min.y } else { bounds.max.y }
+        let far = if base == bounds.min.y { bounds.max.y } else { bounds.min.y }
+        let expected: Vec<Vec2> = [
+            Vec2 { x: bounds.min.x, y: base },
+            Vec2 { x: left, y: base },
+            Vec2 { x: left, y: a.y },
+            Vec2 { x: right, y: a.y },
+            Vec2 { x: right, y: base },
+            Vec2 { x: bounds.max.x, y: base },
+            Vec2 { x: bounds.max.x, y: far },
+            Vec2 { x: bounds.min.x, y: far },
+        ]
+        let matches = false
+        for reverse_flag in 0..2 {
+            let reverse = reverse_flag == 1
+            for shift in 0..8 {
+                let all = true
+                for i in 0..8 {
+                    let idx = (shift + (if reverse { 8 - i } else { i })) % 8
+                    let e = expected[i]
+                    let p = points[idx]
+                    if e.x != p.x || e.y != p.y {
+                        all = false
+                    }
+                }
+                if all {
+                    matches = true
+                }
+            }
+        }
+        if matches {
+            let removed = TxtRect {
+                min: Vec2 {
+                    x: left,
+                    y: std.f64.min(base, a.y),
+                },
+                max: Vec2 {
+                    x: right,
+                    y: std.f64.max(base, a.y),
+                },
+            }
+            let final_removed = if transposed {
+                TxtRect {
+                    min: vec2_transpose(removed.min),
+                    max: vec2_transpose(removed.max),
+                }
+            } else {
+                removed
+            }
+            return .Some(RectangularCutout {
+                bounds: original_bounds,
+                removed: final_removed,
+            })
+        }
+    }
+    .None
+}
+
+pub fn rectangularcutout_from_l_shape(points: Vec<Vec2>) -> Option<RectangularCutout> {
+    if points.len() != 6 {
+        return .None
+    }
+    for p in points {
+        if !std.f64.is_finite(p.x) || !std.f64.is_finite(p.y) {
+            return .None
+        }
+    }
+    for i in 0..6 {
+        let next = points[(i + 1) % 6]
+        if (points[i].x == next.x) == (points[i].y == next.y) {
+            return .None
+        }
+    }
+    let bounds = TxtRect { min: points[0], max: points[0] }
+    for i in 1..6 {
+        bounds.min.x = std.f64.min(bounds.min.x, points[i].x)
+        bounds.min.y = std.f64.min(bounds.min.y, points[i].y)
+        bounds.max.x = std.f64.max(bounds.max.x, points[i].x)
+        bounds.max.y = std.f64.max(bounds.max.y, points[i].y)
+    }
+    let inner: Option<Vec2> = .None
+    for point in points {
+        if bounds.min.x < point.x && point.x < bounds.max.x && bounds.min.y < point.y && point.y < bounds.max.y {
+            if inner.is_some() {
+                return .None
+            }
+            inner = .Some(point)
+        }
+    }
+    if inner is .Some(_iv) {
+    } else {
+        return .None
+    }
+    let inner_val = inner ?? Vec2 { x: 0.0, y: 0.0 }
+    let missing: Option<Vec2> = .None
+    for corner in clipping_corners(bounds) {
+        let present = false
+        for p in points {
+            if p.x == corner.x && p.y == corner.y {
+                present = true
+            }
+        }
+        if !present {
+            if missing.is_some() {
+                return .None
+            }
+            missing = .Some(corner)
+        }
+    }
+    if missing is .Some(_mv) {
+    } else {
+        return .None
+    }
+    let missing_val = missing ?? Vec2 { x: 0.0, y: 0.0 }
+    let opposite_x = if missing_val.x == bounds.min.x { bounds.max.x } else { bounds.min.x }
+    let opposite_y = if missing_val.y == bounds.min.y { bounds.max.y } else { bounds.min.y }
+    let expected: Vec<Vec2> = [
+        Vec2 { x: opposite_x, y: opposite_y },
+        Vec2 { x: missing_val.x, y: opposite_y },
+        Vec2 { x: missing_val.x, y: inner_val.y },
+        inner_val,
+        Vec2 { x: inner_val.x, y: missing_val.y },
+        Vec2 { x: opposite_x, y: missing_val.y },
+    ]
+    let cyclic = false
+    for reverse_flag in 0..2 {
+        let reverse = reverse_flag == 1
+        for shift in 0..6 {
+            let all = true
+            for i in 0..6 {
+                let idx = (shift + (if reverse { 6 - i } else { i })) % 6
+                let e = expected[i]
+                let p = points[idx]
+                if e.x != p.x || e.y != p.y {
+                    all = false
+                }
+            }
+            if all {
+                cyclic = true
+            }
+        }
+    }
+    if cyclic {
+        .Some(RectangularCutout {
+            bounds: bounds,
+            removed: TxtRect {
+                min: Vec2 {
+                    x: std.f64.min(inner_val.x, missing_val.x),
+                    y: std.f64.min(inner_val.y, missing_val.y),
+                },
+                max: Vec2 {
+                    x: std.f64.max(inner_val.x, missing_val.x),
+                    y: std.f64.max(inner_val.y, missing_val.y),
+                },
+            },
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn rectangularcutout_intersect_rectangle(clip: RectangularCutout, rectangle: TxtRect) -> ClipRegion {
+    let bounds = clipping_intersection(clip.bounds, rectangle)
+    if clipping_empty(bounds) {
+        return ClipRegion.Empty
+    }
+    let removed = clipping_intersection(clip.removed, bounds)
+    if clipping_empty(removed) {
+        return ClipRegion.Rectangle(bounds)
+    }
+    if clipping_contains(removed, bounds) {
+        return ClipRegion.Empty
+    }
+    ClipRegion.RectangularCutout(RectangularCutout { bounds: bounds, removed: removed })
+}
+
+pub fn rectangularcutout_glyph_status(clip: RectangularCutout, glyph: TxtRect) -> GlyphPathClipStatus fails { PdfError } {
+    if clipping_empty(glyph) {
+        fail PdfError.UnresolvedContent
+    }
+    let retained = clipping_intersection(clip.bounds, glyph)
+    if clipping_empty(retained) || clipping_contains(clip.removed, retained) {
+        GlyphPathClipStatus.Outside
+    } else if clipping_contains(clip.bounds, glyph) && clipping_disjoint(glyph, clip.removed) {
+        GlyphPathClipStatus.Inside
+    } else {
+        GlyphPathClipStatus.PartiallyOutside
+    }
+}
+
+pub fn rectangularcutout_segment_is_visible(clip: RectangularCutout, segment: PathSegment) -> bool {
+    let b = clip.bounds
+    let r = clip.removed
+    let parts: Vec<TxtRect> = [
+        TxtRect {
+            min: b.min,
+            max: Vec2 { x: r.min.x, y: b.max.y },
+        },
+        TxtRect {
+            min: Vec2 { x: r.max.x, y: b.min.y },
+            max: b.max,
+        },
+        TxtRect {
+            min: Vec2 { x: r.min.x, y: b.min.y },
+            max: Vec2 { x: r.max.x, y: r.min.y },
+        },
+        TxtRect {
+            min: Vec2 { x: r.min.x, y: r.max.y },
+            max: Vec2 { x: r.max.x, y: b.max.y },
+        },
+    ]
+    for part in parts {
+        if !clipping_empty(part) && clipping_inside(segment.from, part) && clipping_inside(segment.to, part) {
+            return true
+        }
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// SeparatedCutout (exact port)
+// ---------------------------------------------------------------------------
+
+pub fn separatedcutout_new(rectangle: TxtRect, corner: RectangularCutout) -> Option<SeparatedCutout> {
+    if std.f64.is_finite(rectangle.min.x) && std.f64.is_finite(rectangle.min.y)
+        && std.f64.is_finite(rectangle.max.x) && std.f64.is_finite(rectangle.max.y)
+        && !clipping_empty(rectangle)
+        && clipping_separated(rectangle, corner.bounds) {
+        .Some(SeparatedCutout { rectangle: rectangle, corner: corner })
+    } else {
+        .None
+    }
+}
+
+pub fn separatedcutout_intersect_rectangle(clip: SeparatedCutout, crop: TxtRect) -> ClipRegion {
+    let rectangle = clipping_intersection(clip.rectangle, crop)
+    let corner = rectangularcutout_intersect_rectangle(clip.corner, crop)
+    if clipping_empty(rectangle) {
+        return corner
+    }
+    match corner.clone() {
+        ClipRegion.Empty => ClipRegion.Rectangle(rectangle),
+        ClipRegion.Rectangle(other) => clipping_rectangle_pair([rectangle, other]),
+        ClipRegion.RectangularCutout(cutout) => ClipRegion.SeparatedCutout(SeparatedCutout { rectangle: rectangle, corner: cutout }),
+        _ => ClipRegion.Unsupported("uncertified separated corner intersection"),
+    }
+}
+
+pub fn separatedcutout_glyph_status(clip: SeparatedCutout, glyph: TxtRect) -> GlyphPathClipStatus fails { PdfError } {
+    let a = clipping_rectangle_status(glyph, clip.rectangle)
+    let b = rectangularcutout_glyph_status(clip.corner, glyph)?
+    let a_inside = match a { GlyphPathClipStatus.Inside => true, _ => false }
+    let b_inside = match b { GlyphPathClipStatus.Inside => true, _ => false }
+    let a_outside = match a { GlyphPathClipStatus.Outside => true, _ => false }
+    let b_outside = match b { GlyphPathClipStatus.Outside => true, _ => false }
+    if a_inside || b_inside {
+        GlyphPathClipStatus.Inside
+    } else if a_outside && b_outside {
+        GlyphPathClipStatus.Outside
+    } else {
+        GlyphPathClipStatus.PartiallyOutside
+    }
+}
+
+pub fn separatedcutout_segment_is_visible(clip: SeparatedCutout, segment: PathSegment) -> bool {
+    (clipping_inside(segment.from, clip.rectangle) && clipping_inside(segment.to, clip.rectangle))
+        || rectangularcutout_segment_is_visible(clip.corner, segment)
+}
+
+// ---------------------------------------------------------------------------
+// CurvedPolygonClip / PolygonClip constructors (exact validation) and
+// conservative classifiers (trivial stubs for the curved/witness machinery)
+// ---------------------------------------------------------------------------
+
+pub fn curvedpolygonclip_new(move edges: Vec<BoundaryEdge>, even_odd: bool, bounds: TxtRect, move reason: str) -> Option<CurvedPolygonClip> {
+    if edges.len() == 0 {
+        return .None
+    }
+    for edge in edges {
+        match edge.clone() {
+            BoundaryEdge.Line(segment) => {
+                if !std.f64.is_finite(segment.from.x) || !std.f64.is_finite(segment.from.y)
+                    || !std.f64.is_finite(segment.to.x) || !std.f64.is_finite(segment.to.y) {
+                    return .None
+                }
+            },
+            BoundaryEdge.Cubic(controls) => {
+                for point in controls {
+                    if !std.f64.is_finite(point.x) || !std.f64.is_finite(point.y) {
+                        return .None
+                    }
+                }
+            },
+        }
+    }
+    if !std.f64.is_finite(bounds.min.x) || !std.f64.is_finite(bounds.min.y)
+        || !std.f64.is_finite(bounds.max.x) || !std.f64.is_finite(bounds.max.y)
+        || clipping_empty(bounds) {
+        return .None
+    }
+    let has_cubic = false
+    for edge in edges {
+        match edge.clone() {
+            BoundaryEdge.Cubic(_) => {
+                has_cubic = true
+            },
+            _ => {},
+        }
+    }
+    if !has_cubic {
+        return .None
+    }
+    .Some(CurvedPolygonClip {
+        edges: edges,
+        even_odd: even_odd,
+        bounds: bounds,
+        reason: reason,
+    })
+}
+
+pub fn curvedpolygonclip_bounds(clip: CurvedPolygonClip) -> TxtRect {
+    clip.bounds
+}
+
+pub fn curvedpolygonclip_reason(clip: CurvedPolygonClip) -> str {
+    clip.reason.clone()
+}
+
+pub fn curvedpolygonclip_work(clip: CurvedPolygonClip) -> u64 {
+    txt_saturating_add_u64(txt_saturating_mul_u64(clip.edges.len(), 256), 512)
+}
+
+/// TRIVIAL STUB classification: exact boundary exclusion only; anything
+/// touching the bounds is conservatively partial. The real implementation
+/// flattens curves per glyph.
+pub fn curvedpolygonclip_classify(clip: CurvedPolygonClip, glyph: TxtRect) -> GlyphPathClipStatus fails { PdfError } {
+    if clipping_disjoint(glyph, clip.bounds) {
+        return GlyphPathClipStatus.Outside
+    }
+    if clipping_empty(glyph) {
+        fail PdfError.UnresolvedContent
+    }
+    GlyphPathClipStatus.PartiallyOutside
+}
+
+pub fn polygonclip_new(segments: [PathSegment], even_odd: bool, bounds: Option<TxtRect>, move reason: str) -> Option<PolygonClip> {
+    if segments.len() == 0 {
+        return .None
+    }
+    let edges: Vec<PathSegment> = []
+    let subpath_start = segments[0].from
+    let current = subpath_start
+    for segment in segments {
+        if !std.f64.is_finite(segment.from.x) || !std.f64.is_finite(segment.from.y)
+            || !std.f64.is_finite(segment.to.x) || !std.f64.is_finite(segment.to.y) {
+            return .None
+        }
+        if segment.from.x != current.x || segment.from.y != current.y {
+            if current.x != subpath_start.x || current.y != subpath_start.y {
+                edges.push(PathSegment { from: current, to: subpath_start })
+            }
+            subpath_start = segment.from
+            current = subpath_start
+        }
+        if segment.from.x == segment.to.x && segment.from.y == segment.to.y {
+            continue
+        }
+        edges.push(segment)
+        current = segment.to
+    }
+    if current.x != subpath_start.x || current.y != subpath_start.y {
+        edges.push(PathSegment { from: current, to: subpath_start })
+    }
+    if edges.len() < 3 {
+        return .None
+    }
+    let final_bounds: Option<TxtRect> = match bounds {
+        .Some(b) => .Some(b),
+        .None => {
+            let min_x: f64 = std.f64.INFINITY
+            let min_y: f64 = std.f64.INFINITY
+            let max_x: f64 = std.f64.NEG_INFINITY
+            let max_y: f64 = std.f64.NEG_INFINITY
+            for edge in edges {
+                min_x = std.f64.min(min_x, edge.from.x)
+                min_x = std.f64.min(min_x, edge.to.x)
+                min_y = std.f64.min(min_y, edge.from.y)
+                min_y = std.f64.min(min_y, edge.to.y)
+                max_x = std.f64.max(max_x, edge.from.x)
+                max_x = std.f64.max(max_x, edge.to.x)
+                max_y = std.f64.max(max_y, edge.from.y)
+                max_y = std.f64.max(max_y, edge.to.y)
+            }
+            if std.f64.is_finite(min_x) && std.f64.is_finite(min_y) && std.f64.is_finite(max_x) && std.f64.is_finite(max_y) {
+                .Some(TxtRect {
+                    min: Vec2 { x: min_x, y: min_y },
+                    max: Vec2 { x: max_x, y: max_y },
+                })
+            } else {
+                .None
+            }
+        },
+    }
+    if final_bounds is .Some(bb) {
+        if clipping_empty(bb) {
+            return .None
+        }
+        .Some(PolygonClip {
+            edges: edges,
+            even_odd: even_odd,
+            bounds: bb,
+            reason: reason,
+        })
+    } else {
+        .None
+    }
+}
+
+pub fn polygonclip_bounds(clip: PolygonClip) -> TxtRect {
+    clip.bounds
+}
+
+pub fn polygonclip_reason(clip: PolygonClip) -> str {
+    clip.reason.clone()
+}
+
+pub fn polygonclip_work(clip: PolygonClip) -> u64 {
+    txt_saturating_add_u64(txt_saturating_mul_u64(clip.edges.len(), 16), 64)
+}
+
+fn clip_point_on_segment(a: Vec2, b: Vec2, point: Vec2, margin: f64) -> bool {
+    let dx = b.x - a.x
+    let dy = b.y - a.y
+    let length = std.f64.hypot(dx, dy)
+    if !std.f64.is_finite(length) || length <= 0.0000000000000002220446049250313080847263336181640625 {
+        return std.f64.hypot(point.x - a.x, point.y - a.y) <= margin
+    }
+    let distance = std.f64.abs((point.x - a.x) * dy - (point.y - a.y) * dx) / length
+    if !std.f64.is_finite(distance) || distance > margin {
+        return false
+    }
+    let min_x = std.f64.min(a.x, b.x) - margin
+    let max_x = std.f64.max(a.x, b.x) + margin
+    let min_y = std.f64.min(a.y, b.y) - margin
+    let max_y = std.f64.max(a.y, b.y) + margin
+    point.x >= min_x && point.x <= max_x && point.y >= min_y && point.y <= max_y
+}
+
+fn clip_segments_may_intersect(a: PathSegment, b: PathSegment, margin: f64) -> bool {
+    if clip_point_on_segment(a.from, a.to, b.from, margin)
+        || clip_point_on_segment(a.from, a.to, b.to, margin)
+        || clip_point_on_segment(b.from, b.to, a.from, margin)
+        || clip_point_on_segment(b.from, b.to, a.to, margin) {
+        return true
+    }
+    let s1 = clip_side(a.from, a.to, b.from)
+    let s2 = clip_side(a.from, a.to, b.to)
+    let s3 = clip_side(b.from, b.to, a.from)
+    let s4 = clip_side(b.from, b.to, a.to)
+    let signs: Vec<Option<i64>> = [s1, s2, s3, s4]
+    for sign in signs {
+        match sign {
+            .Some(v) => {
+                if v == 0 {
+                    return true
+                }
+            },
+            .None => return true,
+        }
+    }
+    let first = s1 ?? return true
+    let second = s2 ?? return true
+    let third = s3 ?? return true
+    let fourth = s4 ?? return true
+    first != second && third != fourth
+}
+
+fn polygonclip_point_status(clip: PolygonClip, point: Vec2, margin: f64) -> Option<bool> {
+    let winding: i64 = 0
+    for edge in clip.edges {
+        if clip_point_on_segment(edge.from, edge.to, point, margin) {
+            return .None
+        }
+        if edge.from.y <= point.y {
+            if edge.to.y > point.y {
+                let s = clip_side(edge.from, edge.to, point) ?? return .None
+                if s == 1 {
+                    winding = winding + 1
+                } else if s == 0 {
+                    return .None
+                }
+            }
+        } else if edge.to.y <= point.y {
+            let s = clip_side(edge.from, edge.to, point) ?? return .None
+            if s == 0 - 1 {
+                winding = winding - 1
+            } else if s == 0 {
+                return .None
+            }
+        }
+    }
+    if clip.even_odd {
+        .Some(winding % 2 != 0)
+    } else {
+        .Some(winding != 0)
+    }
+}
+
+pub fn polygonclip_classify_with_margin(clip: PolygonClip, glyph: TxtRect, extra_margin: f64) -> GlyphPathClipStatus {
+    if clipping_disjoint(glyph, clip.bounds) {
+        return GlyphPathClipStatus.Outside
+    }
+    let margin = 0.000000001 + extra_margin
+    for edge in clip.edges {
+        if (edge.from.x >= glyph.min.x - margin && edge.from.x <= glyph.max.x + margin
+            && edge.from.y >= glyph.min.y - margin && edge.from.y <= glyph.max.y + margin)
+            || (edge.to.x >= glyph.min.x - margin && edge.to.x <= glyph.max.x + margin
+            && edge.to.y >= glyph.min.y - margin && edge.to.y <= glyph.max.y + margin) {
+            return GlyphPathClipStatus.PartiallyOutside
+        }
+    }
+    let cs = clipping_corners(glyph)
+    let box_edges: Vec<PathSegment> = [
+        PathSegment { from: cs[0], to: cs[1] },
+        PathSegment { from: cs[1], to: cs[2] },
+        PathSegment { from: cs[2], to: cs[3] },
+        PathSegment { from: cs[3], to: cs[0] },
+    ]
+    for edge in clip.edges {
+        for box_edge in box_edges {
+            if clip_segments_may_intersect(edge, box_edge, margin) {
+                return GlyphPathClipStatus.PartiallyOutside
+            }
+        }
+    }
+    let corners = clipping_corners(glyph)
+    let inside_count: u64 = 0
+    for point in corners {
+        match polygonclip_point_status(clip, point, margin) {
+            .Some(v) => {
+                if v {
+                    inside_count = inside_count + 1
+                }
+            },
+            .None => return GlyphPathClipStatus.PartiallyOutside,
+        }
+    }
+    if inside_count == corners.len() {
+        GlyphPathClipStatus.Inside
+    } else if inside_count == 0 {
+        GlyphPathClipStatus.Outside
+    } else {
+        GlyphPathClipStatus.PartiallyOutside
+    }
+}
+
+pub fn polygonclip_classify(clip: PolygonClip, glyph: TxtRect) -> GlyphPathClipStatus {
+    polygonclip_classify_with_margin(clip, glyph, 0.0)
+}
+
+// ---------------------------------------------------------------------------
+// ConvexClip: exact port of glyph_status; the witness-augmented variant is a
+// trivial conservative stub (the exact integer replay is the clipping
+// worker's machinery).
+// ---------------------------------------------------------------------------
+
+pub fn convexclip_glyph_status(clip: ConvexClip, glyph: TxtRect) -> GlyphPathClipStatus fails { PdfError } {
+    if clipping_disjoint(glyph, clip.bounds) {
+        return GlyphPathClipStatus.Outside
+    }
+    let points = clipping_corners(glyph)
+    let all_inside = true
+    let strictly_inside: Vec<bool> = [true, true, true, true]
+    let any_outside = false
+    for quad in clip.quads {
+        for i in 0..4 {
+            let edge = quad_edge(quad, i)
+            let a = edge.0
+            let b = edge.1
+            let signs: Vec<Option<i64>> = []
+            for point in points {
+                signs.push(clip_side(a, b, point))
+            }
+            let all_le = true
+            for sign in signs {
+                match sign {
+                    .Some(v) => {
+                        if v != 0 - 1 && v != 0 {
+                            all_le = false
+                        }
+                    },
+                    .None => all_le = false,
+                }
+            }
+            if all_le {
+                return GlyphPathClipStatus.Outside
+            }
+            for pi in 0..4 {
+                match signs[pi] {
+                    .Some(v) => {
+                        if v == 1 {
+                        } else if v == 0 {
+                            strictly_inside[pi] = false
+                        } else {
+                            strictly_inside[pi] = false
+                            all_inside = false
+                            any_outside = true
+                        }
+                    },
+                    .None => {
+                        strictly_inside[pi] = false
+                        all_inside = false
+                    },
+                }
+            }
+        }
+    }
+    if all_inside {
+        return GlyphPathClipStatus.Inside
+    }
+    let any_strict = false
+    for inside in strictly_inside {
+        if inside {
+            any_strict = true
+        }
+    }
+    if any_outside && any_strict {
+        return GlyphPathClipStatus.PartiallyOutside
+    }
+    fail PdfError.UnresolvedContent
+}
+
+/// TRIVIAL STUB: the exact integer witness replay is the clipping worker's
+/// machinery. Charges nothing and classifies without witness evidence.
+/// Returns (status, updated work used).
+pub fn convexclip_glyph_status_with_witness(clip: ConvexClip, glyph: TxtRect, used: u64, limit: u64) -> (GlyphPathClipStatus, u64) fails { PdfError } {
+    let status = convexclip_glyph_status(clip, glyph)?
+    (status, used)
+}
+
+// ---------------------------------------------------------------------------
+// Witness-path types: FrozenPath / SourceOrigin / PathWitness.
+// Constructor validation is exact; retention byte accounting uses operand
+// buffer lengths where Rust uses Vec capacities (integration note).
+// ---------------------------------------------------------------------------
+
+pub const MAX_DEMAND_WORK: u64 = 256
+
+/// Exact port: 16 work per operator for at most 16 operators, charged into
+/// `used` before examination; unaffordable next inspection preserves refusal.
+/// Returns (demand, updated used).
+pub fn near_text_demand(operations: [Operation], used: u64, limit: u64) -> (bool, u64) {
+    let used_now = used
+    let count = std.num.min(operations.len(), 16)
+    for i in 0..count {
+        let operation = operations[i].clone()
+        if used_now > 18446744073709551615 - 16 {
+            return (false, used_now)
+        }
+        let total = used_now + 16
+        if total > limit {
+            return (false, used_now)
+        }
+        used_now = total
+        let op = operation.operator
+        if op == std.bytes.of_str("BT") || op == std.bytes.of_str("Tj") || op == std.bytes.of_str("TJ") || op == [39] || op == [34] {
+            return (true, used_now)
+        }
+        if op == std.bytes.of_str("m") || op == std.bytes.of_str("l") || op == std.bytes.of_str("c")
+            || op == std.bytes.of_str("v") || op == std.bytes.of_str("y") || op == std.bytes.of_str("h")
+            || op == std.bytes.of_str("re") || op == std.bytes.of_str("W") || op == std.bytes.of_str("W*")
+            || op == std.bytes.of_str("n") {
+        } else {
+            return (false, used_now)
+        }
+    }
+    (false, used_now)
+}
+
+@derive(Copy)
+pub struct SourceOrigin {
+    pub stream: ObjectRef,
+    pub page: u32,
+    pub invocation: u64,
+    pub first_operator: u32,
+    pub terminator: u32,
+}
+
+pub struct FrozenPath {
+    pub operations: Vec<Operation>,
+    pub matrix: Matrix,
+    pub origin: SourceOrigin,
+    pub even_odd: bool,
+}
+
+pub fn frozenpath_validation_work(n: u64) -> Option<u64> {
+    let a = txt_checked_mul_u64(n, 128) ?? return .None
+    txt_checked_add_u64(a, 128)
+}
+
+/// NOTE: Rust charges Vec capacities (allocation-dependent); Blood cannot
+/// observe capacities, so operand/operator buffer LENGTHS are used. The
+/// operand shape validation is exact.
+pub fn frozenpath_retention_work(operations: [Operation]) -> Option<u64> {
+    if operations.len() == 0 {
+        return .None
+    }
+    let bytes: u64 = 0
+    let index: u64 = 0
+    for op in operations {
+        let expected: u64 = if op.operator == std.bytes.of_str("m") || op.operator == std.bytes.of_str("l") {
+            2
+        } else if op.operator == std.bytes.of_str("c") {
+            6
+        } else if op.operator == std.bytes.of_str("v") || op.operator == std.bytes.of_str("y") || op.operator == std.bytes.of_str("re") {
+            4
+        } else if op.operator == std.bytes.of_str("h") {
+            0
+        } else if (op.operator == std.bytes.of_str("W") || op.operator == std.bytes.of_str("W*")) && index + 1 == operations.len() {
+            0
+        } else {
+            return .None
+        }
+        if op.operands.len() != expected {
+            return .None
+        }
+        for v in op.operands {
+            match v {
+                Operand.Number(x) => {
+                    if !std.f64.is_finite(x) {
+                        return .None
+                    }
+                },
+                _ => return .None,
+            }
+        }
+        // size_of::<Operation>() == 88 on x86_64 Rust; buffer lengths stand
+        // in for capacities (see header note).
+        bytes = txt_checked_add_u64(bytes, 88) ?? return .None
+        bytes = txt_checked_add_u64(bytes, op.operator.len()) ?? return .None
+        let operand_bytes = txt_checked_mul_u64(op.operands.len(), 32) ?? return .None
+        bytes = txt_checked_add_u64(bytes, operand_bytes) ?? return .None
+        index = index + 1
+    }
+    let last = operations[operations.len() - 1].clone()
+    if !(last.operator == std.bytes.of_str("W") || last.operator == std.bytes.of_str("W*")) {
+        return .None
+    }
+    let headers = txt_checked_mul_u64(operations.len(), 88) ?? return .None
+    let b1 = txt_checked_add_u64(bytes, headers) ?? return .None
+    let b2 = txt_checked_mul_u64(b1, 2) ?? return .None
+    txt_checked_add_u64(b2, 1024)
+}
+
+fn frozenpath_edge_capacity(operations: [Operation]) -> Option<u64> {
+    let count: u64 = 0
+    for operation in operations {
+        let add: u64 = if operation.operator == std.bytes.of_str("re") {
+            4
+        } else if operation.operator == std.bytes.of_str("l") || operation.operator == std.bytes.of_str("h")
+            || operation.operator == std.bytes.of_str("c") || operation.operator == std.bytes.of_str("v")
+            || operation.operator == std.bytes.of_str("y") {
+            1
+        } else if operation.operator == std.bytes.of_str("m") || operation.operator == std.bytes.of_str("W") || operation.operator == std.bytes.of_str("W*") {
+            0
+        } else {
+            return .None
+        }
+        count = txt_checked_add_u64(count, add) ?? return .None
+    }
+    .Some(count)
+}
+
+pub fn frozenpath_normalization_work(operations: [Operation]) -> Option<u64> {
+    let a = txt_checked_mul_u64(operations.len(), 256) ?? return .None
+    let cap = frozenpath_edge_capacity(operations) ?? return .None
+    let b = txt_checked_mul_u64(cap, 256) ?? return .None
+    let c = txt_checked_add_u64(a, b) ?? return .None
+    txt_checked_add_u64(c, 1024)
+}
+
+/// Exact validation gates of FrozenPath::new (consecutive indices,
+/// invocation/origin/terminator match, fill-rule operator). The geometry
+/// preparation itself is not replicated in the stub.
+pub fn frozenpath_new(move operations: Vec<Operation>, matrix: Matrix, origin: SourceOrigin, even_odd: bool) -> Option<FrozenPath> {
+    let validated = frozenpath_retention_work(operations) ?? return .None
+    let _v = validated
+    let consecutive = true
+    if operations.len() >= 2 {
+        for i in 0..(operations.len() - 1) {
+            if operations[i].index + 1 != operations[i + 1].index {
+                consecutive = false
+            }
+        }
+    }
+    if !consecutive {
+        return .None
+    }
+    if operations.len() == 0 || origin.invocation == 0 {
+        return .None
+    }
+    let first = operations[0].clone()
+    if origin.first_operator != first.index {
+        return .None
+    }
+    let last = operations[operations.len() - 1].clone()
+    if last.index + 1 != origin.terminator {
+        return .None
+    }
+    let last_is_wstar = last.operator == std.bytes.of_str("W*")
+    if last_is_wstar != even_odd {
+        return .None
+    }
+    .Some(FrozenPath {
+        operations: operations,
+        matrix: matrix,
+        origin: origin,
+        even_odd: even_odd,
+    })
+}
+
+pub struct PathWitness {
+    pub source: FrozenPath,
+    /// Box of the parent chain: empty or one element.
+    pub parent: Vec<PathWitness>,
+    pub reason: str,
+    pub depth: u64,
+    pub total_edges: u64,
+    pub total_points: u64,
+}
+
+pub fn pathwitness_new(move source: FrozenPath, move parent: Option<PathWitness>, move reason: str, depth_limit: u64) -> Option<PathWitness> {
+    let parents: Vec<PathWitness> = []
+    let pdepth: u64 = 0
+    let ptedges: u64 = 0
+    let ptpoints: u64 = 0
+    let has_parent = false
+    match parent {
+        .Some(p) => {
+            pdepth = p.depth
+            ptedges = p.total_edges
+            ptpoints = p.total_points
+            parents.push(p)
+            has_parent = true
+        },
+        .None => {},
+    }
+    let witness_depth: u64 = 0
+    if has_parent {
+        if pdepth == 18446744073709551615 {
+            return .None
+        }
+        witness_depth = pdepth + 1
+    } else {
+        witness_depth = 1
+    }
+    if witness_depth > depth_limit {
+        return .None
+    }
+    // The exact edge accounting is the clipping worker's prepared geometry;
+    // the stub conservatively counts line edges as 2 points and cubic edges
+    // as 4, using operator counts of the frozen source.
+    let source_edges = frozenpath_edge_capacity(source.operations) ?? return .None
+    let total_edges = txt_checked_add_u64(source_edges, ptedges) ?? return .None
+    let source_points = txt_saturating_mul_u64(source_edges, 2)
+    let total_points = txt_checked_add_u64(source_points, ptpoints) ?? return .None
+    .Some(PathWitness {
+        source: source,
+        parent: parents,
+        reason: reason,
+        depth: witness_depth,
+        total_edges: total_edges,
+        total_points: total_points,
+    })
+}
+
+pub fn pathwitness_depth(node: PathWitness) -> u64 {
+    node.depth
+}
+
+pub fn pathwitness_reason(node: PathWitness) -> str {
+    node.reason.clone()
+}
+
+/// TRIVIAL STUB: the exact integer witness replay is the clipping worker's
+/// machinery. Always refuses with the witness reason (the most conservative
+/// non-erroneous answer) after charging nothing.
+/// Returns (status, updated used).
+pub fn pathwitness_glyph_status(node: PathWitness, glyph: TxtRect, crop: Option<TxtRect>, page: u32, used: u64, limit: u64) -> (GlyphPathClipStatus, u64) fails { PdfError } {
+    fail PdfError.UnsupportedContent
+}
+
+// ---------------------------------------------------------------------------
+// Orthogonal grid stubs: constructor validation exact, preparation trivially
+// refused (the grid oracle is the clipping worker's machinery).
+// ---------------------------------------------------------------------------
+
+pub fn pendingorthogonal_retention_work(n: u64) -> Option<u64> {
+    let a = txt_checked_mul_u64(n, 64) ?? return .None
+    txt_checked_add_u64(a, 512)
+}
+
+pub fn pendingorthogonal_new(move segments: Vec<PathSegment>, even_odd: bool, move reason: str, bounds: Option<TxtRect>, cache_id: u64) -> PendingOrthogonal {
+    PendingOrthogonal {
+        segments: segments,
+        even_odd: even_odd,
+        reason: reason,
+        bounds: bounds,
+        cache_id: cache_id,
+    }
+}
+
+pub fn pendingorthogonal_bounds(pending: PendingOrthogonal) -> Option<TxtRect> {
+    pending.bounds
+}
+
+pub fn pendingorthogonal_reason(pending: PendingOrthogonal) -> str {
+    pending.reason.clone()
+}
+
+pub fn orthogonalgrid_preparation_work(n: u64) -> Option<u64> {
+    let a = txt_checked_mul_u64(n, n) ?? return .None
+    let b = txt_checked_mul_u64(a, 128) ?? return .None
+    let c = txt_checked_mul_u64(n, 64) ?? return .None
+    let d = txt_checked_add_u64(b, c) ?? return .None
+    txt_checked_add_u64(d, 512)
+}
+
+pub struct PreparedOrthogonal {
+    pub segments: Vec<PathSegment>,
+}
+
+/// TRIVIAL STUB: always refuses preparation.
+pub fn orthogonalgrid_prepare(segments: [PathSegment]) -> Option<PreparedOrthogonal> {
+    .None
+}
+
+pub fn preparedorthogonal_finish_work(prepared: PreparedOrthogonal) -> Option<u64> {
+    .Some(128)
+}
+
+pub fn preparedorthogonal_finish(prepared: PreparedOrthogonal, even_odd: bool) -> Option<OrthogonalGrid> {
+    .None
+}
+
+pub fn orthogonalgrid_is_empty(grid: OrthogonalGrid) -> bool {
+    grid.filled.len() == 0
+}
+
+pub fn orthogonalgrid_bounds(grid: OrthogonalGrid) -> TxtRect {
+    TxtRect {
+        min: Vec2 { x: 0.0, y: 0.0 },
+        max: Vec2 { x: 0.0, y: 0.0 },
+    }
+}
+
+pub fn orthogonalgrid_work(grid: OrthogonalGrid) -> u64 {
+    txt_saturating_add_u64(txt_saturating_mul_u64(grid.filled.len(), 64), 128)
+}
+
+pub fn orthogonalgrid_glyph_status(grid: OrthogonalGrid, glyph: TxtRect, crop: TxtRect) -> GlyphPathClipStatus {
+    GlyphPathClipStatus.PartiallyOutside
+}
+
+pub fn orthogonalgrid_segment_is_visible(grid: OrthogonalGrid, segment: PathSegment, crop: TxtRect) -> bool {
+    false
+}
+
+// ---------------------------------------------------------------------------
+// ClipRegion methods (receiver-first). Exact for the rectangular family and
+// conservative structural composition elsewhere.
+// ---------------------------------------------------------------------------
+
+pub fn clipregion_bounds(cregion: ClipRegion) -> Option<TxtRect> {
+    match cregion.clone() {
+        ClipRegion.Empty => .None,
+        ClipRegion.Unbounded => .None,
+        ClipRegion.Unsupported(_) => .None,
+        ClipRegion.Rectangle(rect) => .Some(rect),
+        ClipRegion.UnsupportedBounded(_, rect) => .Some(rect),
+        ClipRegion.RectanglePair(parts) => .Some(clipping_hull(parts[0], parts[1])),
+        ClipRegion.RectangularCutout(clip) => .Some(clip.bounds),
+        ClipRegion.SeparatedCutout(clip) => .Some(clipping_hull(clip.rectangle, clip.corner.bounds)),
+        ClipRegion.PendingOrthogonal(pending, crop) => {
+            match crop {
+                .Some(c) => {
+                    match pending.bounds {
+                        .Some(pb) => .Some(clipping_intersection(pb, c)),
+                        .None => .None,
+                    }
+                },
+                .None => pending.bounds,
+            }
+        },
+        ClipRegion.Orthogonal(_, crop) => .Some(crop),
+        ClipRegion.Witness(_, crop, bounds) => {
+            let result = bounds
+            match crop {
+                .Some(c) => {
+                    match result {
+                        .Some(b) => .Some(clipping_intersection(b, c)),
+                        .None => .Some(c),
+                    }
+                },
+                .None => result,
+            }
+        },
+        ClipRegion.Polygon(clip) => .Some(clip.bounds),
+        ClipRegion.CurvedPolygon(clip) => .Some(clip.bounds),
+        ClipRegion.Convex(clip) => .Some(clip.bounds),
+    }
+}
+
+pub fn clipregion_intersect_unsupported(cregion: ClipRegion, move reason: str) -> ClipRegion {
+    match cregion.clone() {
+        ClipRegion.Empty => ClipRegion.Empty,
+        _ => ClipRegion.Unsupported(reason),
+    }
+}
+
+pub fn clipregion_intersect_unsupported_with_bounds(cregion: ClipRegion, move reason: str, bounds: Option<TxtRect>) -> ClipRegion {
+    match cregion.clone() {
+        ClipRegion.Empty => return ClipRegion.Empty,
+        _ => {},
+    }
+    let previous = clipregion_bounds(cregion)
+    let merged: Option<TxtRect> = match previous {
+        .Some(prev) => {
+            match bounds {
+                .Some(next) => {
+                    let inter = clipping_intersection(prev, next)
+                    if clipping_empty(inter) {
+                        return ClipRegion.Empty
+                    }
+                    .Some(inter)
+                },
+                .None => .Some(prev),
+            }
+        },
+        .None => {
+            match bounds {
+                .Some(next) => .Some(next),
+                .None => .None,
+            }
+        },
+    }
+    match merged {
+        .Some(rect) => ClipRegion.UnsupportedBounded(reason, rect),
+        .None => ClipRegion.Unsupported(reason),
+    }
+}
+
+pub fn clipregion_work(cregion: ClipRegion) -> u64 {
+    match cregion.clone() {
+        ClipRegion.Convex(clip) => txt_saturating_mul_u64(clip.quads.len(), 16),
+        ClipRegion.RectanglePair(_) => 32,
+        ClipRegion.RectangularCutout(_) => 64,
+        ClipRegion.Orthogonal(grid, _) => orthogonalgrid_work(grid),
+        ClipRegion.PendingOrthogonal(_, _) => 0,
+        ClipRegion.Witness(_, _, _) => 0,
+        ClipRegion.Polygon(clip) => polygonclip_work(clip),
+        ClipRegion.CurvedPolygon(clip) => curvedpolygonclip_work(clip),
+        ClipRegion.SeparatedCutout(_) => 192,
+        _ => 0,
+    }
+}
+
+pub fn clipregion_intersect_rectangle(cregion: ClipRegion, rectangle: TxtRect) -> ClipRegion {
+    if clipping_empty(rectangle) {
+        return ClipRegion.Empty
+    }
+    match cregion.clone() {
+        ClipRegion.Unbounded => ClipRegion.Rectangle(rectangle),
+        ClipRegion.Empty => ClipRegion.Empty,
+        ClipRegion.Unsupported(reason) => ClipRegion.Unsupported(reason),
+        ClipRegion.UnsupportedBounded(reason, bounds) => {
+            let inter = clipping_intersection(bounds, rectangle)
+            if clipping_empty(inter) {
+                ClipRegion.Empty
+            } else {
+                ClipRegion.UnsupportedBounded(reason, inter)
+            }
+        },
+        ClipRegion.Rectangle(current) => {
+            let inter = clipping_intersection(current, rectangle)
+            if clipping_empty(inter) {
+                ClipRegion.Empty
+            } else {
+                ClipRegion.Rectangle(inter)
+            }
+        },
+        ClipRegion.Polygon(clip) => {
+            clipregion_intersect_unsupported_with_bounds(ClipRegion.Polygon(clip.clone()), polygonclip_reason(clip), .Some(rectangle))
+        },
+        ClipRegion.CurvedPolygon(clip) => {
+            clipregion_intersect_unsupported_with_bounds(ClipRegion.CurvedPolygon(clip.clone()), curvedpolygonclip_reason(clip), .Some(rectangle))
+        },
+        ClipRegion.Convex(_) => clipregion_intersect_quad(cregion, quad_rectangle(rectangle)),
+        ClipRegion.RectanglePair(parts) => {
+            let mapped: Vec<TxtRect> = []
+            for part in parts {
+                mapped.push(clipping_intersection(part, rectangle))
+            }
+            clipping_rectangle_pair(move mapped)
+        },
+        ClipRegion.RectangularCutout(clip) => rectangularcutout_intersect_rectangle(clip, rectangle),
+        ClipRegion.SeparatedCutout(clip) => separatedcutout_intersect_rectangle(clip, rectangle),
+        ClipRegion.Witness(node, crop, bounds) => {
+            let new_crop = match crop {
+                .Some(old) => clipping_intersection(old, rectangle),
+                .None => rectangle,
+            }
+            if clipping_empty(new_crop) {
+                ClipRegion.Empty
+            } else {
+                let new_bounds: Option<TxtRect> = match bounds {
+                    .Some(b) => .Some(clipping_intersection(b, rectangle)),
+                    .None => .Some(new_crop),
+                }
+                ClipRegion.Witness(node, .Some(new_crop), new_bounds)
+            }
+        },
+        ClipRegion.PendingOrthogonal(pending, crop) => {
+            let new_crop = match crop {
+                .Some(old) => clipping_intersection(old, rectangle),
+                .None => rectangle,
+            }
+            if clipping_empty(new_crop) {
+                ClipRegion.Empty
+            } else {
+                ClipRegion.PendingOrthogonal(pending, .Some(new_crop))
+            }
+        },
+        ClipRegion.Orthogonal(grid, crop) => {
+            let new_crop = clipping_intersection(crop, rectangle)
+            if clipping_empty(new_crop) {
+                ClipRegion.Empty
+            } else {
+                ClipRegion.Orthogonal(grid, new_crop)
+            }
+        },
+    }
+}
+
+pub fn clipregion_intersect_rectangle_pair(cregion: ClipRegion, parts: Vec<TxtRect>) -> ClipRegion {
+    if clipping_empty(parts[0]) || clipping_empty(parts[1]) || !clipping_separated(parts[0], parts[1]) {
+        return clipregion_intersect_unsupported(cregion, "compound clipping rectangles are not strictly separated")
+    }
+    match cregion.clone() {
+        ClipRegion.Unbounded => ClipRegion.RectanglePair(parts.clone()),
+        ClipRegion.Rectangle(rectangle) => {
+            let mapped: Vec<TxtRect> = []
+            for part in parts {
+                mapped.push(clipping_intersection(part, rectangle))
+            }
+            clipping_rectangle_pair(move mapped)
+        },
+        ClipRegion.Empty => ClipRegion.Empty,
+        ClipRegion.Unsupported(reason) => ClipRegion.Unsupported(reason),
+        ClipRegion.UnsupportedBounded(reason, bounds) => ClipRegion.UnsupportedBounded(reason, bounds),
+        _ => clipregion_intersect_unsupported(cregion, "compound clipping composition is not certified"),
+    }
+}
+
+pub fn clipregion_intersect_rectangular_cutout(cregion: ClipRegion, clip: RectangularCutout) -> ClipRegion {
+    match cregion.clone() {
+        ClipRegion.Unbounded => ClipRegion.RectangularCutout(clip),
+        ClipRegion.Rectangle(rectangle) => rectangularcutout_intersect_rectangle(clip, rectangle),
+        ClipRegion.Empty => ClipRegion.Empty,
+        ClipRegion.Unsupported(reason) => ClipRegion.Unsupported(reason),
+        ClipRegion.UnsupportedBounded(reason, bounds) => ClipRegion.UnsupportedBounded(reason, bounds),
+        _ => clipregion_intersect_unsupported(cregion, "concave clipping composition is not certified"),
+    }
+}
+
+pub fn clipregion_intersect_separated_cutout(cregion: ClipRegion, clip: SeparatedCutout) -> ClipRegion {
+    match cregion.clone() {
+        ClipRegion.Unbounded => ClipRegion.SeparatedCutout(clip.clone()),
+        ClipRegion.Rectangle(rectangle) => separatedcutout_intersect_rectangle(clip, rectangle),
+        ClipRegion.Empty => ClipRegion.Empty,
+        ClipRegion.Unsupported(reason) => ClipRegion.Unsupported(reason),
+        _ => clipregion_intersect_unsupported(cregion, "separated corner composition is not certified"),
+    }
+}
+
+pub fn clipregion_intersect_quad(cregion: ClipRegion, move quad: Quad) -> ClipRegion {
+    let bounds = bounding_rect_of_points(quad.points)
+    match cregion.clone() {
+        ClipRegion.Empty => return ClipRegion.Empty,
+        ClipRegion.Unsupported(reason) => return ClipRegion.Unsupported(reason),
+        ClipRegion.UnsupportedBounded(reason, rb) => return ClipRegion.UnsupportedBounded(reason, rb),
+        ClipRegion.RectanglePair(_) => {},
+        ClipRegion.SeparatedCutout(_) => {},
+        ClipRegion.Polygon(_) => {},
+        ClipRegion.CurvedPolygon(_) => {},
+        ClipRegion.Orthogonal(_, _) => {},
+        ClipRegion.PendingOrthogonal(_, _) => {},
+        ClipRegion.Witness(_, _, _) => {},
+        ClipRegion.RectangularCutout(_) => {
+            return clipregion_intersect_unsupported(cregion, "convex intersection with concave clipping is not certified")
+        },
+        _ => {},
+    }
+    match cregion.clone() {
+        ClipRegion.RectanglePair(_) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        ClipRegion.SeparatedCutout(_) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        ClipRegion.Polygon(_) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        ClipRegion.CurvedPolygon(_) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        ClipRegion.Orthogonal(_, _) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        ClipRegion.PendingOrthogonal(_, _) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        ClipRegion.Witness(_, _, _) => return clipregion_intersect_unsupported(cregion, "convex intersection with compound clipping is not certified"),
+        _ => {},
+    }
+    let new_bounds = bounds
+    let quads: Vec<Quad> = []
+    match cregion.clone() {
+        ClipRegion.Unbounded => {},
+        ClipRegion.Rectangle(rectangle) => {
+            new_bounds = clipping_intersection(bounds, rectangle)
+            if clipping_empty(new_bounds) {
+                return ClipRegion.Empty
+            }
+            quads.push(quad_rectangle(rectangle))
+        },
+        ClipRegion.Convex(clip) => {
+            new_bounds = clipping_intersection(bounds, clip.bounds)
+            if clipping_empty(new_bounds) {
+                return ClipRegion.Empty
+            }
+            for q in clip.quads {
+                quads.push(q.clone())
+            }
+        },
+        _ => {},
+    }
+    quads.push(quad)
+    ClipRegion.Convex(ConvexClip { bounds: new_bounds, quads: quads })
+}
+
+fn bounding_rect_of_points(points: [Vec2]) -> TxtRect {
+    let min_x: f64 = std.f64.INFINITY
+    let min_y: f64 = std.f64.INFINITY
+    let max_x: f64 = std.f64.NEG_INFINITY
+    let max_y: f64 = std.f64.NEG_INFINITY
+    for point in points {
+        min_x = std.f64.min(min_x, point.x)
+        min_y = std.f64.min(min_y, point.y)
+        max_x = std.f64.max(max_x, point.x)
+        max_y = std.f64.max(max_y, point.y)
+    }
+    TxtRect {
+        min: Vec2 { x: min_x, y: min_y },
+        max: Vec2 { x: max_x, y: max_y },
+    }
+}
+
+pub fn clipregion_segment_is_visible(cregion: ClipRegion, segment: PathSegment) -> bool {
+    match cregion.clone() {
+        ClipRegion.Unbounded => true,
+        ClipRegion.Empty => false,
+        ClipRegion.Unsupported(_) => false,
+        ClipRegion.UnsupportedBounded(_, _) => false,
+        ClipRegion.Witness(_, _, _) => false,
+        ClipRegion.Polygon(_) => false,
+        ClipRegion.CurvedPolygon(_) => false,
+        ClipRegion.Rectangle(rect) => clipping_inside(segment.from, rect) && clipping_inside(segment.to, rect),
+        ClipRegion.RectanglePair(parts) => {
+            for rect in parts {
+                if clipping_inside(segment.from, rect) && clipping_inside(segment.to, rect) {
+                    return true
+                }
+            }
+            false
+        },
+        ClipRegion.RectangularCutout(clip) => rectangularcutout_segment_is_visible(clip, segment),
+        ClipRegion.SeparatedCutout(clip) => separatedcutout_segment_is_visible(clip, segment),
+        ClipRegion.Orthogonal(grid, crop) => orthogonalgrid_segment_is_visible(grid, segment, crop),
+        ClipRegion.PendingOrthogonal(_, _) => false,
+        ClipRegion.Convex(clip) => {
+            for point in [segment.from, segment.to] {
+                for quad in clip.quads {
+                    for i in 0..4 {
+                        let edge = quad_edge(quad, i)
+                        match clip_side(edge.0, edge.1, point) {
+                            .Some(v) => {
+                                if v == 0 - 1 {
+                                    return false
+                                }
+                            },
+                            .None => return false,
+                        }
+                    }
+                }
+            }
+            true
+        },
+    }
+}
+
+pub fn clipregion_downgrade_unaffordable_polygon(mut cregion: ClipRegion, remaining: u64) {
+    let work: u64 = 0
+    let bounds: Option<TxtRect> = .None
+    let reason: str = ""
+    let matched = false
+    match cregion.clone() {
+        ClipRegion.Polygon(clip) => {
+            reason = polygonclip_reason(clip)
+            bounds = .Some(polygonclip_bounds(clip))
+            work = polygonclip_work(clip)
+            matched = true
+        },
+        ClipRegion.CurvedPolygon(clip) => {
+            reason = curvedpolygonclip_reason(clip)
+            bounds = .Some(curvedpolygonclip_bounds(clip))
+            work = curvedpolygonclip_work(clip)
+            matched = true
+        },
+        _ => {},
+    }
+    if !matched {
+        return
+    }
+    if work > remaining {
+        match bounds {
+            .Some(b) => {
+                cregion = ClipRegion.UnsupportedBounded(reason, b)
+            },
+            .None => {},
+        }
+    }
+}
+
+pub fn clipregion_bounded_outside(cregion: ClipRegion, glyph: TxtRect) -> bool {
+    match cregion.clone() {
+        ClipRegion.UnsupportedBounded(_, bounds) => clipping_disjoint(glyph, bounds),
+        ClipRegion.Witness(_, _, bounds) => {
+            match bounds {
+                .Some(b) => clipping_disjoint(glyph, b),
+                .None => false,
+            }
+        },
+        ClipRegion.Polygon(clip) => clipping_disjoint(glyph, clip.bounds),
+        ClipRegion.CurvedPolygon(clip) => clipping_disjoint(glyph, clip.bounds),
+        ClipRegion.Empty => true,
+        _ => false,
+    }
+}
+
+pub fn clipregion_glyph_status(cregion: ClipRegion, glyph: TxtRect) -> GlyphPathClipStatus fails { PdfError } {
+    match cregion.clone() {
+        ClipRegion.Witness(node, _, _) => fail PdfError.UnsupportedContent,
+        ClipRegion.Unbounded => GlyphPathClipStatus.Unclipped,
+        ClipRegion.Empty => GlyphPathClipStatus.Outside,
+        ClipRegion.Rectangle(clip) => clipping_rectangle_status(glyph, clip),
+        ClipRegion.RectanglePair(parts) => {
+            let s0 = clipping_rectangle_status(glyph, parts[0])
+            let s1 = clipping_rectangle_status(glyph, parts[1])
+            let inside0 = match s0 { GlyphPathClipStatus.Inside => true, _ => false }
+            let inside1 = match s1 { GlyphPathClipStatus.Inside => true, _ => false }
+            let outside0 = match s0 { GlyphPathClipStatus.Outside => true, _ => false }
+            let outside1 = match s1 { GlyphPathClipStatus.Outside => true, _ => false }
+            if inside0 || inside1 {
+                GlyphPathClipStatus.Inside
+            } else if outside0 && outside1 {
+                GlyphPathClipStatus.Outside
+            } else {
+                GlyphPathClipStatus.PartiallyOutside
+            }
+        },
+        ClipRegion.Polygon(clip) => polygonclip_classify(clip, glyph),
+        ClipRegion.CurvedPolygon(clip) => curvedpolygonclip_classify(clip, glyph)?,
+        ClipRegion.Convex(clip) => convexclip_glyph_status(clip, glyph)?,
+        ClipRegion.RectangularCutout(clip) => rectangularcutout_glyph_status(clip, glyph)?,
+        ClipRegion.SeparatedCutout(clip) => separatedcutout_glyph_status(clip, glyph)?,
+        ClipRegion.Orthogonal(grid, crop) => orthogonalgrid_glyph_status(grid, glyph, crop),
+        ClipRegion.PendingOrthogonal(_, _) => fail PdfError.UnsupportedContent,
+        ClipRegion.Unsupported(_) => fail PdfError.UnsupportedContent,
+        ClipRegion.UnsupportedBounded(_, bounds) => {
+            if clipping_disjoint(glyph, bounds) {
+                GlyphPathClipStatus.Outside
+            } else {
+                fail PdfError.UnsupportedContent
+            }
+        },
+    }
+}
+
+// ===========================================================================
+// paint_bounds (exact port — pure outward interval arithmetic)
+// ===========================================================================
+
+@derive(Copy)
+pub struct PbInterval {
+    pub low: f64,
+    pub high: f64,
+}
+
+pub fn pb_interval_unknown() -> PbInterval {
+    PbInterval {
+        low: std.f64.NEG_INFINITY,
+        high: std.f64.INFINITY,
+    }
+}
+
+pub fn pb_interval_point(value: f64) -> PbInterval {
+    PbInterval { low: value, high: value }
+}
+
+pub fn pb_interval_finite(i: PbInterval) -> bool {
+    std.f64.is_finite(i.low) && std.f64.is_finite(i.high)
+}
+
+pub fn pb_interval_absolute_upper(i: PbInterval) -> f64 {
+    std.f64.max(std.f64.abs(i.low), std.f64.abs(i.high))
+}
+
+pub fn pb_interval_hull(a: PbInterval, b: PbInterval) -> PbInterval {
+    PbInterval {
+        low: std.f64.min(a.low, b.low),
+        high: std.f64.max(a.high, b.high),
+    }
+}
+
+pub fn pb_interval_add(a: PbInterval, b: PbInterval) -> PbInterval {
+    if !pb_interval_finite(a) || !pb_interval_finite(b) {
+        return pb_interval_unknown()
+    }
+    PbInterval {
+        low: std.f64.next_down(a.low + b.low),
+        high: std.f64.next_up(a.high + b.high),
+    }
+}
+
+pub fn pb_interval_mul(a: PbInterval, b: PbInterval) -> PbInterval {
+    if !pb_interval_finite(a) || !pb_interval_finite(b) {
+        return pb_interval_unknown()
+    }
+    let v0 = a.low * b.low
+    let v1 = a.low * b.high
+    let v2 = a.high * b.low
+    let v3 = a.high * b.high
+    if !std.f64.is_finite(v0) || !std.f64.is_finite(v1) || !std.f64.is_finite(v2) || !std.f64.is_finite(v3) {
+        return pb_interval_unknown()
+    }
+    PbInterval {
+        low: std.f64.next_down(std.f64.min(std.f64.min(std.f64.min(v0, v1), v2), v3)),
+        high: std.f64.next_up(std.f64.max(std.f64.max(std.f64.max(v0, v1), v2), v3)),
+    }
+}
+
+/// Six interval coefficients mirroring Matrix a..f.
+@derive(Copy)
+pub struct MatrixBounds {
+    pub a: PbInterval,
+    pub b: PbInterval,
+    pub c: PbInterval,
+    pub d: PbInterval,
+    pub e: PbInterval,
+    pub f: PbInterval,
+}
+
+pub fn matrixbounds_from(matrix: Matrix) -> MatrixBounds {
+    MatrixBounds {
+        a: pb_interval_point(matrix.a),
+        b: pb_interval_point(matrix.b),
+        c: pb_interval_point(matrix.c),
+        d: pb_interval_point(matrix.d),
+        e: pb_interval_point(matrix.e),
+        f: pb_interval_point(matrix.f),
+    }
+}
+
+pub fn matrixbounds_then(mb: MatrixBounds, other: MatrixBounds) -> MatrixBounds {
+    let a = mb.a
+    let b = mb.b
+    let c = mb.c
+    let d = mb.d
+    let e = mb.e
+    let f = mb.f
+    let oa = other.a
+    let ob = other.b
+    let oc = other.c
+    let od = other.d
+    let oe = other.e
+    let of = other.f
+    MatrixBounds {
+        a: pb_interval_add(pb_interval_mul(a, oa), pb_interval_mul(c, ob)),
+        b: pb_interval_add(pb_interval_mul(b, oa), pb_interval_mul(d, ob)),
+        c: pb_interval_add(pb_interval_mul(a, oc), pb_interval_mul(c, od)),
+        d: pb_interval_add(pb_interval_mul(b, oc), pb_interval_mul(d, od)),
+        e: pb_interval_add(pb_interval_add(pb_interval_mul(a, oe), pb_interval_mul(c, of)), e),
+        f: pb_interval_add(pb_interval_add(pb_interval_mul(b, oe), pb_interval_mul(d, of)), f),
+    }
+}
+
+pub fn matrixbounds_transform(mb: MatrixBounds, x: PbInterval, y: PbInterval) -> Option<TxtRect> {
+    let x_bound = pb_interval_add(pb_interval_add(pb_interval_mul(mb.a, x), pb_interval_mul(mb.c, y)), mb.e)
+    let y_bound = pb_interval_add(pb_interval_add(pb_interval_mul(mb.b, x), pb_interval_mul(mb.d, y)), mb.f)
+    if pb_interval_finite(x_bound) && pb_interval_finite(y_bound) {
+        .Some(TxtRect {
+            min: Vec2 { x: x_bound.low, y: y_bound.low },
+            max: Vec2 { x: x_bound.high, y: y_bound.high },
+        })
+    } else {
+        .None
+    }
+}
+
+@derive(Copy)
+pub struct Bounds {
+    pub rectangle: Option<TxtRect>,
+    pub unknown: bool,
+}
+
+pub fn bounds_default() -> Bounds {
+    Bounds { rectangle: .None, unknown: false }
+}
+
+pub fn bounds_rectangle(b: Bounds) -> Option<TxtRect> {
+    if b.unknown {
+        .None
+    } else {
+        b.rectangle
+    }
+}
+
+pub fn bounds_include(mut b: Bounds, rectangle: Option<TxtRect>) {
+    if rectangle is .Some(rect) {
+        match b.rectangle {
+            .Some(current) => {
+                b.rectangle = .Some(TxtRect {
+                    min: Vec2 {
+                        x: std.f64.min(current.min.x, rect.min.x),
+                        y: std.f64.min(current.min.y, rect.min.y),
+                    },
+                    max: Vec2 {
+                        x: std.f64.max(current.max.x, rect.max.x),
+                        y: std.f64.max(current.max.y, rect.max.y),
+                    },
+                })
+            },
+            .None => {
+                b.rectangle = .Some(rect)
+            },
+        }
+    } else {
+        b.unknown = true
+    }
+}
+
+pub fn paintbounds_point_bounds(frame: PageGeometry, ctm: MatrixBounds, x: f64, y: f64) -> Option<TxtRect> {
+    matrixbounds_transform(matrixbounds_then(matrixbounds_from(frame.transform), ctm), pb_interval_point(x), pb_interval_point(y))
+}
+
+pub fn paintbounds_rectangle_bounds(frame: PageGeometry, ctm: MatrixBounds, x: f64, y: f64, width: f64, height: f64) -> Option<TxtRect> {
+    let xi = pb_interval_hull(pb_interval_point(x), pb_interval_add(pb_interval_point(x), pb_interval_point(width)))
+    let yi = pb_interval_hull(pb_interval_point(y), pb_interval_add(pb_interval_point(y), pb_interval_point(height)))
+    matrixbounds_transform(matrixbounds_then(matrixbounds_from(frame.transform), ctm), xi, yi)
+}
+
+pub fn paintbounds_image_paint_bounds(frame: PageGeometry, state: InterpreterState) -> Option<TxtRect> {
+    paintbounds_rectangle_bounds(frame, state.graphics.paint_ctm, 0.0, 0.0, 1.0, 1.0)
+}
+
+/// `bbox` must contain exactly four finite values x0, y0, x1, y1.
+pub fn paintbounds_form_paint_bounds(frame: PageGeometry, ctm: MatrixBounds, bbox: [f64]) -> Option<TxtRect> {
+    if bbox.len() != 4 {
+        return .None
+    }
+    let x0 = bbox[0]
+    let y0 = bbox[1]
+    let x1 = bbox[2]
+    let y1 = bbox[3]
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(x1) || !std.f64.is_finite(y1) || x0 >= x1 || y0 >= y1 {
+        return .None
+    }
+    matrixbounds_transform(
+        matrixbounds_then(matrixbounds_from(frame.transform), ctm),
+        pb_interval_hull(pb_interval_point(x0), pb_interval_point(x1)),
+        pb_interval_hull(pb_interval_point(y0), pb_interval_point(y1)),
+    )
+}
+
+pub fn paintbounds_path_paint_bounds(frame: PageGeometry, state: InterpreterState, stroke: bool) -> Option<TxtRect> {
+    let path = state.current_path.clone()
+    if path.paint_bounds.unknown || path.drawn_subpaths == 0 {
+        return .None
+    }
+    if path.has_unsupported_segments && state.graphics.form_paint_bounds.is_some() {
+        return .None
+    }
+    let bounds = bounds_rectangle(path.paint_bounds) ?? return .None
+    if !stroke {
+        return .Some(bounds)
+    }
+    if state.graphics.line_width <= 0.0 || state.graphics.stroke_adjustment {
+        return .None
+    }
+    let combined = matrixbounds_then(matrixbounds_from(frame.transform), state.graphics.paint_ctm)
+    let x = pb_interval_add(pb_interval_point(pb_interval_absolute_upper(combined.a)), pb_interval_point(pb_interval_absolute_upper(combined.c)))
+    let y = pb_interval_add(pb_interval_point(pb_interval_absolute_upper(combined.b)), pb_interval_point(pb_interval_absolute_upper(combined.d)))
+    let join = if path.segments.len() == 1 && !path.has_unsupported_segments {
+        1.0
+    } else {
+        state.graphics.miter_limit
+    }
+    let radius = pb_interval_mul(
+        pb_interval_mul(pb_interval_point(state.graphics.line_width), pb_interval_point(join)),
+        pb_interval_point(std.f64.max(x.high, y.high)),
+    )
+    if !pb_interval_finite(radius) {
+        return .None
+    }
+    let xb = pb_interval_add(
+        PbInterval { low: bounds.min.x, high: bounds.max.x },
+        PbInterval { low: 0.0 - radius.high, high: radius.high },
+    )
+    let yb = pb_interval_add(
+        PbInterval { low: bounds.min.y, high: bounds.max.y },
+        PbInterval { low: 0.0 - radius.high, high: radius.high },
+    )
+    if pb_interval_finite(xb) && pb_interval_finite(yb) {
+        .Some(TxtRect {
+            min: Vec2 { x: xb.low, y: yb.low },
+            max: Vec2 { x: xb.high, y: yb.high },
+        })
+    } else {
+        .None
+    }
+}
+
+/// ClipRegion::glyph_status_unsupported_reason — the reason a glyph_status
+/// classification was unsupported. Stub: the witness/unsupported reasons
+/// where present, else empty.
+pub fn clipregion_glyph_status_unsupported_reason(cregion: ClipRegion) -> str {
+    match cregion {
+        ClipRegion.Unsupported(reason) => reason.clone(),
+        ClipRegion.UnsupportedBounded(reason, _) => reason.clone(),
+        ClipRegion.PendingOrthogonal(p, _) => p.reason.clone(),
+        ClipRegion.Witness(node, _, _) => pathwitness_reason(node),
+        ClipRegion.Polygon(p) => polygonclip_reason(p),
+        ClipRegion.CurvedPolygon(p) => curvedpolygonclip_reason(p),
+        _ => "",
+    }
+}
