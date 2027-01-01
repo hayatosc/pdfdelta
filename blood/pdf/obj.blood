@@ -878,7 +878,7 @@ pub fn parse_xref_table(mut c: Cursor) -> Xref fails { PdfError } {
                 break
             }
             let (offset, generation, is_normal) = line
-            if is_normal && generation <= 65535 && start_id + index <= 4294967295 {
+            if is_normal && generation <= 65535 && index <= 4294967295 && start_id <= 4294967295 - index {
                 xref_insert(mut xref, (start_id + index).to_u32(), XrefEntry.Normal(offset.to_u32(), generation.to_u16()))
             }
             index += 1
