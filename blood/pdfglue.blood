@@ -144,7 +144,7 @@ pub fn glue_near_text_demand(operations: [Operation], used: u64, limit: u64) -> 
 /// Adapter: the interpreter collects the two rectangles in a Vec; the clip
 /// engine takes them as separate arguments (mirroring Rust `[Rect; 2]`).
 pub fn glue_clipregion_intersect_rectangle_pair(cregion: ClipRegion, parts: Vec<Rect>) -> ClipRegion {
-    clipregion_intersect_rectangle_pair(cregion, parts[0].clone(), parts[1].clone())
+    clipregion_intersect_rectangle_pair(cregion, parts[0], parts[1])
 }
 
 /// ClipRegion::glyph_status_unsupported_reason — the reason a glyph_status

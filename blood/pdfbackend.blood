@@ -229,7 +229,6 @@ fn effective_version(pdf: ParsedPdfDoc, header: PdfVersionInfo) -> PdfVersionInf
                 .Some(v) => {
                     match v {
                         PdfObj.Name(name) => {
-                            let dot = name.len()
                             let idx: Option<u64> = .None
                             for i in 0..name.len() {
                                 if name[i] == 46 {

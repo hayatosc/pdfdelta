@@ -250,7 +250,7 @@ pub fn type3_font_identity_source(pdf: ParsedPdfDoc, char_procs: PdfDictPairs, m
     }
     .Some(Type3FontIdentityBinding {
         source: FontIdentitySource {
-            kind: FontIdentitySourceKind.Type3(sources, resources.clone(), max_indirections),
+            kind: FontIdentitySourceKind.Type3(sources, resources, max_indirections),
         },
         glyph_ids_by_name: glyph_ids,
     })
