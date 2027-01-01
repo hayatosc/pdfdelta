@@ -30,8 +30,43 @@ pub struct VerticalGlyphMetrics {
     pub origin_y_1000_em: f64,
 }
 
+pub type GlyphCodeLen = u8 where self <= 4
+
+@derive(Copy, std.Eq)
+pub struct RawGlyphCode {
+    pub bytes: [u8; 4],
+    pub len: GlyphCodeLen,
+}
+
+pub fn raw_glyph_code_empty() -> RawGlyphCode {
+    RawGlyphCode { bytes: [0; 4], len: GlyphCodeLen(0) }
+}
+
+pub fn raw_glyph_code_new(bytes: [u8]) -> RawGlyphCode fails { PdfError } ensures { r => r.len.to_u64() == bytes.len() } {
+    if bytes.len() > 4 {
+        fail PdfError.UnresolvedContent
+    }
+    let stored: [u8; 4] = [0; 4]
+    for i in 0..bytes.len() {
+        stored[i] = bytes[i]
+    }
+    RawGlyphCode { bytes: stored, len: GlyphCodeLen(bytes.len().to_u8()) }
+}
+
+pub fn raw_glyph_code_eq_slice(code: RawGlyphCode, bytes: [u8]) -> bool {
+    if code.len.to_u64() != bytes.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        if code.bytes[i] != bytes[i] {
+            return false
+        }
+    }
+    true
+}
+
 pub struct DecodedGlyph {
-    pub raw_code: Vec<u8>,
+    pub raw_code: RawGlyphCode,
     pub mapping: UnicodeMapping,
     pub glyph_id: u16,
     pub identity: Option<Vec<u8>>,
@@ -764,4 +799,19 @@ pub fn load_to_unicode_with_width(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, m
             }
         },
     }
+}
+
+@budget(max_heap_allocs: 0)
+priv fn raw_glyph_code_four_zero_alloc() -> RawGlyphCode fails { PdfError } {
+    raw_glyph_code_new([1, 2, 3, 4])?
+}
+
+test "raw glyph code enforces its refined length without heap allocation" {
+    let code = raw_glyph_code_four_zero_alloc()?
+    assert code.len == 4
+    for i in 0..4 {
+        assert code.bytes[i] == (i + 1).to_u8()
+    }
+    assert raw_glyph_code_empty().len == 0
+    assert (try raw_glyph_code_new([1, 2, 3, 4, 5])).err().is_some()
 }

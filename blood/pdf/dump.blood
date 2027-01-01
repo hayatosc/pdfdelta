@@ -14,6 +14,24 @@ fn push_hex(mut out: str, bytes: [u8]) {
     }
 }
 
+
+
+fn push_hex_raw(mut out: str, code: RawGlyphCode) {
+    for i in 0..code.len.to_u64() {
+        let b = code.bytes[i]
+        std.text.push_byte(mut out, HEX_DIGITS[(b / 16).to_u64()])
+        std.text.push_byte(mut out, HEX_DIGITS[(b % 16).to_u64()])
+    }
+}
+
+fn push_hex_str(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        std.text.push_byte(mut out, HEX_DIGITS[(b / 16).to_u64()])
+        std.text.push_byte(mut out, HEX_DIGITS[(b % 16).to_u64()])
+    }
+}
+
 fn push_hex_u64(mut out: str, v: u64, width: u64) {
     let i: u64 = 0
     while i < width {
@@ -131,7 +149,8 @@ const GLYPHS_HEADER: str = "#pdfdelta-glyphs-v1"
 /// Canonical glyph/vector-line inventory of one extracted document,
 /// byte-identical to the Rust `pdfbench flow-glyph-dump` oracle.
 pub fn dump_glyphs(document: GlyphDocument) -> str {
-    let out = GLYPHS_HEADER
+    let out = std.text.with_capacity(document.items.len() * 112 + document.vector_lines.len() * 120 + 32)
+    std.text.push(mut out, GLYPHS_HEADER)
     std.text.push(mut out, "\n")
     for glyph in document.items {
         std.text.push(mut out, "glyph\t")
@@ -167,18 +186,12 @@ pub fn dump_glyphs(document: GlyphDocument) -> str {
         std.text.push(mut out, "\t")
         std.text.push_u64(mut out, glyph.render_order.to_u64())
         std.text.push(mut out, "\t")
-        push_hex(mut out, glyph.raw_code)
+        push_hex_raw(mut out, glyph.raw_code)
         std.text.push(mut out, "\t")
         match glyph.text {
             DecodedText.Mapped(text) => {
                 std.text.push(mut out, "M")
-                let hb: Vec<u8> = []
-                let bi: u64 = 0
-                while bi < text.len() {
-                    hb.push(text.byte(bi))
-                    bi = bi + 1
-                }
-                push_hex(mut out, hb)
+                push_hex_str(mut out, text)
             },
             DecodedText.Unmapped(font_hash, glyph_id) => {
                 std.text.push(mut out, "U")
@@ -193,15 +206,15 @@ pub fn dump_glyphs(document: GlyphDocument) -> str {
         std.text.push(mut out, "vline\t")
         std.text.push_u64(mut out, line.page.to_u64())
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(line.from.x))
+        push_f64_display(mut out, line.from.x)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(line.from.y))
+        push_f64_display(mut out, line.from.y)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(line.to.x))
+        push_f64_display(mut out, line.to.x)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(line.to.y))
+        push_f64_display(mut out, line.to.y)
         std.text.push(mut out, "\t")
-        std.text.push(mut out, fmt_f64_display(line.width))
+        push_f64_display(mut out, line.width)
         std.text.push(mut out, "\t")
         std.text.push_u64(mut out, line.render_order.to_u64())
         std.text.push(mut out, "\n")
@@ -215,7 +228,12 @@ const TOKENS_HEADER: str = "#pdfdelta-tokens-v1"
 /// Canonical token stream of one extracted document, byte-identical to the
 /// Rust `pdfbench flow-tsv-dump` oracle.
 pub fn dump_tokens(stream: TokenStream) -> str {
-    let out = TOKENS_HEADER
+    let text_bytes: u64 = 0
+    for token in stream.tokens {
+        text_bytes += token.text.len()
+    }
+    let out = std.text.with_capacity(text_bytes + stream.tokens.len() * 72 + 32)
+    std.text.push(mut out, TOKENS_HEADER)
     std.text.push(mut out, "\n")
     for token in stream.tokens {
         std.text.push(mut out, token.text)
@@ -230,13 +248,13 @@ pub fn dump_tokens(stream: TokenStream) -> str {
         match token.bounds {
             .Some(bounds) => {
                 std.text.push(mut out, "\t")
-                std.text.push(mut out, fmt_f64_display(bounds.x0))
+                push_f64_display(mut out, bounds.x0)
                 std.text.push(mut out, "\t")
-                std.text.push(mut out, fmt_f64_display(bounds.y0))
+                push_f64_display(mut out, bounds.y0)
                 std.text.push(mut out, "\t")
-                std.text.push(mut out, fmt_f64_display(bounds.x1))
+                push_f64_display(mut out, bounds.x1)
                 std.text.push(mut out, "\t")
-                std.text.push(mut out, fmt_f64_display(bounds.y1))
+                push_f64_display(mut out, bounds.y1)
             },
             .None => std.text.push(mut out, "\t\t\t\t"),
         }

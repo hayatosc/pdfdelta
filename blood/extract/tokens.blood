@@ -686,6 +686,22 @@ priv fn unmapped_token_text(font_hash: [u8], glyph_id: u16) -> str {
 /// path ever reads displacements, so the difference against
 /// `Document::filtered_displacements` is unobservable (documented deviation).
 pub fn visible_document(move document: GlyphDocument) -> GlyphDocument {
+    let has_hidden = false
+    for glyph in document.items {
+        if !glyph_is_comparison_visible(glyph) {
+            has_hidden = true
+            break
+        }
+    }
+    if !has_hidden {
+        return GlyphDocument {
+            items: document.items,
+            vector_lines: document.vector_lines,
+            marked_content: [],
+            displacements: [],
+            non_text_paint_bounds: [],
+        }
+    }
     let kept: Vec<Glyph> = Vec.with_capacity(document.items.len())
     for glyph in move document.items {
         if glyph_is_comparison_visible(glyph) {
@@ -705,7 +721,7 @@ priv fn clone_glyph(g: Glyph) -> Glyph {
     Glyph {
         id: g.id,
         text: clone_decoded_text(g.text),
-        raw_code: g.raw_code.clone(),
+        raw_code: g.raw_code,
         page: g.page,
         bbox: g.bbox,
         baseline: g.baseline,
@@ -2454,7 +2470,7 @@ priv fn fixture_glyph(id: u64, text: str, page: u32, x: f64, y: f64, width: f64,
     Glyph {
         id,
         text: DecodedText.Mapped(text.clone()),
-        raw_code: [],
+        raw_code: pdfdelta.raw_glyph_code_empty(),
         page,
         bbox: Rect {
             min: Vec2 { x, y },
@@ -3046,7 +3062,7 @@ priv fn oracle_gen_glyph(id: u64, decoded: DecodedText, page: u32, x: f64, y: f6
     Glyph {
         id,
         text: decoded.clone(),
-        raw_code: [],
+        raw_code: pdfdelta.raw_glyph_code_empty(),
         page,
         bbox: Rect {
             min: Vec2 { x, y },

@@ -147,6 +147,11 @@ pub fn push_f64_display(mut out: str, x: f64) {
         }
         return
     }
+    let magnitude = std.f64.abs(x)
+    if magnitude == 0.0 || (magnitude >= 0.0001 && magnitude < 10000000000000000.0) {
+        std.text.push_f64_shortest_compact(mut out, x)
+        return
+    }
     let sci = ""
     std.text.push_f64_shortest_compact(mut sci, x)
     let sci_bytes = std.bytes.of_str(sci)

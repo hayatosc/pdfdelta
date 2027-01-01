@@ -5324,8 +5324,8 @@ pub fn token_displacements(
                                             let glyph2 = document.items[gi]
                                             if entry.glyph == glyph2.id
                                                 && entry.page == glyph2.page
-                                                && std.slice.eq(entry.raw_code, glyph2.raw_code)
-                                                && entry.raw_code.len() != 0
+                                                && entry.raw_code == glyph2.raw_code
+                                                && entry.raw_code.len != 0
                                                 && (block.pages.len() == 0 || block.pages.contains(entry.page)) {
                                                 evidence = .Some(index)
                                             }

@@ -156,15 +156,27 @@ pub fn render_diff(d: Diff) -> str {
 }
 
 fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
-    let bytes = std.bytes.Bytes.new()
-    std.bytes.Bytes.push_str(mut bytes, s)
-    let _done = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.Bytes.view_of(bytes))?
+    let _done = std.sys.Stdio.write_out_or_broken_pipe(s)?
 }
 
-fn write_stderr(s: str) needs { std.os.Libc } {
-    let bytes = std.bytes.Bytes.new()
-    std.bytes.Bytes.push_str(mut bytes, s)
-    std.os.write_stderr(std.bytes.Bytes.view_of(bytes))
+fn write_stderr(s: str) needs { std.sys.Stdio } {
+    let _ok = (try std.sys.Stdio.write_err_bytes(s)).is_ok()
+}
+
+fn cli_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    let more = true
+    while more {
+        match std.sys.Env.arg(i) {
+            .Some(arg) => {
+                args.push(arg)
+                i += 1
+            },
+            .None => more = false,
+        }
+    }
+    args
 }
 
 fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
@@ -176,7 +188,7 @@ fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoErr
 fn flow_extract_tokens(move data: Vec<u8>) -> Vec<Token> fails { PdfError } {
     let doc = load_document(data)?
     let pdf = backend_build(move doc, move parse_limits_default())?
-    let outcome = extract_outcome(move pdf, move extraction_limits_default())?
+    let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
     if outcome.issues.len() > 0 {
         fail PdfError.UnresolvedContent
     }
@@ -184,8 +196,8 @@ fn flow_extract_tokens(move data: Vec<u8>) -> Vec<Token> fails { PdfError } {
     stream.tokens
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
-    let args = std.os.args()
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = cli_args()
     if args.len() == 2 && args[0] == "inflate" {
         // Validation harness: inflate one zlib stream and write raw bytes.
         return try {
@@ -287,7 +299,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
             let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
             let pdf = backend_build(move doc, move parse_limits_default())?
-            let outcome = extract_outcome(move pdf, move extraction_limits_default())?
+            let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
                 write_stderr("error: extraction is incomplete\n")
                 2
@@ -315,7 +327,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
             let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
             let pdf = backend_build(move doc, move parse_limits_default())?
-            let outcome = extract_outcome(move pdf, move extraction_limits_default())?
+            let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
                 write_stderr("error: extraction is incomplete\n")
                 2

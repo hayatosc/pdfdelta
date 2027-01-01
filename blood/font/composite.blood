@@ -1997,8 +1997,8 @@ pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyph
         if glyphs.len() >= max_output_glyphs {
             fail PdfError.LimitGlyphs
         }
-        let (width, glyph_id, notdef) = composite_encoding_next_code(dec.encoding, input[position..input.len()].to_vec())?
-        let source = input[position..position + width].to_vec()
+        let (width, glyph_id, notdef) = composite_encoding_next_code(dec.encoding, input[position..input.len()])?
+        let source = input[position..position + width]
         position = position + width
         match dec.collection_max_cid {
             .Some(maximum) => {
@@ -2073,7 +2073,7 @@ pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyph
             .None => .None,
         }
         glyphs.push(DecodedGlyph {
-            raw_code: source,
+            raw_code: raw_glyph_code_new(source)?,
             mapping: mapping,
             glyph_id: placeholder_id,
             identity: identity,
@@ -2260,7 +2260,7 @@ test "composite decodes unijis utf16 through cids with raw surrogate codes" {
     assert glyphs[2].width_1000_em == 980.0
     ctest_expect_mapped(glyphs[0].mapping, "A")
     ctest_expect_mapped(glyphs[1].mapping, "富")
-    assert glyphs[2].raw_code == [216u8, 132, 223, 80].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[2].raw_code, [216u8, 132, 223, 80])
     ctest_expect_mapped(glyphs[2].mapping, "\u{31350}")
 }
 
@@ -2270,7 +2270,7 @@ test "composite unijis preserves canonical unicode sequences and notdef evidence
     let glyphs = composite_decode(loaded.decoder, [130, 166, 0, 0, 0, 92], 3, 100)?
     ctest_expect_mapped(glyphs[0].mapping, "芦\u{e0100}")
     assert glyphs[0].glyph_id == 1142
-    assert glyphs[1].raw_code == [0u8, 0].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[1].raw_code, [0u8, 0])
     assert glyphs[1].glyph_id == 1
     ctest_expect_unmapped(glyphs[1].mapping)
     assert glyphs[2].glyph_id == 97
@@ -2623,7 +2623,7 @@ test "composite decodes identity h codes with cid widths and metrics" {
     assert composite_ascent_1000_em(loaded.decoder) == 880.0
     assert composite_descent_1000_em(loaded.decoder) == 0.0 - 120.0
     assert glyphs.len() == 6
-    assert glyphs[0].raw_code == [0u8, 1].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[0].raw_code, [0u8, 1])
     assert glyphs[0].glyph_id == 1
     ctest_expect_mapped(glyphs[0].mapping, "A")
     assert glyphs[0].width_1000_em == 500.0
@@ -2658,7 +2658,7 @@ test "composite decodes bounded one byte identity cmap streams" {
     let glyphs = composite_decode(loaded.decoder, [1, 2, 6], 3, 18446744073709551615)?
     assert loaded.decoded_font_bytes == encoding_len + ctest_to_unicode().len()
     assert composite_writing_mode(loaded.decoder) is WritingMode.Horizontal
-    assert glyphs[0].raw_code == [1u8].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[0].raw_code, [1u8])
     assert glyphs[0].glyph_id == 1
     ctest_expect_mapped(glyphs[0].mapping, "A")
     ctest_expect_mapped(glyphs[1].mapping, "B")
@@ -2691,12 +2691,12 @@ test "composite identity encodings use fixed width for sparse and explicit unmap
         dict_set(mut font, std.bytes.of_str("Encoding"), PdfObj.Name(encoding.clone()))
         let loaded = ctest_load(pdf, font, ctest_limits())?
         let glyphs = composite_decode(loaded.decoder, [0, 1, 0, 2, 0, 3], 3, 18446744073709551615)?
-        assert glyphs[0].raw_code == [0u8, 1].to_vec()
+        assert raw_glyph_code_eq_slice(glyphs[0].raw_code, [0u8, 1])
         ctest_expect_mapped(glyphs[0].mapping, "A")
-        assert glyphs[1].raw_code == [0u8, 2].to_vec()
+        assert raw_glyph_code_eq_slice(glyphs[1].raw_code, [0u8, 2])
         assert glyphs[1].glyph_id == 2
         ctest_expect_unmapped(glyphs[1].mapping)
-        assert glyphs[2].raw_code == [0u8, 3].to_vec()
+        assert raw_glyph_code_eq_slice(glyphs[2].raw_code, [0u8, 3])
         assert glyphs[2].glyph_id == 3
         ctest_expect_unmapped(glyphs[2].mapping)
     }
@@ -2735,7 +2735,7 @@ test "composite defaults cid width and allows missing to unicode" {
     assert loaded2.identity_source is .None
     assert loaded2.decoded_font_bytes == 0
     assert composite_cmap_entry_count(loaded2.decoder) == 0
-    assert glyphs[0].raw_code == [18u8, 52].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[0].raw_code, [18u8, 52])
     assert glyphs[0].glyph_id == 4660
     ctest_expect_unmapped(glyphs[0].mapping)
 }
@@ -2759,10 +2759,10 @@ test "composite allows missing to unicode with stable descendant identity" {
     assert loaded.identity_source is .Some(_)
     assert loaded.decoded_font_bytes == 0
     assert composite_cmap_entry_count(loaded.decoder) == 0
-    assert glyphs[0].raw_code == [18u8, 52].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[0].raw_code, [18u8, 52])
     assert glyphs[0].glyph_id == 4660
     ctest_expect_unmapped(glyphs[0].mapping)
-    assert glyphs[1].raw_code == [171u8, 205].to_vec()
+    assert raw_glyph_code_eq_slice(glyphs[1].raw_code, [171u8, 205])
     assert glyphs[1].glyph_id == 43981
     ctest_expect_unmapped(glyphs[1].mapping)
 }

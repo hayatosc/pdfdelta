@@ -1890,7 +1890,15 @@ fn extraction_sync_budgets(mut ext: Extraction, parser: ContentParser) {
 // ---------------------------------------------------------------------------
 
 fn op_eq(op: [u8], text: str) -> bool {
-    op == std.bytes.of_str(text)
+    if op.len() != text.len() {
+        return false
+    }
+    for i in 0..op.len() {
+        if op[i] != text.byte(i) {
+            return false
+        }
+    }
+    true
 }
 
 fn op_in(op: [u8], names: Vec<str>) -> bool {
@@ -3505,9 +3513,9 @@ fn extraction_emit_glyph(
     let glyph_id = glyph.glyph_id
     let is_vertical = glyph.vertical.is_some()
     let text: DecodedText = DecodedText.Unmapped([], 0)
-    match glyph.mapping {
+    match move glyph.mapping {
         UnicodeMapping.Mapped(mapped) => {
-            text = DecodedText.Mapped(mapped.clone())
+            text = DecodedText.Mapped(mapped)
         },
         UnicodeMapping.Unmapped => {
             let identity_hash: Vec<u8> = []
@@ -3651,12 +3659,12 @@ fn extraction_emit_glyph(
         }
     }
     let render_order = extraction_allocate_render_order(mut ext)?
-    let is_word_space = glyph.raw_code == std.bytes.of_str(" ")
+    let is_word_space = glyph.raw_code.len == 1 && glyph.raw_code.bytes[0] == 32
     let crop_status = glyph_crop_status(bbox, page_geometry.crop_bounds)
     ext.glyphs.push(Glyph {
         id: id,
         text: text,
-        raw_code: glyph.raw_code.clone(),
+        raw_code: glyph.raw_code,
         page: page,
         bbox: .{ min: bbox.min, max: bbox.max },
         baseline: Vec2 { x: baseline.0, y: baseline.1 },
@@ -5102,6 +5110,21 @@ pub struct ExtractionOptions {
     pub retain_marked_content: bool,
 }
 
+
+fn extraction_reserve_next_page(mut ext: Extraction, completed_pages: u64, total_pages: u64) {
+    if completed_pages == 0 {
+        return
+    }
+    let average_glyphs = (ext.glyphs.len() + completed_pages - 1) / completed_pages
+    let estimated_total = average_glyphs * total_pages
+    if estimated_total > ext.glyphs.len() && ext.glyphs.cap() < estimated_total {
+        ext.glyphs.reserve(estimated_total - ext.glyphs.len())
+    }
+    if ext.retain_displacements && estimated_total > ext.displacements.len() && ext.displacements.cap() < estimated_total {
+        ext.displacements.reserve(estimated_total - ext.displacements.len())
+    }
+}
+
 pub fn extraction_extract_outcome_inner(
     move pdf: ParsedPdfDoc,
     move limits: ExtractionLimits,
@@ -5156,6 +5179,7 @@ pub fn extraction_extract_outcome_inner(
             },
             .Ok(()) => {},
         }
+        extraction_reserve_next_page(mut ext, index + 1, pages.len())
         index = index + 1
     }
     let ei: u64 = 0

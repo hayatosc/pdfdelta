@@ -2390,7 +2390,7 @@ priv fn decoded_glyph(dec: SimpleFontDecoder, code: u8, move mapping: UnicodeMap
         code.to_u16()
     }
     DecodedGlyph {
-        raw_code: [code],
+        raw_code: raw_glyph_code_new([code])?,
         mapping: mapping,
         glyph_id: glyph_id,
         identity: identity,
@@ -8646,7 +8646,7 @@ priv fn font_dict_set(move font: PdfObj, move key: Vec<u8>, move value: PdfObj) 
 
 /// Rust glyph(): the full expected DecodedGlyph for a mapped code.
 priv fn assert_glyph(g: DecodedGlyph, code: u8, text: str, width: f64) {
-    assert g.raw_code == [code]
+    assert raw_glyph_code_eq_slice(g.raw_code, [code])
     match g.mapping {
         UnicodeMapping.Mapped(t) => assert t == text,
         _ => assert false,
@@ -10107,7 +10107,7 @@ test "unused_type3_char_proc_gap_does_not_block_defined_codes" {
     let glyphs = simplefont_decode(loaded.decoder, [65], 1, 18446744073709551615)?
     assert glyphs.len() == 1
     assert_mapped_text(glyphs[0].mapping, "A")
-    assert glyphs[0].raw_code == [65]
+    assert raw_glyph_code_eq_slice(glyphs[0].raw_code, [65u8])
     let r1 = try simplefont_decode(loaded.decoder, [66], 1, 18446744073709551615)
     assert r1 is .Err(PdfError.UnresolvedContent)
     let r2 = try simplefont_decode(loaded.decoder, [65, 66], 2, 18446744073709551615)
