@@ -1344,3 +1344,76 @@ pub struct LoadedPdf {
     /// (unvalidated digit/dot run; e.g. "1." or "" stay as-is).
     version_raw: Vec<u8>,
 }
+
+/// pdfdelta `ObjectBudget` strict validation, applied post-load. Faithful
+/// wiring note: lopdf's load filter charges objects during loading and every
+/// budget failure fails the whole parse afterwards, so a validation pass over
+/// the loaded table is exactly equivalent — the drop pattern never surfaces.
+/// ObjStm containers are charged `N + 1` objects plus strict index validation
+/// and decoded-byte accounting; embedded objects consume the reservation.
+pub fn strict_validate_loaded(doc: LoadedPdf, move limits: ParseLimits) fails { PdfError } {
+    let remaining_objects = limits.max_objects
+    let remaining_decoded = limits.max_total_object_stream_bytes
+    let reserved: std.Map<u64, u64> = std.Map.new()
+    for i in 0..xref_len(doc.xref) {
+        let id = doc.xref.ids[i]
+        match doc.xref.entries[i] {
+            XrefEntry.Normal(_, generation) => {
+                let obj = doc.objects.get(obj_key(id, generation)) ?? continue
+                let is_objstm = match obj.clone() {
+                    PdfObj.Stream(dict, _, _) => dict_type_is(dict.clone(), [79, 98, 106, 83, 116, 109]),
+                    _ => false,
+                }
+                if is_objstm {
+                    match obj {
+                        PdfObj.Stream(dict, content, _) => {
+                            let count = match dict_get(dict.clone(), [78]) {
+                                .Some(PdfObj.Integer(v)) => v,
+                                _ => fail PdfError.InvalidObjectStream,
+                            }
+                            if count < 0 {
+                                fail PdfError.InvalidObjectStream
+                            }
+                            let count64 = count.to_u64()
+                            if count64 == 18446744073709551615 {
+                                fail PdfError.LimitObjects
+                            }
+                            let required = count64 + 1
+                            if required > remaining_objects {
+                                fail PdfError.LimitObjects
+                            }
+                            let validated = validate_object_stream_index(dict.clone(), content.clone(), count64)?
+                            if validated.1 > remaining_decoded {
+                                fail PdfError.LimitDecodedObjectStreamBytes
+                            }
+                            remaining_objects -= required
+                            remaining_decoded -= validated.1
+                            for embedded_id in validated.0 {
+                                let key = embedded_id.to_u64()
+                                let existing = reserved.get(key) ?? 0
+                                reserved.insert(key, existing + 1)
+                            }
+                        },
+                        _ => {},
+                    }
+                    continue
+                }
+                let rkey = id.to_u64()
+                let reservations = reserved.get(rkey) ?? 0
+                if reservations > 0 {
+                    if reservations == 1 {
+                        reserved.remove(rkey)
+                    } else {
+                        reserved.insert(rkey, reservations - 1)
+                    }
+                    continue
+                }
+                if remaining_objects == 0 {
+                    fail PdfError.LimitObjects
+                }
+                remaining_objects -= 1
+            },
+            _ => {},
+        }
+    }
+}

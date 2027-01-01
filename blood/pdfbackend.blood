@@ -532,6 +532,13 @@ pub fn backend_build(move doc: LoadedPdf, move limits: ParseLimits) -> ParsedPdf
     if limits.max_input_bytes == 0 || limits.max_objects == 0 || limits.max_recursion_depth == 0 || limits.max_decoded_stream_bytes == 0 || limits.max_total_object_stream_bytes == 0 || limits.max_pages == 0 {
         fail PdfError.InvalidConfiguration
     }
+    // pdfdelta ObjectBudget: strict object-stream validation and object
+    // count accounting, mirroring lopdf's load-filter ordering (budget
+    // errors surface before the reference-table count check).
+    {
+        let limits_copy = limits.clone()
+        strict_validate_loaded(doc, move limits_copy)?
+    }
     if xref_len(doc.xref) > limits.max_objects {
         fail PdfError.LimitObjects
     }
