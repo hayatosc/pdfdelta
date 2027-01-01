@@ -9,7 +9,7 @@ namespace pdfdelta
 fn stream_filters(dict: PdfDictPairs) -> Vec<Vec<u8>> fails { PdfError } {
     match dict_get(dict, [70, 105, 108, 116, 101, 114]) {
         .None => [],
-        .Some(PdfObj.Null) => [],
+        .Some(PdfObj.Null) => fail PdfError.Syntax,
         .Some(PdfObj.Name(n)) => [n],
         .Some(PdfObj.Array(items)) => {
             let out: Vec<Vec<u8>> = []
@@ -134,8 +134,8 @@ fn decode_single_stage(dict: PdfDictPairs, filter: [u8], input: [u8]) -> Vec<u8>
         _ => .None,
     }
     if is_flate(filter) {
-        let out = inflate_zlib(input, MAX_DECODED_STREAM_BYTES) catch {
-            _ => fail PdfError.Syntax,
+        let out = inflate_zlib_lenient(input, MAX_DECODED_STREAM_BYTES) catch {
+            _ => fail PdfError.LimitDecodedStreamBytes,
         }
         return apply_predictor(out, params)?
     }
@@ -172,8 +172,8 @@ pub fn decode_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u64) -> Vec
     let input: Vec<u8> = std.slice.to_vec(content)
     for filter in filters {
         let output = if is_flate(filter) {
-            let inflated = inflate_zlib(input, limit) catch {
-                _ => fail PdfError.Syntax,
+            let inflated = inflate_zlib_lenient(input, limit) catch {
+                _ => fail PdfError.LimitDecodedStreamBytes,
             }
             apply_predictor(inflated, params)?
         } else if is_lzw(filter) {
@@ -488,7 +488,7 @@ fn ascii85_decode(input: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
 }
 
 fn is_ws_byte85(b: u8) -> bool {
-    b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 0
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
 }
 
 /// ASCIIHexDecode: hex digit pairs, whitespace ignored, `>` terminates, odd

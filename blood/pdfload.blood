@@ -562,6 +562,15 @@ fn parse_object_stream_members(
         fail PdfError.InvalidObjectStream
     }
     let index_end = first.to_u64()
+    let utf8_ok = try {
+        std.bytes.to_str(content[0..index_end])?
+        true
+    } catch {
+        std.Malformed => false,
+    }
+    if !utf8_ok {
+        fail PdfError.InvalidObjectStream
+    }
     let tokens = split_ascii_whitespace(content[0..index_end])
     let pair_count = tokens.len() / 2 * 2
     let i: u64 = 0
@@ -572,7 +581,7 @@ fn parse_object_stream_members(
         if ok {
             let num = num_opt ?? 0
             let off = off_opt ?? 0
-            if num <= 4294967295 {
+            if num <= 4294967295 && off <= 4294967295 {
                 let object_offset = first.to_u64() + off
                 if object_offset < content.len() {
                     let start = object_offset
@@ -1152,7 +1161,7 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore) fails { PdfError
                 if !budget_charge(mut store, got.0, got.1, got.2.clone()) {
                     continue
                 }
-                match got.2.clone() {
+                let drop_container = match got.2.clone() {
                     PdfObj.Stream(dict, content, start) => {
                         let is_objstm = dict_type_is(dict.clone(), [79, 98, 106, 83, 116, 109])
                         if is_objstm {
@@ -1180,19 +1189,25 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore) fails { PdfError
                                                     objstm_members.push(member.clone())
                                                 }
                                             }
+                                            false
                                         },
-                                        .None => {},
+                                        .None => true,
                                     }
                                 },
-                                .None => {},
+                                .None => true,
                             }
-                        } else if content.is_empty() {
-                            deferred_streams.push((got.0, got.1))
+                        } else {
+                            if content.is_empty() {
+                                deferred_streams.push((got.0, got.1))
+                            }
+                            false
                         }
                     },
-                    _ => {},
+                    _ => false,
                 }
-                store.objects.insert(obj_key(got.0, got.1), got.2)
+                if !drop_container {
+                    store.objects.insert(obj_key(got.0, got.1), got.2)
+                }
             },
             _ => {},
         }

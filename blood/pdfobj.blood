@@ -798,12 +798,20 @@ fn parse_xref_line(mut c: Cursor) -> Option<(u64, u64, bool)> {
         c.pos = start
         return .None
     }
+    if offset > 4294967295 {
+        c.pos = start
+        return .None
+    }
     if peek(c) != .Some(32) {
         c.pos = start
         return .None
     }
     c.pos += 1
     let generation = parse_u64_digits(mut c) ?? {
+        c.pos = start
+        return .None
+    }
+    if generation > 4294967295 {
         c.pos = start
         return .None
     }

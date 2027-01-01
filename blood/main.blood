@@ -3,6 +3,51 @@
 /// (`pdfbench flow-tsv-diff`).
 namespace pdfdelta
 
+
+pub fn pdf_error_name(e: PdfError) -> str {
+    match e {
+        PdfError.InvalidHeader => "InvalidHeader",
+        PdfError.InvalidXref => "InvalidXref",
+        PdfError.InvalidTrailer => "InvalidTrailer",
+        PdfError.InvalidOffset => "InvalidOffset",
+        PdfError.XrefStart => "XrefStart",
+        PdfError.XrefPrevStart => "XrefPrevStart",
+        PdfError.XrefStreamStart => "XrefStreamStart",
+        PdfError.Syntax => "Syntax",
+        PdfError.IndirectObject => "IndirectObject",
+        PdfError.StreamLength => "StreamLength",
+        PdfError.ObjectIdMismatch => "ObjectIdMismatch",
+        PdfError.DepthLimit => "DepthLimit",
+        PdfError.ReferenceCycle => "ReferenceCycle",
+        PdfError.ObjectNotFound => "ObjectNotFound",
+        PdfError.InvalidObjectStream => "InvalidObjectStream",
+        PdfError.NumericCast => "NumericCast",
+        PdfError.UnsupportedEncryption => "UnsupportedEncryption",
+        PdfError.LimitInputBytes => "LimitInputBytes",
+        PdfError.LimitObjects => "LimitObjects",
+        PdfError.LimitDecodedObjectStreamBytes => "LimitDecodedObjectStreamBytes",
+        PdfError.LimitReferenceDepth => "LimitReferenceDepth",
+        PdfError.LimitNestingDepth => "LimitNestingDepth",
+        PdfError.LimitDecodedStreamBytes => "LimitDecodedStreamBytes",
+        PdfError.LimitPages => "LimitPages",
+        PdfError.LimitPageTreeNodes => "LimitPageTreeNodes",
+        PdfError.LimitPageTreeDepth => "LimitPageTreeDepth",
+        PdfError.InvalidConfiguration => "InvalidConfiguration",
+        PdfError.UnresolvedContent => "UnresolvedContent",
+        PdfError.UnsupportedContent => "UnsupportedContent",
+        PdfError.LimitContentNodes => "LimitContentNodes",
+        PdfError.LimitContentOperators => "LimitContentOperators",
+        PdfError.LimitGlyphs => "LimitGlyphs",
+        PdfError.LimitFormDepth => "LimitFormDepth",
+        PdfError.LimitStreamInvocations => "LimitStreamInvocations",
+        PdfError.LimitTotalDecodedBytes => "LimitTotalDecodedBytes",
+        PdfError.LimitFonts => "LimitFonts",
+        PdfError.LimitCmapEntries => "LimitCmapEntries",
+        PdfError.LimitCidWidthEntries => "LimitCidWidthEntries",
+        PdfError.LimitVectorLines => "LimitVectorLines",
+    }
+}
+
 /// Input failures; surfaced as exit code 2.
 @derive(Copy)
 pub enum InputError {
@@ -147,6 +192,25 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             },
         }
     }
+    if args.len() == 2 && args[0] == "rawinflate" {
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let raw = std.bytes.Bytes.view_of(bytes)
+            let out: Vec<u8> = []
+            inflate_raw_into(raw, 67108864, mut out)?
+            write_bytes_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_stderr("error: raw inflate failed\n")
+                2
+            },
+        }
+    }
     if args.len() == 2 && args[0] == "pdfobj-dump" {
         // Validation harness: canonical object-level oracle dump of one PDF.
         return try {
@@ -160,8 +224,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
                 write_stderr("error: cannot read input\n")
                 1
             },
-            _ => {
-                write_stderr("error: pdf load failed\n")
+            e => {
+                write_stderr("error: pdf load failed: ")
+                write_stderr(pdf_error_name(e))
+                write_stderr("\n")
                 2
             },
         }
