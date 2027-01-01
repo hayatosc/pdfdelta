@@ -1,0 +1,10 @@
+# arbitre configuration. Applies everywhere arbitre runs: `hk check`,
+# `mise run ci`, and editors. Rule docs: https://arbitre.jdx.dev/rules
+paths:
+  # pullfrog.yml is generated from the Pullfrog template ("DO NOT EDIT EXCEPT
+  # WHERE INDICATED"), so its action references stay exactly as the template
+  # ships them.
+  .github/workflows/pullfrog.yml:
+    ignore:
+      - unpinned-uses
+      - missing-timeout

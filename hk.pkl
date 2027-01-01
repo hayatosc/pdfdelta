@@ -1,0 +1,73 @@
+amends "hk:/Config.pkl"
+import "hk:/Builtins.pkl"
+
+// Fast checks shared by the pre-commit hook, `hk check`/`hk fix`, and the
+// first line of the mise `ci` task. Clippy is deliberately not a step: its
+// workspace-wide passes take minutes, so it stays in the mise tasks (the
+// same split mise itself uses).
+//
+// Hook setup for a clone: `mise install && hk install --mise`.
+
+// Text file types worth normalizing. Data formats (JSON, TSV, PDF-sidecar
+// YAML) are excluded on purpose: some are generated or vendored byte-exact.
+local lintable_text = List(
+  "**/*.rs",
+  "**/*.py",
+  "**/*.sh",
+  "**/*.toml",
+  "**/*.md",
+  "**/*.yml",
+  "**/*.yaml",
+)
+
+steps {
+  ["trailing_whitespace"] = (Builtins.trailing_whitespace) {
+    glob = lintable_text
+    // pullfrog.yml is an externally managed template and keeps its own style.
+    exclude = List(
+      ".github/workflows/pullfrog.yml",
+      "fixtures/**",
+      "crates/pdfdelta-cli/tests/fixtures/**",
+      "fuzz/corpus/**",
+    )
+  }
+  ["newlines"] = (Builtins.newlines) {
+    glob = lintable_text
+    exclude = List(
+      ".github/workflows/pullfrog.yml",
+      "fixtures/**",
+      "crates/pdfdelta-cli/tests/fixtures/**",
+      "fuzz/corpus/**",
+    )
+  }
+  // Workspace-wide, not per-file: rustfmt edition/config resolution is only
+  // reliable through cargo. The fuzz workspace is a separate manifest.
+  ["cargo-fmt"] {
+    glob = List("**/*.rs", "rustfmt.toml")
+    exclude = List("fuzz/**")
+    check = new CommandSpec {
+      command = "cargo fmt --all -- --check"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "cargo fmt --all"
+      effect = "write"
+    }
+  }
+  ["cargo-fmt-fuzz"] {
+    glob = List("fuzz/**/*.rs")
+    check = new CommandSpec {
+      command = "cargo fmt --manifest-path fuzz/Cargo.toml --all -- --check"
+      effect = "read"
+    }
+    fix = new CommandSpec {
+      command = "cargo fmt --manifest-path fuzz/Cargo.toml --all"
+      effect = "write"
+    }
+  }
+  ["shellcheck"] = Builtins.shellcheck
+  // Lints GitHub Actions workflows (security + policy). Rule configuration
+  // lives in .github/arbitre.yaml; CI sets ARBITRE_ONLINE=1 for the online
+  // checks (archived repos, impostor commits, published advisories).
+  ["arbitre"] = Builtins.arbitre
+}
