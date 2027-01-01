@@ -1,0 +1,1364 @@
+/// PDF document loading: a faithful port of lopdf 0.45 `reader.rs` semantics
+/// plus pdfdelta's object budget (`backend/lopdf.rs`). Covers the header,
+/// xref tables and streams with `/Prev` chains and hybrid references, lenient
+/// offset correction, reconstruction fallback, object-stream expansion, and
+/// deferred stream-content capture.
+namespace pdfdelta
+
+/// Parse limits mirrored from `ParseLimits::default()`.
+pub const MAX_INPUT_BYTES: u64 = 268435456
+pub const MAX_OBJECTS: u64 = 1000000
+pub const MAX_RECURSION_DEPTH: u64 = 128
+pub const MAX_DECODED_STREAM_BYTES: u64 = 67108864
+pub const MAX_TOTAL_OBJECT_STREAM_BYTES: u64 = 268435456
+pub const MAX_PAGES: u64 = 100000
+const MAX_RECONSTRUCTED_OBJECTS: u64 = 1000000
+const MAX_TRAILER_CANDIDATES: u64 = 16
+
+/// Immutable parsing context: the cross-reference table and the offset
+/// geometry derived from it. Never mutated during object parsing.
+struct ParseCtx {
+    xref: Xref,
+    xref_start: u64,
+    normal_offsets: Vec<u64>,
+}
+
+/// Mutable object store with pdfdelta's budget accounting.
+struct ObjStore {
+    objects: std.Map<u64, PdfObj>,
+    budget_error: std.Option<PdfError>,
+    budget_remaining_objects: u64,
+    budget_remaining_decoded: u64,
+    reserved_embedded: std.Map<u64, u64>,
+}
+
+fn obj_key(num: u32, gen: u16) -> u64 {
+    num.to_u64() * 65536 + gen.to_u64()
+}
+
+/// Parses the `%PDF-x.y` header, returning the raw version token bytes.
+fn parse_header(data: [u8]) -> Vec<u8> fails { PdfError } {
+    if data.len() < 5 {
+        fail PdfError.InvalidHeader
+    }
+    let expect: Vec<u8> = [37, 80, 68, 70, 45]
+    for i in 0..5 {
+        if data[i] != expect[i] {
+            fail PdfError.InvalidHeader
+        }
+    }
+    let pos: u64 = 5
+    let start = pos
+    while pos < data.len() && ((data[pos] >= 48 && data[pos] <= 57) || data[pos] == 46) {
+        pos += 1
+    }
+    let version = data[start..pos]
+    while pos < data.len() && data[pos] != 13 && data[pos] != 10 {
+        pos += 1
+    }
+    if pos >= data.len() {
+        fail PdfError.InvalidHeader
+    }
+    std.slice.to_vec(version)
+}
+
+/// Backwards search for the last occurrence of `needle` in `data[start..]`.
+fn search_substring_rev(data: [u8], needle: [u8], start_pos: u64) -> std.Option<u64> {
+    if start_pos >= data.len() || needle.len() == 0 || data.len() < needle.len() {
+        return .None
+    }
+    let hi = data.len() - needle.len()
+    let pos = hi + 1
+    while pos > start_pos {
+        pos -= 1
+        let match_all = true
+        for i in 0..needle.len() {
+            if data[pos + i] != needle[i] {
+                match_all = false
+                break
+            }
+        }
+        if match_all {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// lopdf `get_xref_start`: last %%EOF within the final 512 bytes, then the
+/// last startxref before it.
+fn get_xref_start(data: [u8]) -> u64 fails { PdfError } {
+    let seek_pos = data.len() - std.num.min(data.len(), 512)
+    let eof_pos = search_substring_rev(data, [37, 37, 69, 79, 70], seek_pos) ?? fail PdfError.XrefStart
+    if eof_pos <= 25 {
+        fail PdfError.XrefStart
+    }
+    let xref_pos = search_substring_rev(data, [115, 116, 97, 114, 116, 120, 114, 101, 102], eof_pos - 25)
+        ?? fail PdfError.XrefStart
+    parse_startxref_offset(data, xref_pos) ?? fail PdfError.XrefStart
+}
+
+/// Parses `N G obj` at line start; the byte after `obj` must be
+/// non-alphanumeric.
+fn parse_object_header(data: [u8], at: u64) -> std.Option<(u32, u16)> {
+    let c = cursor_at(data, at)
+    let num_len = digit_run_pub(mut c)
+    if num_len == 0 || num_len > 10 {
+        return .None
+    }
+    let number = parse_u64_digits_at(data, at, at + num_len) ?? return .None
+    if number > 4294967295 {
+        return .None
+    }
+    let p0 = c.pos
+    let sp = skip_spaces_tabs_eol(data, mut p0)
+    if sp == c.pos {
+        return .None
+    }
+    c.pos = sp
+    let gen_start = c.pos
+    let gen_len = digit_run_pub(mut c)
+    if gen_len == 0 || gen_len > 5 {
+        return .None
+    }
+    let generation = parse_u64_digits_at(data, gen_start, gen_start + gen_len) ?? return .None
+    if generation > 65535 {
+        return .None
+    }
+    let p1 = c.pos
+    let sp2 = skip_spaces_tabs_eol(data, mut p1)
+    if sp2 == c.pos {
+        return .None
+    }
+    c.pos = sp2
+    if c.pos + 3 > data.len() {
+        return .None
+    }
+    if data[c.pos] != 111 || data[c.pos + 1] != 98 || data[c.pos + 2] != 106 {
+        return .None
+    }
+    if c.pos + 3 < data.len() {
+        let after = data[c.pos + 3]
+        if (after >= 48 && after <= 57) || (after >= 65 && after <= 90) || (after >= 97 && after <= 122) {
+            return .None
+        }
+    }
+    .Some((number.to_u32(), generation.to_u16()))
+}
+
+fn digit_run_pub(mut c: Cursor) -> u64 {
+    let start = c.pos
+    while c.pos < c.data.len() && c.data[c.pos] >= 48 && c.data[c.pos] <= 57 {
+        c.pos += 1
+    }
+    c.pos - start
+}
+
+fn parse_u64_digits_at(data: [u8], from: u64, to: u64) -> std.Option<u64> {
+    try { .Some(std.num.parse_u64_bytes(data[from..to])?) } catch { _ => .None }
+}
+
+fn skip_spaces_tabs_eol(data: [u8], mut pos: u64) -> u64 {
+    while pos < data.len() && (data[pos] == 32 || data[pos] == 9 || data[pos] == 13 || data[pos] == 10) {
+        pos += 1
+    }
+    pos
+}
+
+fn starts_indirect_object(data: [u8], at: u64) -> bool {
+    parse_object_header(data, at).is_some()
+}
+
+/// Lenient xref offset correction within a ±64 byte window.
+fn correct_xref_offset(data: [u8], offset: u64) -> u64 {
+    if offset >= data.len() {
+        return offset
+    }
+    let c = cursor_at(data, offset)
+    if starts_with_pub(c, [120, 114, 101, 102]) || starts_indirect_object(data, offset) {
+        return offset
+    }
+    let window_start = if offset >= 64 { offset - 64 } else { 0 }
+    let window_end = std.num.min(data.len(), offset + 64)
+    let corrected: std.Option<u64> = .None
+    let pos = window_start
+    while pos + 4 <= window_end {
+        let matches = data[pos] == 120 && data[pos + 1] == 114 && data[pos + 2] == 101 && data[pos + 3] == 102
+        if matches {
+            let inside_startxref = pos >= 5
+                && data[pos - 5] == 115 && data[pos - 4] == 116 && data[pos - 3] == 97
+                && data[pos - 2] == 114 && data[pos - 1] == 116
+            if !inside_startxref {
+                let dist = if pos >= offset { pos - offset } else { offset - pos }
+                let better = match corrected {
+                    .Some(best) => {
+                        let best_dist = if best >= offset { best - offset } else { offset - best }
+                        dist < best_dist
+                    },
+                    .None => true,
+                }
+                if better {
+                    corrected = .Some(pos)
+                }
+            }
+        }
+        pos += 1
+    }
+    corrected ?? offset
+}
+
+fn starts_with_pub(c: Cursor, tag: [u8]) -> bool {
+    if c.pos + tag.len() > c.data.len() {
+        return false
+    }
+    for i in 0..tag.len() {
+        if c.data[c.pos + i] != tag[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Parses `N G obj ...` at `offset`, enforcing the expected id when given.
+/// Returns the id and the object; the cursor ends after optional `endobj`.
+fn read_indirect_object(
+    data: [u8],
+    ctx: ParseCtx,
+    offset: u64,
+    expected: std.Option<(u32, u16)>,
+    mut already_seen: std.Set<u64>,
+    recover_stream_length: bool,
+    recovery_end: u64,
+) -> (u32, u16, PdfObj) fails { PdfError } {
+    let c = cursor_at(data, offset)
+    skip_space(mut c)
+    let num_len = digit_run_pub(mut c)
+    if num_len == 0 {
+        fail PdfError.IndirectObject
+    }
+    let number = parse_u64_digits_at(data, c.pos - num_len, c.pos) ?? fail PdfError.IndirectObject
+    if number > 4294967295 {
+        fail PdfError.IndirectObject
+    }
+    skip_space(mut c)
+    let gen_start = c.pos
+    let gen_len = digit_run_pub(mut c)
+    if gen_len == 0 {
+        fail PdfError.IndirectObject
+    }
+    let generation = parse_u64_digits_at(data, gen_start, gen_start + gen_len)
+        ?? fail PdfError.IndirectObject
+    if generation > 65535 {
+        fail PdfError.IndirectObject
+    }
+    skip_space(mut c)
+    if !starts_with_pub(c, [111, 98, 106]) {
+        fail PdfError.IndirectObject
+    }
+    c.pos += 3
+    skip_space(mut c)
+    let object_id = (number.to_u32(), generation.to_u16())
+    match expected {
+        .Some(e) => {
+            if e.0 != object_id.0 || e.1 != object_id.1 {
+                fail PdfError.ObjectIdMismatch
+            }
+        },
+        .None => {},
+    }
+    let obj = parse_object_value(data, ctx, mut c, mut already_seen, recover_stream_length, recovery_end)?
+    skip_space(mut c)
+    if starts_with_pub(c, [101, 110, 100, 111, 98, 106]) {
+        c.pos += 6
+    }
+    skip_space(mut c)
+    (object_id.0, object_id.1, obj)
+}
+
+/// Parses the value of an indirect object: either a stream or a direct
+/// object.
+fn parse_object_value(
+    data: [u8],
+    ctx: ParseCtx,
+    mut c: Cursor,
+    mut already_seen: std.Set<u64>,
+    recover_stream_length: bool,
+    recovery_end: u64,
+) -> PdfObj fails { PdfError } {
+    let save = c.pos
+    if starts_with_pub(c, [60, 60]) {
+        let dict_obj = parse_direct_object(mut c, MAX_NESTING_DEPTH)?
+        match dict_obj {
+            PdfObj.Dictionary(dict) => {
+                skip_space(mut c)
+                if starts_with_pub(c, [115, 116, 114, 101, 97, 109]) {
+                    c.pos += 6
+                    while peek_pub(c) == .Some(32) || peek_pub(c) == .Some(9) {
+                        c.pos += 1
+                    }
+                    if !parse_eol_pub(mut c) {
+                        fail PdfError.StreamLength
+                    }
+                    return finish_stream(data, ctx, dict, mut c, mut already_seen, recover_stream_length, recovery_end)?
+                }
+                return PdfObj.Dictionary(dict)
+            },
+            _ => {
+                fail PdfError.Syntax
+            },
+        }
+    }
+    c.pos = save
+    parse_direct_object(mut c, MAX_NESTING_DEPTH)?
+}
+
+fn peek_pub(c: Cursor) -> std.Option<u8> {
+    if c.pos < c.data.len() {
+        .Some(c.data[c.pos])
+    } else {
+        .None
+    }
+}
+
+fn parse_eol_pub(mut c: Cursor) -> bool {
+    match peek_pub(c) {
+        .Some(13) => {
+            c.pos += 1
+            if peek_pub(c) == .Some(10) {
+                c.pos += 1
+            }
+            true
+        },
+        .Some(10) => {
+            c.pos += 1
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Resolves a `/Length` entry: direct integer, or a reference followed
+/// through xref-resident objects with cycle detection.
+fn resolve_length_value(
+    data: [u8],
+    ctx: ParseCtx,
+    value: PdfObj,
+    mut already_seen: std.Set<u64>,
+) -> std.Option<i64> fails { PdfError } {
+    match value {
+        PdfObj.Integer(v) => .Some(v),
+        PdfObj.Reference(num, gen) => {
+            let obj = loader_get_object(data, ctx, num, gen, mut already_seen)?
+            match obj {
+                PdfObj.Integer(v) => .Some(v),
+                _ => .None,
+            }
+        },
+        _ => .None,
+    }
+}
+
+/// lopdf `Reader::get_object`: xref-driven object resolution for mid-parse
+/// references (used for `/Length`), with a cycle set.
+fn loader_get_object(
+    data: [u8],
+    ctx: ParseCtx,
+    num: u32,
+    gen: u16,
+    mut already_seen: std.Set<u64>,
+) -> PdfObj fails { PdfError } {
+    let key = obj_key(num, gen)
+    if already_seen.contains(key) {
+        fail PdfError.ReferenceCycle
+    }
+    already_seen.insert(key)
+    match xref_lookup(ctx.xref, num) {
+        .Some(entry) => {
+            match entry {
+                XrefEntry.Normal(offset, generation) => {
+                    if generation != gen {
+                        fail PdfError.ObjectNotFound
+                    }
+                    let end = object_end(ctx.xref_start, ctx.normal_offsets, data.len(), offset.to_u64())
+                    let got = read_indirect_object(data, ctx, offset.to_u64(), .Some((num, gen)), mut already_seen, true, end)?
+                    got.2
+                },
+                XrefEntry.Compressed(container, index) => {
+                    let container_obj = loader_get_object(data, ctx, container, 0, mut already_seen)?
+                    match container_obj {
+                        PdfObj.Stream(dict, content, _start) => {
+                            let members = parse_object_stream_members(dict, content)?
+                            let want = obj_key(num, 0)
+                            let found: std.Option<PdfObj> = .None
+                            for pair in members {
+                                if obj_key(pair.0, 0) == want {
+                                    found = .Some(pair.1.clone())
+                                    break
+                                }
+                            }
+                            found ?? fail PdfError.ObjectNotFound
+                        },
+                        _ => fail PdfError.ObjectNotFound,
+                    }
+                },
+                _ => fail PdfError.ObjectNotFound,
+            }
+        },
+        .None => fail PdfError.ObjectNotFound,
+    }
+}
+
+/// lopdf `object_end`: nearest of next object offset and xref_start.
+fn object_end(xref_start: u64, normal_offsets: [u64], buffer_len: u64, offset: u64) -> u64 {
+    let next: std.Option<u64> = .None
+    for no in normal_offsets {
+        if no > offset {
+            next = .Some(no)
+            break
+        }
+    }
+    let end = next ?? buffer_len
+    let with_xref = if xref_start > offset && xref_start < end { xref_start } else { end }
+    std.num.min(with_xref, buffer_len)
+}
+
+/// Captures stream bytes after the `stream` EOL, following lopdf: declared
+/// `/Length` when resolvable, with an unambiguous endstream-based recovery.
+fn finish_stream(
+    data: [u8],
+    ctx: ParseCtx,
+    move dict: PdfDictPairs,
+    mut c: Cursor,
+    mut already_seen: std.Set<u64>,
+    recover_stream_length: bool,
+    recovery_end: u64,
+) -> PdfObj fails { PdfError } {
+    let content_start = c.pos
+    let length_value = dict_get(dict, [76, 101, 110, 103, 116, 104])
+    match length_value {
+        .Some(v) => {
+            match resolve_length_value(data, ctx, v, mut already_seen)? {
+                .Some(length) => {
+                    if length < 0 {
+                        fail PdfError.StreamLength
+                    }
+                    let len = length.to_u64()
+                    if content_start + len > data.len() {
+                        return recover_stream(mut c, dict, recover_stream_length, recovery_end, content_start)
+                            ?? fail PdfError.StreamLength
+                    }
+                    let after = content_start + len
+                    let probe = cursor_at(data, after)
+                    skip_eol_opt(mut probe)
+                    if starts_with_pub(probe, [101, 110, 100, 115, 116, 114, 101, 97, 109]) {
+                        c.pos = after + 9
+                        let content = std.slice.to_vec(data[content_start..after])
+                        return PdfObj.Stream(dict, content, std.u64.MAX)
+                    }
+                    return recover_stream(mut c, dict, recover_stream_length, recovery_end, content_start)
+                        ?? fail PdfError.StreamLength
+                },
+                .None => {
+                    PdfObj.Stream(dict, [], content_start)
+                },
+            }
+        },
+        .None => PdfObj.Stream(dict, [], content_start),
+    }
+}
+
+fn skip_eol_opt(mut c: Cursor) {
+    match peek_pub(c) {
+        .Some(13) => {
+            c.pos += 1
+            if peek_pub(c) == .Some(10) {
+                c.pos += 1
+            }
+        },
+        .Some(10) => c.pos += 1,
+        _ => {},
+    }
+}
+
+/// Lenient stream recovery: a sole EOL-framed `endstream` immediately
+/// followed by `endobj` inside the recovery bound re-frames the content.
+fn recover_stream(
+    mut c: Cursor,
+    move dict: PdfDictPairs,
+    recover: bool,
+    recovery_end: u64,
+    content_start: u64,
+) -> std.Option<PdfObj> {
+    if !recover {
+        return .None
+    }
+    let data = c.data
+    let scan_end = std.num.min(recovery_end, data.len())
+    let recovered: std.Option<u64> = .None
+    let pos = content_start
+    while pos + 9 <= scan_end {
+        let is_endstream = data[pos] == 101 && data[pos + 1] == 110 && data[pos + 2] == 100
+            && data[pos + 3] == 115 && data[pos + 4] == 116 && data[pos + 5] == 114
+            && data[pos + 6] == 101 && data[pos + 7] == 97 && data[pos + 8] == 109
+        if !is_endstream {
+            pos += 1
+            continue
+        }
+        let data_end = if pos >= 2 && data[pos - 2] == 13 && data[pos - 1] == 10 {
+            pos - 2
+        } else if pos >= 1 && (data[pos - 1] == 10 || data[pos - 1] == 13) {
+            pos - 1
+        } else {
+            pos += 1
+            continue
+        }
+        let after = cursor_at(data, pos + 9)
+        skip_space(mut after)
+        if !starts_with_pub(after, [101, 110, 100, 111, 98, 106]) {
+            pos += 1
+            continue
+        }
+        let tail = after.pos + 6
+        if tail < data.len() && !is_ws_byte(data[tail]) {
+            pos += 1
+            continue
+        }
+        if recovered.is_some() {
+            return .None
+        }
+        recovered = .Some(data_end)
+        pos += 1
+    }
+    match recovered {
+        .Some(data_end) => {
+            let content = std.slice.to_vec(data[content_start..data_end])
+            .Some(PdfObj.Stream(dict, content, std.u64.MAX))
+        },
+        .None => .None,
+    }
+}
+
+fn is_ws_byte(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 0 || b == 12
+}
+
+/// Decodes one object stream's member objects (lopdf `ObjectStream::new`).
+/// `content` must already be fully decoded.
+fn parse_object_stream_members(
+    dict: PdfDictPairs,
+    content: [u8],
+) -> Vec<(u32, PdfObj)> fails { PdfError } {
+    let out: Vec<(u32, PdfObj)> = []
+    if content.is_empty() {
+        return out
+    }
+    let first = match dict_get(dict, [70, 105, 114, 115, 116]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => fail PdfError.InvalidObjectStream,
+    }
+    if first < 0 || first.to_u64() > content.len() {
+        fail PdfError.InvalidObjectStream
+    }
+    let index_end = first.to_u64()
+    let tokens = split_ascii_whitespace(content[0..index_end])
+    let pair_count = tokens.len() / 2 * 2
+    let i: u64 = 0
+    while i < pair_count {
+        let num_opt = parse_u64_digits_at_slice(tokens[i])
+        let off_opt = parse_u64_digits_at_slice(tokens[i + 1])
+        let ok = num_opt.is_some() && off_opt.is_some()
+        if ok {
+            let num = num_opt ?? 0
+            let off = off_opt ?? 0
+            if num <= 4294967295 {
+                let object_offset = first.to_u64() + off
+                if object_offset < content.len() {
+                    let start = object_offset
+                    while start < content.len() && is_ascii_ws(content[start]) {
+                        start += 1
+                    }
+                    if start < content.len() {
+                        match parse_direct_object_full(content[start..content.len()]) {
+                            .Some(obj) => out.push((num.to_u32(), obj)),
+                            .None => {},
+                        }
+                    }
+                }
+            }
+        }
+        i += 2
+    }
+    out
+}
+
+fn is_ascii_ws(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12
+}
+
+fn parse_u64_digits_at_slice(s: [u8]) -> std.Option<u64> {
+    if s.is_empty() {
+        return .None
+    }
+    for b in s {
+        if b < 48 || b > 57 {
+            return .None
+        }
+    }
+    try { .Some(std.num.parse_u64_bytes(s)?) } catch { _ => .None }
+}
+
+/// Splits a byte range on ASCII whitespace into owned byte vectors.
+fn split_ascii_whitespace(range: [u8]) -> Vec<Vec<u8>> {
+    let out: Vec<Vec<u8>> = []
+    let pos: u64 = 0
+    while pos < range.len() {
+        while pos < range.len() && is_ascii_ws(range[pos]) {
+            pos += 1
+        }
+        let start = pos
+        while pos < range.len() && !is_ascii_ws(range[pos]) {
+            pos += 1
+        }
+        if start < pos {
+            out.push(std.slice.to_vec(range[start..pos]))
+        }
+    }
+    out
+}
+
+/// Parses the xref section and trailer at `offset`, either classic or as a
+/// cross-reference stream indirect object.
+fn xref_and_trailer_at(data: [u8], offset: u64) -> std.Option<(Xref, PdfDictPairs)> {
+    let c = cursor_at(data, offset)
+    let classic: std.Option<(Xref, PdfDictPairs)> = try {
+        let xref = parse_xref_table(mut c)?
+        let trailer = parse_trailer(mut c)?
+        let size = match dict_get(trailer, [83, 105, 122, 101]) {
+            .Some(PdfObj.Integer(v)) => v,
+            _ => fail PdfError.InvalidTrailer,
+        }
+        if size < 0 {
+            fail PdfError.InvalidTrailer
+        }
+        xref.size = size.to_u32()
+        .Some((xref, trailer))
+    } catch {
+        _ => .None,
+    }
+    if classic.is_some() {
+        return classic
+    }
+    let empty_ctx = ParseCtx { xref: xref_new(0), xref_start: 0, normal_offsets: [] }
+    let end = data.len()
+    let seen: std.Set<u64> = std.Set.new()
+    let parsed: std.Option<PdfObj> = try {
+        let got = read_indirect_object(data, empty_ctx, offset, .None, mut seen, false, end)?
+        .Some(got.2)
+    } catch {
+        _ => .None,
+    }
+    let obj = parsed ?? return .None
+    match obj {
+        PdfObj.Stream(dict, content, _start) => {
+            if !dict_type_is(dict, [88, 82, 101, 102]) {
+                return .None
+            }
+            let decoded: std.Option<Vec<u8>> = try {
+                .Some(decode_stream_bytes(dict, content, MAX_DECODED_STREAM_BYTES)?)
+            } catch {
+                _ => .None,
+            }
+            let body = decoded ?? return .None
+            let xref_opt: std.Option<Xref> = try { .Some(decode_xref_stream(dict, body)?) } catch { _ => .None }
+            let xref = xref_opt ?? return .None
+            let trailer = dict_remove_keys(dict)
+            .Some((xref, trailer))
+        },
+        _ => .None,
+    }
+}
+
+fn dict_remove_keys(d: PdfDictPairs) -> PdfDictPairs {
+    let out = dict_new()
+    for pair in d.pairs {
+        let is_length = std.slice.eq(pair.0, [76, 101, 110, 103, 116, 104])
+        let is_w = std.slice.eq(pair.0, [87])
+        let is_index = std.slice.eq(pair.0, [73, 110, 100, 101, 120])
+        // decompress_with_limit strips Filter/DecodeParms before the dict
+        // becomes the trailer
+        let is_filter = std.slice.eq(pair.0, [70, 105, 108, 116, 101, 114])
+        let is_parms = std.slice.eq(pair.0, [68, 101, 99, 111, 100, 101, 80, 97, 114, 109, 115])
+        if !is_length && !is_w && !is_index && !is_filter && !is_parms {
+            dict_set(mut out, pair.0.clone(), pair.1.clone())
+        }
+    }
+    out
+}
+
+/// lopdf `resolve_xref_and_trailer`: startxref, Prev chain, hybrid XRefStm.
+fn resolve_xref_and_trailer(data: [u8]) -> (Xref, PdfDictPairs, u64) fails { PdfError } {
+    let xref_start_raw = get_xref_start(data)?
+    if xref_start_raw > data.len() {
+        fail PdfError.XrefStart
+    }
+    let xref_start = correct_xref_offset(data, xref_start_raw)
+    let first = xref_and_trailer_at(data, xref_start) ?? fail PdfError.InvalidXref
+    let xref = first.0
+    let trailer = first.1
+    let seen: std.Set<u64> = std.Set.new()
+    let prev_offset: std.Option<i64> = obj_as_int(dict_remove_key_ret(mut trailer, [80, 114, 101, 118]))
+    while prev_offset.is_some() {
+        let prev = prev_offset ?? break
+        if prev < 0 || prev.to_u64() > data.len() {
+            fail PdfError.XrefPrevStart
+        }
+        let key = prev.to_u64()
+        if seen.contains(key) {
+            break
+        }
+        seen.insert(key)
+        let corrected = correct_xref_offset(data, key)
+        let prev_section = xref_and_trailer_at(data, corrected) ?? fail PdfError.InvalidXref
+        xref_merge(mut xref, prev_section.0)
+        let xrefs_stm = dict_remove_key_ret(mut trailer, [88, 82, 101, 102, 83, 116, 109])
+        match xrefs_stm {
+            .Some(PdfObj.Integer(v)) => {
+                if v < 0 || v.to_u64() > data.len() {
+                    fail PdfError.XrefStreamStart
+                }
+                let corrected2 = correct_xref_offset(data, v.to_u64())
+                let stm_section = xref_and_trailer_at(data, corrected2) ?? fail PdfError.InvalidXref
+                xref_merge(mut xref, stm_section.0)
+            },
+            .Some(_) => {},
+            .None => {},
+        }
+        prev_offset = obj_as_int(dict_get(prev_section.1, [80, 114, 101, 118]))
+    }
+    let max_id = xref_max_id(xref)
+    xref.size = max_id + 1
+    (xref, trailer, xref_start)
+}
+
+fn dict_remove_key_ret(mut d: PdfDictPairs, key: [u8]) -> std.Option<PdfObj> {
+    let lo: u64 = 0
+    let hi: u64 = d.pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cmp = key_cmp_pub(d.pairs[mid].0, key)
+        if cmp == 0 {
+            let v = d.pairs.remove(mid) ?? (std.slice.to_vec([]), PdfObj.Null)
+            return .Some(v.1)
+        } else if cmp < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+fn key_cmp_pub(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i].to_i64() - b[i].to_i64()
+        }
+    }
+    a.len().to_i64() - b.len().to_i64()
+}
+
+fn obj_as_int(o: std.Option<PdfObj>) -> std.Option<i64> {
+    match o {
+        .Some(PdfObj.Integer(v)) => .Some(v),
+        _ => .None,
+    }
+}
+
+/// Reconstruction fallback: scan for indirect-object headers, keeping the
+/// last-written copy of each object number.
+fn reconstruct_xref_and_trailer(data: [u8]) -> std.Option<(Xref, PdfDictPairs)> {
+    if data.len() > 4294967295 {
+        return .None
+    }
+    let markers = scan_object_markers(data)
+    if markers.is_empty() {
+        return .None
+    }
+    let xref = xref_new(0)
+    for m in markers {
+        xref_insert(mut xref, m.1, XrefEntry.Normal(m.0.to_u32(), m.2))
+    }
+    xref.size = xref_max_id(xref) + 1
+    let trailer = find_latest_trailer(data, xref) ?? return .None
+    .Some((xref, trailer))
+}
+
+/// One pass over the buffer collecting `(offset, number, generation)`
+/// markers.
+fn scan_object_markers(data: [u8]) -> Vec<(u64, u32, u16)> {
+    let markers: Vec<(u64, u32, u16)> = []
+    let at_line_start = true
+    let pos: u64 = 0
+    while pos < data.len() {
+        if pos + 6 <= data.len() && starts_at(data, pos, [115, 116, 114, 101, 97, 109])
+            && !(pos >= 3 && data[pos - 3] == 101 && data[pos - 2] == 110 && data[pos - 1] == 100)
+            && pos + 6 < data.len() && (data[pos + 6] == 13 || data[pos + 6] == 10) {
+            let after = pos + 6
+            let rel = find_substring_fwd(data, [101, 110, 100, 115, 116, 114, 101, 97, 109], after)
+            match rel {
+                .Some(p) => {
+                    pos = p + 9
+                    at_line_start = false
+                    continue
+                },
+                .None => {
+                    match payload_end_by_length(data, pos) {
+                        .Some(resume) => {
+                            pos = resume
+                            at_line_start = false
+                            continue
+                        },
+                        .None => {},
+                    }
+                },
+            }
+        }
+        if at_line_start && data[pos] >= 48 && data[pos] <= 57 {
+            match parse_object_header(data, pos) {
+                .Some(id) => {
+                    if id.0.to_u64() <= MAX_RECONSTRUCTED_OBJECTS && markers.len() < MAX_RECONSTRUCTED_OBJECTS {
+                        markers.push((pos, id.0, id.1))
+                    }
+                },
+                .None => {},
+            }
+        }
+        let b = data[pos]
+        if b == 13 || b == 10 {
+            at_line_start = true
+        } else if b == 32 || b == 9 {
+        } else {
+            at_line_start = false
+        }
+        pos += 1
+    }
+    markers
+}
+
+fn starts_at(data: [u8], pos: u64, tag: [u8]) -> bool {
+    if pos + tag.len() > data.len() {
+        return false
+    }
+    for i in 0..tag.len() {
+        if data[pos + i] != tag[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn find_substring_fwd(data: [u8], needle: [u8], from: u64) -> std.Option<u64> {
+    if needle.len() == 0 || data.len() < needle.len() {
+        return .None
+    }
+    let pos = from
+    while pos + needle.len() <= data.len() {
+        if starts_at(data, pos, needle) {
+            return .Some(pos)
+        }
+        pos += 1
+    }
+    .None
+}
+
+/// Stream payload end from a direct `/Length` in the preceding dictionary.
+fn payload_end_by_length(data: [u8], stream_pos: u64) -> std.Option<u64> {
+    let obj_pos = find_substring_rev_before(data, [111, 98, 106], stream_pos) ?? return .None
+    let dict_region_start = obj_pos + 3
+    let key_pos = find_substring_rev_range(data, [47, 76, 101, 110, 103, 116, 104], dict_region_start, stream_pos)
+        ?? return .None
+    let rest_start = key_pos + 7
+    let pos = rest_start
+    while pos < stream_pos && !(data[pos] >= 48 && data[pos] <= 57) {
+        pos += 1
+    }
+    if pos >= stream_pos {
+        return .None
+    }
+    let digits_start = pos
+    while pos < stream_pos && data[pos] >= 48 && data[pos] <= 57 {
+        pos += 1
+    }
+    let digits_len = pos - digits_start
+    if digits_len == 0 || digits_len > 10 {
+        return .None
+    }
+    let tail = pos
+    while tail < stream_pos && is_ascii_ws(data[tail]) {
+        tail += 1
+    }
+    if tail < stream_pos {
+        let b = data[tail]
+        if b != 47 && b != 62 {
+            return .None
+        }
+    }
+    let length = parse_u64_digits_at(data, digits_start, digits_start + digits_len) ?? return .None
+    let eol_len = if stream_pos + 7 < data.len() && data[stream_pos + 6] == 13 && data[stream_pos + 7] == 10 {
+        2
+    } else {
+        1
+    }
+    let end = stream_pos + 6 + eol_len + length
+    if data.len() >= end {
+        .Some(end)
+    } else {
+        .None
+    }
+}
+
+fn find_substring_rev_before(data: [u8], needle: [u8], before: u64) -> std.Option<u64> {
+    if needle.len() == 0 || before < needle.len() {
+        return .None
+    }
+    let pos = before - needle.len() + 1
+    while pos > 0 {
+        pos -= 1
+        if starts_at(data, pos, needle) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+fn find_substring_rev_range(data: [u8], needle: [u8], from: u64, before: u64) -> std.Option<u64> {
+    if needle.len() == 0 || before < needle.len() {
+        return .None
+    }
+    let pos = before - needle.len() + 1
+    while pos > from {
+        pos -= 1
+        if starts_at(data, pos, needle) {
+            return .Some(pos)
+        }
+    }
+    .None
+}
+
+/// Newest trailer whose `/Root` points at a scanned object.
+fn find_latest_trailer(data: [u8], xref: Xref) -> std.Option<PdfDictPairs> {
+    let bound = data.len()
+    for _try in 0..MAX_TRAILER_CANDIDATES {
+        let pos = find_substring_rev_before(data, [116, 114, 97, 105, 108, 101, 114], bound) ?? break
+        bound = pos
+        let after = pos + 7
+        let dict_start = after
+        while dict_start < data.len() && is_ascii_ws(data[dict_start]) {
+            dict_start += 1
+        }
+        if dict_start >= data.len() {
+            continue
+        }
+        let c = cursor_at(data, dict_start)
+        let parsed: std.Option<PdfObj> = try { .Some(parse_direct_object(mut c, MAX_NESTING_DEPTH)?) } catch { _ => .None }
+        match parsed {
+            .Some(PdfObj.Dictionary(dict)) => {
+                match dict_get(dict, [82, 111, 111, 116]) {
+                    .Some(PdfObj.Reference(num, _gen)) => {
+                        if xref_lookup(xref, num).is_some() {
+                            return .Some(dict)
+                        }
+                    },
+                    _ => {},
+                }
+            },
+            _ => {},
+        }
+    }
+    .None
+}
+
+/// pdfdelta `ObjectBudget::charge` for one loaded object.
+fn budget_charge(mut store: ObjStore, num: u32, gen: u16, object: PdfObj) -> bool {
+    if store.budget_error.is_some() {
+        return false
+    }
+    let is_objstm = match object.clone() {
+        PdfObj.Stream(dict, _c, _s) => dict_type_is(dict, [79, 98, 106, 83, 116, 109]),
+        _ => false,
+    }
+    if is_objstm {
+        match object {
+            PdfObj.Stream(dict, content, _start) => {
+                let count = match dict_get(dict, [78]) {
+                    .Some(PdfObj.Integer(v)) => v,
+                    _ => {
+                        store.budget_error = .Some(PdfError.InvalidObjectStream)
+                        return false
+                    },
+                }
+                if count < 0 || count.to_u64() >= store.budget_remaining_objects {
+                    store.budget_error = .Some(PdfError.LimitObjects)
+                    return false
+                }
+                let validated: std.Option<(Vec<u32>, u64)> = try {
+                    .Some(validate_object_stream_index(dict, content, count.to_u64())?)
+                } catch {
+                    e => {
+                        store.budget_error = .Some(e)
+                        return false
+                    },
+                }
+                let v = validated ?? {
+                    store.budget_error = .Some(PdfError.InvalidObjectStream)
+                    return false
+                }
+                if v.1 > store.budget_remaining_decoded {
+                    store.budget_error = .Some(PdfError.LimitDecodedObjectStreamBytes)
+                    return false
+                }
+                store.budget_remaining_objects -= count.to_u64() + 1
+                store.budget_remaining_decoded -= v.1
+                for embedded in v.0 {
+                    let key = obj_key(embedded, 0)
+                    let cur = store.reserved_embedded.get(key) ?? 0
+                    store.reserved_embedded.insert(key, cur + 1)
+                }
+                return true
+            },
+            _ => {},
+        }
+    }
+    let key = obj_key(num, gen)
+    let reservations = store.reserved_embedded.get(key) ?? 0
+    if reservations > 0 {
+        if reservations <= 1 {
+            store.reserved_embedded.remove(key)
+        } else {
+            store.reserved_embedded.insert(key, reservations - 1)
+        }
+        return true
+    }
+    if store.budget_remaining_objects == 0 {
+        store.budget_error = .Some(PdfError.LimitObjects)
+        return false
+    }
+    store.budget_remaining_objects -= 1
+    true
+}
+
+/// pdfdelta `validate_object_stream_index`: strict flate validation, ASCII
+/// index, paired offsets in bounds, exact N accounting, no duplicate ids.
+/// Returns (embedded object numbers, decoded byte length).
+fn validate_object_stream_index(
+    dict: PdfDictPairs,
+    content: [u8],
+    count: u64,
+) -> (Vec<u32>, u64) fails { PdfError } {
+    validate_stream_flate_stages(dict, content)?
+    let first = match dict_get(dict, [70, 105, 114, 115, 116]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => fail PdfError.InvalidObjectStream,
+    }
+    if first < 0 {
+        fail PdfError.InvalidObjectStream
+    }
+    let decoded = decode_stream_bytes(dict, content, MAX_DECODED_STREAM_BYTES)?
+    if first.to_u64() > decoded.len() {
+        fail PdfError.InvalidObjectStream
+    }
+    let index_end = first.to_u64()
+    for i in 0..index_end {
+        if decoded[i] > 127 {
+            fail PdfError.InvalidObjectStream
+        }
+    }
+    let stripped: Vec<u8> = []
+    let in_comment = false
+    for i in 0..index_end {
+        let ch = decoded[i]
+        if ch == 37 {
+            in_comment = true
+        } else if ch == 13 || ch == 10 {
+            in_comment = false
+            stripped.push(ch)
+        } else if !in_comment {
+            stripped.push(ch)
+        }
+    }
+    let tokens = split_ascii_whitespace(stripped)
+    let embedded: Vec<u32> = []
+    let seen: std.Set<u64> = std.Set.new()
+    let resolved_pairs: u64 = 0
+    let pair_count = tokens.len() / 2
+    for i in 0..pair_count {
+        let num_opt = parse_u64_digits_at_slice(tokens[i * 2])
+        let off_opt = parse_u64_digits_at_slice(tokens[i * 2 + 1])
+        if num_opt.is_none() || off_opt.is_none() {
+            continue
+        }
+        let num = num_opt ?? 0
+        let off = off_opt ?? 0
+        if num > 4294967295 {
+            continue
+        }
+        let object_offset = first.to_u64() + off
+        if object_offset >= decoded.len() {
+            continue
+        }
+        if seen.contains(num) {
+            fail PdfError.InvalidObjectStream
+        }
+        seen.insert(num)
+        embedded.push(num.to_u32())
+        resolved_pairs += 1
+    }
+    if resolved_pairs != count {
+        fail PdfError.InvalidObjectStream
+    }
+    (embedded, decoded.len())
+}
+
+/// Loads every xref-referenced object with budget accounting, object-stream
+/// expansion, and deferred stream-content capture.
+fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore) fails { PdfError } {
+    let compressed_containers: std.Map<u64, u32> = std.Map.new()
+    for i in 0..xref_len(ctx.xref) {
+        let id = ctx.xref.ids[i]
+        match ctx.xref.entries[i] {
+            XrefEntry.Compressed(container, _index) => {
+                compressed_containers.insert(id.to_u64(), container)
+            },
+            _ => {},
+        }
+    }
+    let objstm_members: Vec<(u32, PdfObj)> = []
+    let deferred_streams: Vec<(u32, u16)> = []
+    for i in 0..xref_len(ctx.xref) {
+        let id = ctx.xref.ids[i]
+        match ctx.xref.entries[i] {
+            XrefEntry.Normal(offset, generation) => {
+                let end = object_end(ctx.xref_start, ctx.normal_offsets, data.len(), offset.to_u64())
+                let seen: std.Set<u64> = std.Set.new()
+                let parsed: std.Option<(u32, u16, PdfObj)> = try {
+                    .Some(read_indirect_object(data, ctx, offset.to_u64(), .None, mut seen, true, end)?)
+                } catch {
+                    _ => .None,
+                }
+                let got = parsed ?? continue
+                if !budget_charge(mut store, got.0, got.1, got.2.clone()) {
+                    continue
+                }
+                match got.2.clone() {
+                    PdfObj.Stream(dict, content, start) => {
+                        let is_objstm = dict_type_is(dict.clone(), [79, 98, 106, 83, 116, 109])
+                        if is_objstm {
+                            let decoded: std.Option<Vec<u8>> = try {
+                                .Some(decode_stream_bytes(dict.clone(), content.clone(), MAX_DECODED_STREAM_BYTES)?)
+                            } catch {
+                                _ => .None,
+                            }
+                            match decoded {
+                                .Some(body) => {
+                                    let members_opt: std.Option<Vec<(u32, PdfObj)>> = try {
+                                        .Some(parse_object_stream_members(dict.clone(), body)?)
+                                    } catch {
+                                        _ => .None,
+                                    }
+                                    match members_opt {
+                                        .Some(list) => {
+                                            for member in list {
+                                                let owner = compressed_containers.get(member.0.to_u64()) ?? 4294967295
+                                                let owned = owner == 4294967295 || owner == got.0
+                                                if !owned {
+                                                    continue
+                                                }
+                                                if budget_charge(mut store, member.0, 0, member.1.clone()) {
+                                                    objstm_members.push(member.clone())
+                                                }
+                                            }
+                                        },
+                                        .None => {},
+                                    }
+                                },
+                                .None => {},
+                            }
+                        } else if content.is_empty() {
+                            deferred_streams.push((got.0, got.1))
+                        }
+                    },
+                    _ => {},
+                }
+                store.objects.insert(obj_key(got.0, got.1), got.2)
+            },
+            _ => {},
+        }
+    }
+    if store.budget_error.is_some() {
+        fail (store.budget_error ?? PdfError.LimitObjects)
+    }
+    for member in objstm_members {
+        let key = obj_key(member.0, 0)
+        if !store.objects.contains(key) {
+            store.objects.insert(key, member.1.clone())
+        }
+    }
+    for ds in deferred_streams {
+        reread_stream_content(data, mut store, ds.0, ds.1)?
+    }
+}
+
+/// pdfdelta/lopdf zero-length-stream reread: resolve `/Length` through the
+/// loaded object map, accepting integral reals, then capture the payload.
+fn reread_stream_content(data: [u8], mut store: ObjStore, num: u32, gen: u16) fails { PdfError } {
+    let key = obj_key(num, gen)
+    let obj: PdfObj = store.objects.get(key) ?? return
+    match obj {
+        PdfObj.Stream(dict, content, start) => {
+            if start == std.u64.MAX {
+                return
+            }
+            let length_value = dict_get(dict, [76, 101, 110, 103, 116, 104]) ?? return
+            let resolved = resolve_in_map(store.objects, length_value, 0) ?? return
+            let length = match resolved {
+                PdfObj.Integer(v) => v,
+                PdfObj.Real(v) => {
+                    if v.fract() == 0.0 && v >= -9223372036854775808.0 && v < 9223372036854775808.0 {
+                        v.to_i64()
+                    } else {
+                        return
+                    }
+                },
+                _ => return,
+            }
+            if length < 0 {
+                return
+            }
+            let end = start + length.to_u64()
+            if end > data.len() {
+                return
+            }
+            let new_content = std.slice.to_vec(data[start..end])
+            store.objects.insert(key, PdfObj.Stream(dict, new_content, std.u64.MAX))
+        },
+        _ => {},
+    }
+}
+
+/// Reference-following resolution inside the loaded object map.
+fn resolve_in_map(
+    objects: std.Map<u64, PdfObj>,
+    value: PdfObj,
+    depth: u64,
+) -> std.Option<PdfObj> {
+    if depth > MAX_RECURSION_DEPTH {
+        return .None
+    }
+    match value {
+        PdfObj.Reference(num, gen) => {
+            let next: PdfObj = objects.get(obj_key(num, gen)) ?? return .None
+            resolve_in_map(objects, next, depth + 1)
+        },
+        other => .Some(other.clone()),
+    }
+}
+
+/// Public entry: load a whole PDF into an object map plus trailer.
+pub fn load_document(data: Vec<u8>) -> LoadedPdf fails { PdfError } {
+    if data.len() > MAX_INPUT_BYTES {
+        fail PdfError.LimitInputBytes
+    }
+    let view = std.Vec.view_of(data)
+    let header_pos = find_substring_fwd(view, [37, 80, 68, 70, 45], 0) ?? fail PdfError.InvalidHeader
+    let trimmed = std.slice.to_vec(view[header_pos..view.len()])
+    let tv = std.Vec.view_of(trimmed)
+    let version_token = parse_header(tv)?
+    let resolved: std.Option<(Xref, PdfDictPairs, u64)> = try {
+        .Some(resolve_xref_and_trailer(tv)?)
+    } catch {
+        _ => .None,
+    }
+    let (xref, trailer, xref_start) = match resolved {
+        .Some(triple) => triple,
+        .None => {
+            let reconstructed = reconstruct_xref_and_trailer(tv) ?? fail PdfError.InvalidXref
+            (reconstructed.0, reconstructed.1, 0u64)
+        },
+    }
+    if xref_len(xref) > MAX_OBJECTS {
+        fail PdfError.LimitObjects
+    }
+    if dict_has_key(trailer, [69, 110, 99, 114, 121, 112, 116]) {
+        fail PdfError.UnsupportedEncryption
+    }
+    let offsets: Vec<u64> = []
+    for i in 0..xref_len(xref) {
+        match xref.entries[i] {
+            XrefEntry.Normal(offset, _gen) => offsets.push(offset.to_u64()),
+            _ => {},
+        }
+    }
+    std.slice.sort_u64(mut offsets)
+    let deduped: Vec<u64> = []
+    for i in 0..offsets.len() {
+        if deduped.is_empty() || deduped[deduped.len() - 1] != offsets[i] {
+            deduped.push(offsets[i])
+        }
+    }
+    let ctx = ParseCtx { xref, xref_start, normal_offsets: deduped }
+    let store = ObjStore {
+        objects: std.Map.new(),
+        budget_error: .None,
+        budget_remaining_objects: MAX_OBJECTS,
+        budget_remaining_decoded: MAX_TOTAL_OBJECT_STREAM_BYTES,
+        reserved_embedded: std.Map.new(),
+    }
+    load_objects(tv, ctx, mut store)?
+    if store.objects.len() > MAX_OBJECTS {
+        fail PdfError.LimitObjects
+    }
+    let max_id = xref_max_id(ctx.xref)
+    let version = parse_version_token(version_token)?
+    LoadedPdf {
+        data: trimmed,
+        base_offset: header_pos,
+        objects: store.objects,
+        trailer,
+        xref: ctx.xref,
+        xref_start: ctx.xref_start,
+        max_id,
+        version_major: version.0,
+        version_minor: version.1,
+    }
+}
+
+fn parse_version_token(token: [u8]) -> (u8, u8) fails { PdfError } {
+    let dot: std.Option<u64> = .None
+    for i in 0..token.len() {
+        if token[i] == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let d = dot ?? fail PdfError.InvalidHeader
+    let major = parse_u64_digits_at(token, 0, d) ?? fail PdfError.InvalidHeader
+    let minor = parse_u64_digits_at(token, d + 1, token.len()) ?? fail PdfError.InvalidHeader
+    if major > 255 || minor > 255 {
+        fail PdfError.InvalidHeader
+    }
+    (major.to_u8(), minor.to_u8())
+}
+
+/// The loaded document surface used by the extraction pipeline.
+pub struct LoadedPdf {
+    data: Vec<u8>,
+    base_offset: u64,
+    objects: std.Map<u64, PdfObj>,
+    trailer: PdfDictPairs,
+    xref: Xref,
+    xref_start: u64,
+    max_id: u32,
+    version_major: u8,
+    version_minor: u8,
+}

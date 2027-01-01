@@ -93,6 +93,22 @@ enum Command {
         /// New token stream dump.
         new: PathBuf,
     },
+    /// Dump the canonical object-level oracle of one PDF.
+    ///
+    /// Cross-language PDF parser ports validate their object, xref, and
+    /// stream layers byte-for-byte against this dump.
+    FlowObjDump {
+        /// PDF input.
+        input: PathBuf,
+    },
+    /// Dump the extracted glyph inventory of one PDF in the TSV oracle format.
+    ///
+    /// Cross-language extraction ports validate against this before line or
+    /// block reconstruction enters the comparison.
+    FlowGlyphDump {
+        /// PDF input.
+        input: PathBuf,
+    },
     /// Audit an exported agent review bundle and measure what it costs to read.
     ///
     /// Runs no model and calls no external service; the figures are bytes.
@@ -548,6 +564,22 @@ fn main() -> ExitCode {
             stdout
                 .write_all(dump.as_bytes())
                 .map_err(|error| format!("cannot write token dump: {error}"))?;
+            Ok(0)
+        })(),
+        Some(Command::FlowObjDump { input }) => (|| {
+            let dump =
+                pdfdelta_bench::obj_dump::dump_objects(&input).map_err(|error| error.to_string())?;
+            stdout
+                .write_all(dump.as_bytes())
+                .map_err(|error| format!("cannot write object dump: {error}"))?;
+            Ok(0)
+        })(),
+        Some(Command::FlowGlyphDump { input }) => (|| {
+            let dump =
+                pdfdelta_bench::flow_tsv::dump_glyphs(&input).map_err(|error| error.to_string())?;
+            stdout
+                .write_all(dump.as_bytes())
+                .map_err(|error| format!("cannot write glyph dump: {error}"))?;
             Ok(0)
         })(),
         Some(Command::FlowTsvDiff { old, new }) => (|| {

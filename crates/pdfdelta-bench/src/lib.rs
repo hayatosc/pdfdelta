@@ -13,6 +13,7 @@ pub mod generalization;
 pub mod generalization_matrix;
 pub mod generalization_report;
 pub mod mutation;
+pub mod obj_dump;
 pub mod renderers;
 pub mod reorder;
 

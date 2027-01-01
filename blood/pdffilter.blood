@@ -1,0 +1,685 @@
+/// Stream filter decoding: strict FlateDecode validation (pdfdelta
+/// `strict_flate.rs` parity) plus the lopdf decoder semantics for
+/// FlateDecode (incl. PNG/TIFF predictors), ASCII85Decode, ASCIIHexDecode,
+/// RunLengthDecode, and LZWDecode. Unsupported filters fail loudly.
+namespace pdfdelta
+
+/// Reads the `/Filter` entry as an ordered list of filter names.
+/// Absent or null means uncompressed; any other shape is an error.
+fn stream_filters(dict: PdfDictPairs) -> Vec<Vec<u8>> fails { PdfError } {
+    match dict_get(dict, [70, 105, 108, 116, 101, 114]) {
+        .None => [],
+        .Some(PdfObj.Null) => [],
+        .Some(PdfObj.Name(n)) => [n],
+        .Some(PdfObj.Array(items)) => {
+            let out: Vec<Vec<u8>> = []
+            for item in items {
+                match item {
+                    PdfObj.Name(n) => out.push(n.clone()),
+                    _ => fail PdfError.Syntax,
+                }
+            }
+            out
+        },
+        .Some(_) => fail PdfError.Syntax,
+    }
+}
+
+fn is_flate(name: [u8]) -> bool {
+    std.slice.eq(name, [70, 108, 97, 116, 101, 68, 101, 99, 111, 100, 101])
+}
+
+fn is_lzw(name: [u8]) -> bool {
+    std.slice.eq(name, [76, 90, 87, 68, 101, 99, 111, 100, 101])
+}
+
+/// pdfdelta `validate_stream_flate_stages`: strict RFC1950 validation of each
+/// Flate stage and refusal of array-form DecodeParms that lopdf would drop.
+pub fn validate_stream_flate_stages(dict: PdfDictPairs, content: [u8]) fails { PdfError } {
+    let filters = stream_filters(dict)?
+    refuse_unapplied_parameters(dict, filters)?
+    let has_flate = std.slice.any(filters, |f| is_flate(f))
+    if !has_flate {
+        return
+    }
+    let decoded_prefix: std.Option<Vec<u8>> = .None
+    for i in 0..filters.len() {
+        let owned_input: Vec<u8> = match decoded_prefix.clone() {
+            .Some(p) => p,
+            .None => std.slice.to_vec(content),
+        }
+        let input = std.Vec.view_of(owned_input)
+        if is_flate(filters[i]) {
+            validate_zlib_stage(input)?
+        }
+        let later_flate = false
+        for j in (i + 1)..filters.len() {
+            if is_flate(filters[j]) {
+                later_flate = true
+                break
+            }
+        }
+        if !later_flate {
+            break
+        }
+        decoded_prefix = .Some(decode_single_stage(dict, filters[i], input)?)
+    }
+}
+
+/// lopdf-in-dict-form-only `/DecodeParms` rule: array-form Predictor or
+/// EarlyChange entries are silently dropped by the decoder, so the stream is
+/// refused instead of decoded wrongly.
+fn refuse_unapplied_parameters(dict: PdfDictPairs, filters: [Vec<u8>]) fails { PdfError } {
+    let params = match dict_get(dict, [68, 101, 99, 111, 100, 101, 80, 97, 114, 109, 115]) {
+        .Some(PdfObj.Array(items)) => items,
+        _ => return,
+    }
+    let n = std.num.min(filters.len(), params.len())
+    for i in 0..n {
+        let keys: Vec<Vec<u8>> = if is_flate(filters[i]) {
+            [[80, 114, 101, 100, 105, 99, 116, 111, 114]]
+        } else if is_lzw(filters[i]) {
+            [
+                [80, 114, 101, 100, 105, 99, 116, 111, 114],
+                [69, 97, 114, 108, 121, 67, 104, 97, 110, 103, 101],
+            ]
+        } else {
+            continue
+        }
+        let unapplied = match params[i] {
+            PdfObj.Null => false,
+            PdfObj.Dictionary(d) => {
+                let any = false
+                for key in keys {
+                    match dict_get(d, key) {
+                        .Some(PdfObj.Integer(1)) => {},
+                        .Some(PdfObj.Null) => {},
+                        .None => {},
+                        .Some(_) => any = true,
+                    }
+                }
+                any
+            },
+            _ => true,
+        }
+        if unapplied {
+            fail PdfError.Syntax
+        }
+    }
+}
+
+/// Strict zlib validation of one stage: exact header, full deflate body, and
+/// verified Adler-32 trailer; per-stage output limit enforced.
+fn validate_zlib_stage(input: [u8]) fails { PdfError } {
+    if input.is_empty() {
+        fail PdfError.StreamLength
+    }
+    if input.len() < 2 {
+        fail PdfError.Syntax
+    }
+    let cmf = input[0].to_u32()
+    let flg = input[1].to_u32()
+    if cmf & 15 != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 {
+        fail PdfError.Syntax
+    }
+    let _out = inflate_zlib(input, MAX_DECODED_STREAM_BYTES) catch {
+        _ => fail PdfError.Syntax,
+    }
+}
+
+/// Decodes exactly one stage so the next stage's input exists.
+fn decode_single_stage(dict: PdfDictPairs, filter: [u8], input: [u8]) -> Vec<u8> fails { PdfError } {
+    let params: std.Option<PdfDictPairs> = match dict_get(dict, [68, 101, 99, 111, 100, 101, 80, 97, 114, 109, 115]) {
+        .Some(PdfObj.Dictionary(d)) => .Some(d),
+        _ => .None,
+    }
+    if is_flate(filter) {
+        let out = inflate_zlib(input, MAX_DECODED_STREAM_BYTES) catch {
+            _ => fail PdfError.Syntax,
+        }
+        return apply_predictor(out, params)?
+    }
+    if is_lzw(filter) {
+        let out = lzw_decode(input, params, MAX_DECODED_STREAM_BYTES)?
+        return apply_predictor(out, params)?
+    }
+    if std.slice.eq(filter, [65, 83, 67, 73, 73, 56, 53, 68, 101, 99, 111, 100, 101]) {
+        return ascii85_decode(input, MAX_DECODED_STREAM_BYTES)?
+    }
+    if std.slice.eq(filter, [65, 83, 67, 73, 73, 72, 101, 120, 68, 101, 99, 111, 100, 101]) {
+        return asciihex_decode(input, MAX_DECODED_STREAM_BYTES)?
+    }
+    if std.slice.eq(filter, [82, 117, 110, 76, 101, 110, 103, 116, 104, 68, 101, 99, 111, 100, 101]) {
+        return runlength_decode(input, MAX_DECODED_STREAM_BYTES)?
+    }
+    fail PdfError.Syntax
+}
+
+/// Full filter-chain decode with per-stage output limits (lopdf
+/// `decode_filters` + `get_plain_content_with_limit` parity).
+pub fn decode_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
+    let filters = stream_filters(dict)?
+    let params: std.Option<PdfDictPairs> = match dict_get(dict, [68, 101, 99, 111, 100, 101, 80, 97, 114, 109, 115]) {
+        .Some(PdfObj.Dictionary(d)) => .Some(d),
+        _ => .None,
+    }
+    if filters.is_empty() {
+        if content.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        return std.slice.to_vec(content)
+    }
+    let input: Vec<u8> = std.slice.to_vec(content)
+    for filter in filters {
+        let output = if is_flate(filter) {
+            let inflated = inflate_zlib(input, limit) catch {
+                _ => fail PdfError.Syntax,
+            }
+            apply_predictor(inflated, params)?
+        } else if is_lzw(filter) {
+            let decoded = lzw_decode(input, params, limit)?
+            apply_predictor(decoded, params)?
+        } else if std.slice.eq(filter, [65, 83, 67, 73, 73, 56, 53, 68, 101, 99, 111, 100, 101]) {
+            ascii85_decode(input, limit)?
+        } else if std.slice.eq(filter, [65, 83, 67, 73, 73, 72, 101, 120, 68, 101, 99, 111, 100, 101]) {
+            asciihex_decode(input, limit)?
+        } else if std.slice.eq(filter, [82, 117, 110, 76, 101, 110, 103, 116, 104, 68, 101, 99, 111, 100, 101]) {
+            runlength_decode(input, limit)?
+        } else {
+            fail PdfError.Syntax
+        }
+        if output.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        input = output
+    }
+    input
+}
+
+/// lopdf `decompress_predictor`: TIFF 2 and PNG 10-15 reversal with
+/// dict-form parameters only.
+fn apply_predictor(move data: Vec<u8>, params: std.Option<PdfDictPairs>) -> Vec<u8> fails { PdfError } {
+    let p = params ?? return data
+    let predictor = match dict_get(p, [80, 114, 101, 100, 105, 99, 116, 111, 114]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => 1,
+    }
+    if predictor == 2 {
+        let columns = std.num.max(dict_int(p, [67, 111, 108, 117, 109, 110, 115], 1), 1).to_u64()
+        let colors = std.num.max(dict_int(p, [67, 111, 108, 111, 114, 115], 1), 1).to_u64()
+        let bits = std.num.max(dict_int(p, [66, 105, 116, 115, 80, 101, 114, 67, 111, 109, 112, 111, 110, 101, 110, 116], 8), 1).to_u64()
+        return reverse_tiff2(move data, columns, colors, bits)?
+    }
+    if predictor >= 10 && predictor <= 15 {
+        let columns = std.num.max(dict_int(p, [67, 111, 108, 117, 109, 110, 115], 1), 1).to_u64()
+        let colors = std.num.max(dict_int(p, [67, 111, 108, 111, 114, 115], 1), 1).to_u64()
+        let bits = std.num.max(dict_int(p, [66, 105, 116, 115, 80, 101, 114, 67, 111, 109, 112, 111, 110, 101, 110, 116], 8), 1).to_u64()
+        let bytes_per_row = (columns * colors * bits + 7) / 8
+        let bpp = std.num.max((colors * bits + 7) / 8, 1)
+        return png_decode_frame(data, bpp, bytes_per_row)?
+    }
+    data
+}
+
+fn add_wrap(a: u8, b: u8) -> u8 {
+    ((a.to_u32() + b.to_u32()) % 256).to_u8()
+}
+
+fn dict_int(d: PdfDictPairs, key: [u8], default: i64) -> i64 {
+    match dict_get(d, key) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => default,
+    }
+}
+
+/// TIFF predictor 2 reversal: per-component wrapping horizontal differencing.
+fn reverse_tiff2(move input_data: Vec<u8>, columns: u64, colors: u64, bits: u64) -> Vec<u8> fails { PdfError } {
+    let data = input_data
+    if bits == 8 {
+        let stride = columns * colors
+        if stride > 0 {
+            let rows = data.len() / stride
+            let rem = data.len() % stride
+            for row in 0..rows {
+                let base = row * stride
+                for i in colors..stride {
+                    data[base + i] = add_wrap(data[base + i], data[base + i - colors])
+                }
+            }
+            if rem > colors {
+                let base = rows * stride
+                for i in colors..rem {
+                    data[base + i] = add_wrap(data[base + i], data[base + i - colors])
+                }
+            }
+        }
+        return data
+    }
+    if bits == 16 {
+        let stride = columns * colors * 2
+        if stride > 0 {
+            let total_rows = (data.len() + stride - 1) / stride
+            for row in 0..total_rows {
+                let base = row * stride
+                let row_len = std.num.min(stride, data.len() - base)
+                let samples = row_len / 2
+                if samples > colors {
+                    for s in colors..samples {
+                        let pi = base + (s - colors) * 2
+                        let ci = base + s * 2
+                        let prev = data[pi].to_u16() * 256 + data[pi + 1].to_u16()
+                        let cur = data[ci].to_u16() * 256 + data[ci + 1].to_u16()
+                        let sum = (cur.to_u32() + prev.to_u32()) % 65536
+                        data[ci] = (sum / 256).to_u8()
+                        data[ci + 1] = (sum % 256).to_u8()
+                    }
+                }
+            }
+        }
+        return data
+    }
+    if bits == 1 || bits == 2 || bits == 4 {
+        let stride = (columns * colors * bits + 7) / 8
+        if stride > 0 {
+            let total_rows = (data.len() + stride - 1) / stride
+            for row in 0..total_rows {
+                let base = row * stride
+                let row_len = std.num.min(stride, data.len() - base)
+                reverse_tiff2_subbyte(mut data, base, row_len, columns, colors, bits)
+            }
+        }
+        return data
+    }
+    fail PdfError.Syntax
+}
+
+/// Sub-byte TIFF predictor 2: unpack MSB-first, wrap-sum per component,
+/// repack, keeping trailing padding bits.
+fn reverse_tiff2_subbyte(
+    mut data: Vec<u8>,
+    base: u64,
+    row_len: u64,
+    columns: u64,
+    colors: u64,
+    bits: u64,
+) {
+    let mask = (1u32 << bits.to_u32()) - 1
+    let samples = std.num.min(columns * colors, row_len * 8 / bits)
+    let acc: Vec<u32> = Vec.filled(colors, 0)
+    let out: Vec<u8> = Vec.filled(row_len, 0)
+    let in_bit: u64 = 0
+    let out_buf: u32 = 0
+    let out_bits: u32 = 0
+    let out_idx: u64 = 0
+    for s in 0..samples {
+        let byte_i = in_bit / 8
+        let off = (in_bit % 8).to_u32()
+        let lo_byte = if byte_i + 1 < row_len { data[base + byte_i + 1].to_u32() } else { 0 }
+        let window = data[base + byte_i].to_u32() * 256 + lo_byte
+        let shift = 16 - off - bits.to_u32()
+        let sample = (window >> shift) & mask
+        in_bit += bits
+        let ci = s % colors
+        acc[ci] = (acc[ci] + sample) & mask
+        out_buf = (out_buf << bits.to_u32()) | acc[ci]
+        out_bits += bits.to_u32()
+        if out_bits >= 8 {
+            out[out_idx] = (out_buf >> (out_bits - 8)).to_u8()
+            out_idx += 1
+            out_bits -= 8
+        }
+    }
+    if out_bits > 0 && out_idx < row_len {
+        let keep = 8 - out_bits
+        let orig = data[base + out_idx].to_u32() & ((1u32 << keep) - 1)
+        out[out_idx] = ((out_buf << keep) | orig).to_u8()
+    }
+    for i in 0..row_len {
+        data[base + i] = out[i]
+    }
+}
+
+/// PNG predictor frame decoding (lopdf `png::decode_frame`).
+fn png_decode_frame(content: [u8], bpp: u64, bytes_per_row: u64) -> Vec<u8> fails { PdfError } {
+    let previous: Vec<u8> = Vec.filled(bytes_per_row, 0u8)
+    let current: Vec<u8> = Vec.filled(bytes_per_row, 0u8)
+    let decoded: Vec<u8> = []
+    let pos: u64 = 0
+    while pos < content.len() {
+        let filter_type = content[pos]
+        if filter_type > 4 {
+            fail PdfError.Syntax
+        }
+        pos += 1
+        if pos + bytes_per_row > content.len() {
+            fail PdfError.Syntax
+        }
+        for i in 0..bytes_per_row {
+            current[i] = content[pos + i]
+        }
+        pos += bytes_per_row
+        png_decode_row(filter_type, bpp, previous, mut current)
+        for i in 0..bytes_per_row {
+            decoded.push(current[i])
+        }
+        let tmp = previous
+        previous = current
+        current = tmp
+    }
+    decoded
+}
+
+fn png_decode_row(filter_type: u8, bpp: u64, previous: [u8], mut current: Vec<u8>) {
+    let len = current.len()
+    let bpp_eff = std.num.min(bpp, len)
+    if filter_type == 0 {
+        return
+    }
+    if filter_type == 1 {
+        for i in bpp_eff..len {
+            current[i] = add_wrap(current[i], current[i - bpp_eff])
+        }
+        return
+    }
+    if filter_type == 2 {
+        for i in 0..len {
+            current[i] = add_wrap(current[i], previous[i])
+        }
+        return
+    }
+    if filter_type == 3 {
+        for i in 0..bpp_eff {
+            current[i] = add_wrap(current[i], previous[i] / 2)
+        }
+        for i in bpp_eff..len {
+            let avg = (current[i - bpp_eff].to_u16() + previous[i].to_u16()) / 2
+            current[i] = add_wrap(current[i], avg.to_u8())
+        }
+        return
+    }
+    for i in 0..bpp_eff {
+        current[i] = add_wrap(current[i], png_paeth(0, previous[i], 0))
+    }
+    for i in bpp_eff..len {
+        current[i] = add_wrap(current[i], png_paeth(current[i - bpp_eff], previous[i], previous[i - bpp_eff]))
+    }
+}
+
+fn png_paeth(left: u8, above: u8, upper_left: u8) -> u8 {
+    let l = left.to_i32()
+    let a = above.to_i32()
+    let ul = upper_left.to_i32()
+    let estimate = l + a - ul
+    let dl = (estimate - l).abs()
+    let da = (estimate - a).abs()
+    let dul = (estimate - ul).abs()
+    if dl <= da && dl <= dul {
+        left
+    } else if da <= dul {
+        above
+    } else {
+        upper_left
+    }
+}
+
+/// ASCII85Decode with EOD `~>`, `z` groups, and range-checked accumulation.
+fn ascii85_decode(input: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
+    let out: Vec<u8> = []
+    let buffer: u64 = 0
+    let count: u64 = 0
+    let end = if input.len() >= 2 && input[input.len() - 2] == 126 && input[input.len() - 1] == 62 {
+        input.len() - 2
+    } else {
+        input.len()
+    }
+    for i in 0..end {
+        if out.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        let ch = input[i]
+        if ch == 122 {
+            if count != 0 {
+                fail PdfError.Syntax
+            }
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            out.push(0)
+            continue
+        }
+        if is_ws_byte85(ch) {
+            continue
+        }
+        if ch < 33 || ch > 117 {
+            break
+        }
+        buffer = buffer * 85 + (ch - 33).to_u64()
+        if buffer > 4294967295 {
+            fail PdfError.Syntax
+        }
+        count += 1
+        if count == 5 {
+            out.push((buffer / 16777216).to_u8())
+            out.push(((buffer / 65536) % 256).to_u8())
+            out.push(((buffer / 256) % 256).to_u8())
+            out.push((buffer % 256).to_u8())
+            buffer = 0
+            count = 0
+        }
+    }
+    if count > 0 {
+        for _i in count..5 {
+            buffer = buffer * 85 + 84
+            if buffer > 4294967295 {
+                fail PdfError.Syntax
+            }
+        }
+        let bytes: Vec<u8> = [
+            (buffer / 16777216).to_u8(),
+            ((buffer / 65536) % 256).to_u8(),
+            ((buffer / 256) % 256).to_u8(),
+            (buffer % 256).to_u8(),
+        ]
+        for i in 0..(count - 1) {
+            out.push(bytes[i])
+        }
+    }
+    out
+}
+
+fn is_ws_byte85(b: u8) -> bool {
+    b == 32 || b == 9 || b == 10 || b == 13 || b == 12 || b == 0
+}
+
+/// ASCIIHexDecode: hex digit pairs, whitespace ignored, `>` terminates, odd
+/// trailing nibble pads low.
+fn asciihex_decode(input: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
+    let out: Vec<u8> = []
+    let high: std.Option<u8> = .None
+    for ch in input {
+        if out.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        if ch == 62 {
+            break
+        }
+        if is_ws_byte85(ch) {
+            continue
+        }
+        let nibble = hex_val(ch) ?? fail PdfError.Syntax
+        match high {
+            .Some(h) => {
+                out.push(h * 16 + nibble)
+                high = .None
+            },
+            .None => high = .Some(nibble),
+        }
+    }
+    match high {
+        .Some(h) => out.push(h * 16),
+        .None => {},
+    }
+    out
+}
+
+fn hex_val(c: u8) -> std.Option<u8> {
+    if c >= 48 && c <= 57 {
+        .Some(c - 48)
+    } else if c >= 65 && c <= 70 {
+        .Some(c - 55)
+    } else if c >= 97 && c <= 102 {
+        .Some(c - 87)
+    } else {
+        .None
+    }
+}
+
+/// RunLengthDecode: literal runs, repeat runs, 128 terminates; truncated
+/// runs decode best-effort.
+fn runlength_decode(input: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < input.len() {
+        if out.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        let length = input[i]
+        i += 1
+        if length == 128 {
+            break
+        }
+        if length <= 127 {
+            let want = length.to_u64() + 1
+            let end = std.num.min(i + want, input.len())
+            for j in i..end {
+                out.push(input[j])
+            }
+            i = end
+        } else {
+            if i >= input.len() {
+                break
+            }
+            let byte = input[i]
+            let repeat = 257 - length.to_u64()
+            for _r in 0..repeat {
+                out.push(byte)
+            }
+            i += 1
+        }
+    }
+    out
+}
+
+/// LZW decode (weezl parity): MSB-first, 9-bit initial width, optional early
+/// change, clear=256, eod=257, deferred width growth.
+fn lzw_decode(input: [u8], params: std.Option<PdfDictPairs>, limit: u64) -> Vec<u8> fails { PdfError } {
+    let early_change = match params {
+        .Some(p) => match dict_get(p, [69, 97, 114, 108, 121, 67, 104, 97, 110, 103, 101]) {
+            .Some(PdfObj.Integer(v)) => v != 0,
+            _ => true,
+        },
+        .None => true,
+    }
+    let table: Vec<Vec<u8>> = []
+    lzw_reset(mut table)
+    let width: u32 = 9
+    let out: Vec<u8> = []
+    let bit_pos: u64 = 0
+    let prev: std.Option<Vec<u8>> = .None
+    loop {
+        if bit_pos + width.to_u64() > input.len() * 8 {
+            break
+        }
+        let code = read_msb_bits(input, bit_pos, width)
+        bit_pos += width.to_u64()
+        if code == 256 {
+            lzw_reset(mut table)
+            width = 9
+            prev = .None
+            continue
+        }
+        if code == 257 {
+            break
+        }
+        let entry: Vec<u8> = if code.to_u64() < table.len() && !table[code.to_u64()].is_empty() {
+            table[code.to_u64()].clone()
+        } else if code.to_u64() == table.len() && prev.is_some() {
+            let p = prev ?? []
+            let e = p.clone()
+            e.push(p[0])
+            e
+        } else {
+            break
+        }
+        for b in entry {
+            out.push(b)
+            if out.len() > limit {
+                fail PdfError.LimitDecodedStreamBytes
+            }
+        }
+        match prev {
+            .Some(p) => {
+                let new_entry = p.clone()
+                new_entry.push(entry[0])
+                table.push(new_entry)
+                let cap = if early_change {
+                    (1u64 << width) - 1
+                } else {
+                    1u64 << width
+                }
+                if table.len() >= cap && width < 12 {
+                    width += 1
+                }
+            },
+            .None => {},
+        }
+        prev = .Some(entry)
+    }
+    out
+}
+
+fn lzw_reset(mut table: Vec<Vec<u8>>) {
+    table.clear()
+    for i in 0..256 {
+        table.push([i.to_u8()])
+    }
+    table.push([])
+    table.push([])
+}
+
+fn read_msb_bits(input: [u8], bit_pos: u64, width: u32) -> u32 {
+    let v: u32 = 0
+    for i in 0..width {
+        let byte_i = (bit_pos + i.to_u64()) / 8
+        let bit_i = 7 - ((bit_pos + i.to_u64()) % 8).to_u32()
+        v = (v << 1) | ((input[byte_i].to_u32() >> bit_i) & 1)
+    }
+    v
+}
+
+test "png paeth picks nearest predictor" {
+    assert png_paeth(10, 20, 15) == 15
+    assert png_paeth(0, 0, 0) == 0
+}
+
+test "ascii85 round-trips with z groups" {
+    // "Man " ascii85 = 9jqo^ ; z = four zeros
+    let input: Vec<u8> = [57, 106, 113, 111, 94, 122, 126, 62]
+    let out = ascii85_decode(input, 1 << 20) ?? []
+    let want: Vec<u8> = [77, 97, 110, 32, 0, 0, 0, 0]
+    assert std.slice.eq(out, want)
+}
+
+test "asciihex pads trailing nibble" {
+    let input: Vec<u8> = [52, 70, 54, 62]
+    let out = asciihex_decode(input, 1 << 20) ?? []
+    let want: Vec<u8> = [79, 96]
+    assert std.slice.eq(out, want)
+}
+
+test "runlength decodes literals repeats and stop" {
+    let input: Vec<u8> = [2, 97, 98, 99, 254, 120, 128]
+    let out = runlength_decode(input, 1 << 20) ?? []
+    let want: Vec<u8> = [97, 98, 99, 120, 120, 120]
+    assert std.slice.eq(out, want)
+}

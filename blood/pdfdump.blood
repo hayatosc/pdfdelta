@@ -1,0 +1,126 @@
+/// Canonical object-level oracle dump: serializes every materialized object,
+/// the trailer, and max_id byte-for-byte identically to the Rust harness
+/// (`pdfbench flow-obj-dump`).
+namespace pdfdelta
+
+pub const OBJECTS_HEADER: str = "#pdfdelta-objects-v1"
+
+fn push_hex(mut out: str, bytes: [u8]) {
+    let digits: Vec<u8> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    for b in bytes {
+        std.text.push_byte(mut out, digits[(b / 16).to_u64()])
+        std.text.push_byte(mut out, digits[(b % 16).to_u64()])
+    }
+}
+
+fn push_hex_u64(mut out: str, v: u64, width: u64) {
+    let digits: Vec<u8> = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+    let i: u64 = 0
+    while i < width {
+        let shift = (width - 1 - i) * 4
+        std.text.push_byte(mut out, digits[(v >> shift.to_u32()) & 15])
+        i += 1
+    }
+}
+
+fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, bytes)
+    let digest = std.crypto.Sha256.finish(mut h)
+    let out = ""
+    push_hex(mut out, digest)
+    out
+}
+
+/// Canonical serialization shared byte-for-byte with the Rust oracle.
+fn serialize(obj: PdfObj, depth: u64) -> str {
+    if depth > 16 {
+        return "deep"
+    }
+    match obj {
+        PdfObj.Null => "null",
+        PdfObj.Boolean(v) => if v { "true" } else { "false" },
+        PdfObj.Integer(v) => "i${v}",
+        PdfObj.Real(v) => {
+            let out = "f"
+            push_hex_u64(mut out, std.f64.to_bits(v), 16)
+            out
+        },
+        PdfObj.Name(bytes) => {
+            let out = "n"
+            push_hex(mut out, bytes)
+            out
+        },
+        PdfObj.String(bytes) => {
+            let out = "s"
+            push_hex(mut out, bytes)
+            out
+        },
+        PdfObj.Reference(num, gen) => "r${num}g${gen}",
+        PdfObj.Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(serialize(items[i].clone(), depth + 1))
+            }
+            out.push("]")
+            out
+        },
+        PdfObj.Dictionary(dict) => serialize_dict(dict, depth),
+        PdfObj.Stream(dict, content, _start) => {
+            let out = "t"
+            out.push(serialize_dict(dict, depth + 1))
+            out.push("raw${content.len()}:")
+            out.push(sha256_hex(content))
+            let decoded: std.Option<Vec<u8>> = try {
+                .Some(decode_stream_bytes(dict, content, MAX_DECODED_STREAM_BYTES)?)
+            } catch {
+                _ => .None,
+            }
+            match decoded {
+                .Some(d) => {
+                    out.push("dec${d.len()}:")
+                    out.push(sha256_hex(d))
+                },
+                .None => out.push("decERR"),
+            }
+            out
+        },
+    }
+}
+
+fn serialize_dict(dict: PdfDictPairs, depth: u64) -> str {
+    let out = "{"
+    for i in 0..dict.pairs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_hex(mut out, dict.pairs[i].0)
+        out.push("=")
+        out.push(serialize(dict.pairs[i].1.clone(), depth + 1))
+    }
+    out.push("}")
+    out
+}
+
+/// Writes the canonical object dump of one loaded document.
+pub fn dump_objects(doc: LoadedPdf) -> str {
+    let out = "${OBJECTS_HEADER}\n"
+    out.push("max_id\t${doc.max_id}\n")
+    out.push("trailer\t")
+    out.push(serialize_dict(doc.trailer, 0))
+    out.push("\n")
+    let keys = std.Map.keys(doc.objects)
+    std.slice.sort_u64(mut keys)
+    for key in keys {
+        let obj = doc.objects.get(key) ?? continue
+        let num = key / 65536
+        let gen = key % 65536
+        out.push("obj\t${num}\t${gen}\t")
+        out.push(serialize(obj, 0))
+        out.push("\n")
+    }
+    out
+}

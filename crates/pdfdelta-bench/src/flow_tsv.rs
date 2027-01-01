@@ -100,6 +100,89 @@ fn write_token(out: &mut String, token: &Token) -> Result<()> {
     Ok(())
 }
 
+/// First line of a glyph dump; versions the row layout.
+pub const GLYPHS_HEADER: &str = "#pdfdelta-glyphs-v1";
+
+fn push_hex(out: &mut String, bytes: &[u8]) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    for byte in bytes {
+        out.push(HEX[(byte >> 4) as usize] as char);
+        out.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+}
+
+/// Writes the extracted glyph and vector-line inventory of one PDF.
+///
+/// This is the intermediate oracle for cross-language extraction ports: it
+/// captures exactly the evidence the token pipeline consumes, before line or
+/// block reconstruction. Text and raw codes are hex-encoded so rows stay
+/// tab-separated even for whitespace or control scalars.
+pub fn dump_glyphs(input: &Path) -> Result<String> {
+    use pdfdelta_core::model::DecodedText;
+
+    let bytes = fs::read(input).map_err(|error| {
+        BenchError::InvalidInput(format!("cannot read {}: {error}", input.display()))
+    })?;
+    let document = extract_document(&bytes)?;
+    let mut out = String::with_capacity(document.items().len() * 64);
+    out.push_str(GLYPHS_HEADER);
+    out.push('\n');
+    for glyph in document.items() {
+        out.push_str("glyph");
+        let _ = write!(
+            out,
+            "\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            glyph.id.0,
+            glyph.page.0,
+            glyph.font_id.0,
+            glyph.font_size,
+            glyph.render_mode as u8,
+            glyph.crop_status as u8,
+            glyph.path_clip_status as u8,
+            glyph.bbox.min.x,
+            glyph.bbox.min.y,
+            glyph.bbox.max.x,
+            glyph.bbox.max.y,
+            glyph.baseline.x,
+            glyph.baseline.y,
+            glyph.direction.x,
+        );
+        let _ = write!(out, "\t{}\t{}", glyph.direction.y, glyph.render_order);
+        out.push('\t');
+        push_hex(&mut out, &glyph.raw_code);
+        out.push('\t');
+        match &glyph.text {
+            DecodedText::Mapped(text) => {
+                out.push('M');
+                push_hex(&mut out, text.as_bytes());
+            }
+            DecodedText::Unmapped {
+                font_hash,
+                glyph_id,
+            } => {
+                out.push('U');
+                push_hex(&mut out, &font_hash.0);
+                let _ = write!(out, "-{glyph_id}");
+            }
+        }
+        out.push('\n');
+    }
+    for line in document.vector_lines() {
+        let _ = writeln!(
+            out,
+            "vline\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            line.page.0,
+            line.from.x,
+            line.from.y,
+            line.to.x,
+            line.to.y,
+            line.width,
+            line.render_order
+        );
+    }
+    Ok(out)
+}
+
 /// Parses one token dump back into tokens.
 ///
 /// Presentation evidence that never influences the diff (`font_size`, `raw`,

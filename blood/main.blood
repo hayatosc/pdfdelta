@@ -122,8 +122,50 @@ fn write_stderr(s: str) needs { std.os.Libc } {
     std.os.write_stderr(std.bytes.Bytes.view_of(bytes))
 }
 
+fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _done = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let args = std.os.args()
+    if args.len() == 2 && args[0] == "inflate" {
+        // Validation harness: inflate one zlib stream and write raw bytes.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let raw = std.bytes.Bytes.view_of(bytes)
+            let out = inflate_zlib(raw, 67108864)?
+            write_bytes_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            _ => {
+                write_stderr("error: inflate failed\n")
+                2
+            },
+        }
+    }
+    if args.len() == 2 && args[0] == "pdfobj-dump" {
+        // Validation harness: canonical object-level oracle dump of one PDF.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
+            let text = dump_objects(doc)
+            write_stdout(text)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            _ => {
+                write_stderr("error: pdf load failed\n")
+                2
+            },
+        }
+    }
     if args.len() != 3 || args[0] != "diff" {
         write_stderr("usage: pdfdelta-blood diff <old.tsv> <new.tsv>\n")
         return 2
