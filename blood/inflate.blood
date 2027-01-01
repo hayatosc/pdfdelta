@@ -299,15 +299,22 @@ fn inflate_huffman(
             let didx = dsym.to_u64()
             let distance = DIST_BASE[didx].to_u64()
                 + read_bits(mut r, DIST_EXTRA[didx])?.to_u64()
-            if distance > out.len() {
-                fail InflateError.BadDistance
-            }
             if out.len() + length > max_out {
                 fail InflateError.OutputLimit
             }
-            let start = out.len() - distance
+            // miniz_oxide leniency (flate2's backend): the decode writes into a
+            // 32768-byte zero-initialized ring indexed by `(pos - dist) & 32767`,
+            // so a back-reference reaching before the output start reads zeros
+            // instead of failing with "invalid distance too far back". Since
+            // deflate distances never exceed 32768, `out.len() < distance`
+            // implies `out.len() < 32768`, hence the ring slot was never written
+            // in this stream and reads as zero.
             for i in 0..length {
-                out.push(out[start + i])
+                if out.len() >= distance {
+                    out.push(out[out.len() - distance])
+                } else {
+                    out.push(0u8)
+                }
             }
         }
     }
@@ -379,84 +386,15 @@ pub fn inflate_zlib_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { Inf
     }
 }
 
-/// Vec growth for `extend_from_slice`/`reserve`: amortized doubling with a
-/// minimum non-zero capacity of 8 for byte vecs.
-fn vec_grow_cap(cap: u64, len: u64, additional: u64) -> u64 {
-    if cap - len >= additional {
-        return cap
-    }
-    let required = len + additional
-    let doubled = cap * 2
-    let grown = if required > doubled { required } else { doubled }
-    if grown < 8 {
-        8
-    } else {
-        grown
-    }
-}
 
-/// Simulates `read_to_end` over a flate2 decoder: walks the chunk boundaries
-/// the standard library produces for a Vec seeded with `start_cap` capacity,
-/// and returns the output position at which the chunk covering `target`
-/// (the last successfully produced output byte) started. Bytes produced in
-/// that chunk are discarded by flate2 when its final decompress run errors.
-fn chunk_run_start(start_cap: u64, target: u64) -> u64 {
-    let len: u64 = 0
-    let cap = start_cap
-    let max_read_size: u64 = 8192
-    let probe_state = true
-    if target == 0 {
-        // the error happened while producing the very first byte: it belongs
-        // to the first run, whatever size that run had.
-        return 0
-    }
-    loop {
-        let spare = cap - len
-        // in-loop probe path: only while the capacity has never grown.
-        if spare < 32 && probe_state {
-            // a probe read copies up to 32 bytes into the vec through
-            // extend_from_slice; probe iterations end the stream or grow cap.
-            let chunk_start = len
-            if target < len + 32 {
-                return chunk_start
-            }
-            len += 32
-            cap = vec_grow_cap(cap, len - 32, 32)
-            if cap != start_cap {
-                probe_state = false
-            }
-            continue
-        }
-        if spare < 32 {
-            cap = vec_grow_cap(cap, len, 32)
-        }
-        let spare2 = cap - len
-        let dst = if max_read_size < spare2 { max_read_size } else { spare2 }
-        if target < len + dst {
-            return len
-        }
-        len += dst
-        // after the first real read the std heuristics lift the cap entirely.
-        max_read_size = 18446744073709551615
-        probe_state = false
-    }
-}
-
-/// lopdf `decompress_zlib` leniency, emulating flate2 + `read_to_end`
-/// exactly: the decoder produces output in chunks bounded by Vec growth, and
-/// a mid-stream inflate error discards every byte of the chunk being filled
-/// when the error trips. When nothing survives, the payload is retried as raw
-/// deflate skipping the two zlib header bytes. Fails only when the output
-/// crosses `max_out` bytes.
 pub fn inflate_zlib_lenient(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } {
     if data.is_empty() {
         return []
     }
-    let start_cap = std.num.min(data.len() * 2, max_out + 1)
-    let first = flate2_lenient_attempt(data, start_cap, true)
+    let first = flate2_lenient_attempt(data, true)
     let out = first
     if out.is_empty() && data.len() > 2 {
-        out = flate2_lenient_attempt(data[2..data.len()], start_cap, false)
+        out = flate2_lenient_attempt(data[2..data.len()], false)
     }
     if out.len() > max_out {
         fail InflateError.OutputLimit
@@ -466,7 +404,7 @@ pub fn inflate_zlib_lenient(data: [u8], max_out: u64) -> Vec<u8> fails { Inflate
 
 /// One chunked-decode attempt; `wrapped` selects the zlib wrapper or raw
 /// deflate machine.
-fn flate2_lenient_attempt(data: [u8], start_cap: u64, wrapped: bool) -> Vec<u8> {
+fn flate2_lenient_attempt(data: [u8], wrapped: bool) -> Vec<u8> {
     let out: Vec<u8> = []
     let capped = 18446744073709551615
     let err: std.Option<InflateError> = try {
@@ -480,9 +418,15 @@ fn flate2_lenient_attempt(data: [u8], start_cap: u64, wrapped: bool) -> Vec<u8> 
         e => .Some(e),
     }
     let variant = err ?? return out
-    if variant == InflateError.TruncatedAdler {
-        // the deflate payload completed; only the checksum trailer is missing,
-        // which errors in a later zero-output read — nothing is discarded.
+    // read_to_end delivery semantics over miniz_oxide (flate2): miniz decodes
+    // into its own zero-initialized 32768-byte ring and zio only hands output
+    // to the caller when a decompress iteration returns a non-error status —
+    // when the ring fills, when input runs out, or at stream end. An erroring
+    // iteration's freshly produced bytes are discarded with the read.
+    if variant == InflateError.Truncated || variant == InflateError.TruncatedAdler {
+        // Input-exhaustion errors: the decode stopped because the input ran
+        // out, so the final producing iteration returned Ok and delivered
+        // everything; the error surfaces in a later zero-output read.
         return out
     }
     if variant == InflateError.OutputLimit {
@@ -491,7 +435,10 @@ fn flate2_lenient_attempt(data: [u8], start_cap: u64, wrapped: bool) -> Vec<u8> 
     if out.is_empty() {
         return []
     }
-    let keep = chunk_run_start(start_cap, out.len() - 1)
+    // Hard corruption errors fire mid-decode inside the erroring iteration.
+    // Output reaches the caller only in whole 32768-byte ring deliveries, so
+    // anything past the last ringful is lost.
+    let keep = (out.len() / 32768) * 32768
     std.slice.to_vec(out[0..keep])
 }
 

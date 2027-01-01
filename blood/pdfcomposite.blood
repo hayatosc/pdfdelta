@@ -112,7 +112,7 @@ fn composite_encoding_next_code(enc: CompositeEncoding, input: [u8]) -> (u64, u1
     let cid: u32 = match enc {
         CompositeEncoding.CompositeIdentity(_) => code,
         CompositeEncoding.CompositeUniJis(cmap) => {
-            match hayro_cmap_lookup_cid_code(cmap, code, width.to_u8()) {
+            match hayro_lookup_cid_code(cmap, code, width.to_u8()) {
                 .Some(cid) => cid,
                 .None => fail PdfError.UnresolvedContent,
             }
@@ -137,7 +137,7 @@ fn composite_predefined_load(limits: FontDecoderLimits) -> CompositeEncoding fai
     if 15927 > limits.cmap.max_entries {
         fail PdfError.LimitCmapEntries
     }
-    let cmap = hayro_cmap_parse_noembed(composite_encoding_bytes())?
+    let cmap = hayro_cmap_parse(composite_encoding_bytes()) ?? fail PdfError.UnresolvedContent
     CompositeEncoding.CompositeUniJis(cmap)
 }
 
