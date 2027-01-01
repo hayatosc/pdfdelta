@@ -97,13 +97,19 @@ OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
 
-## Numerical algorithm references
+## glibc hypot
 
-`oracle_hypot` in `blood/extract/interpreter.blood` implements the MyHypot3
+`blood/extract/hypot.blood` is derived from glibc
+`sysdeps/ieee754/dbl-64/e_hypot.c`, which implements a variant of the MyHypot3
 correction published in Carlos F. Borges, "An Improved Algorithm for
-hypot(a,b)" (<https://arxiv.org/abs/1904.09481>). The Blood implementation is
-original to this project and does not incorporate GNU C Library code, so the
-GNU Lesser General Public License does not apply to it.
+hypot(a,b)" (<https://arxiv.org/abs/1904.09481>).
+
+Source: <https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/ieee754/dbl-64/e_hypot.c>
+
+Copyright (C) 2021-2027 Free Software Foundation, Inc.
+
+This portion is licensed under the GNU Lesser General Public License, version
+2.1 or later. The license text is in `licenses/LGPL-2.1-or-later.txt`.
 
 ## Adobe Glyph List 2.0
 

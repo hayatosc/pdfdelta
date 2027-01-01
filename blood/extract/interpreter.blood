@@ -1059,44 +1059,6 @@ fn glyph_crop_status(glyph: Rect, crop: Rect) -> GlyphCropStatus {
     }
 }
 
-fn hypot_correction(ax: f64, ay: f64) -> f64 {
-    let h0 = std.f64.sqrt(ax * ax + ay * ay)
-    if h0 <= 2.0 * ay {
-        let delta = h0 - ay
-        let near_axis = ax * (2.0 * delta - ax)
-        let cross_axis = (delta - 2.0 * (ax - ay)) * delta
-        h0 - (near_axis + cross_axis) / (2.0 * h0)
-    } else {
-        let delta = h0 - ax
-        let near_axis = 2.0 * delta * (ax - 2.0 * ay)
-        let cross_axis = (4.0 * delta - ay) * ay + delta * delta
-        h0 - (near_axis + cross_axis) / (2.0 * h0)
-    }
-}
-
-// Carlos F. Borges' MyHypot3 correction is used for ordinary magnitudes so this
-// matches the Linux Rust oracle; extreme magnitudes use the standard compensated hypot.
-fn oracle_hypot(x: f64, y: f64) -> f64 {
-    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
-        if x == std.f64.INFINITY || x == 0.0 - std.f64.INFINITY || y == std.f64.INFINITY || y == 0.0 - std.f64.INFINITY {
-            return std.f64.INFINITY
-        }
-        return x + y
-    }
-    let ax = std.f64.max(std.f64.abs(x), std.f64.abs(y))
-    let ay = std.f64.min(std.f64.abs(x), std.f64.abs(y))
-    if ax > 1.0e150 || ay < 1.0e-150 {
-        return std.f64.hypot(x, y)
-    }
-    if ay == 0.0 {
-        return ax
-    }
-    if ay <= ax * 5.551115123125783e-17 {
-        return ax + ay
-    }
-    hypot_correction(ax, ay)
-}
-
 fn normalized_vector(x: f64, y: f64) -> Vec2 fails { PdfError } {
     let length = oracle_hypot(x, y)
     if !std.f64.is_finite(length) || length <= F64_EPSILON {

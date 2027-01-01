@@ -1,0 +1,53 @@
+// Portions of this file are derived from glibc
+// sysdeps/ieee754/dbl-64/e_hypot.c.
+// Copyright (C) 2021-2027 Free Software Foundation, Inc.
+// SPDX-License-Identifier: LGPL-2.1-or-later
+
+namespace pdfdelta
+
+fn hypot_kernel(ax: f64, ay: f64) -> f64 {
+    let h0 = std.f64.sqrt(ax * ax + ay * ay)
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    if h0 <= 2.0 * ay {
+        let delta = h0 - ay
+        t1 = ax * (2.0 * delta - ax)
+        t2 = (delta - 2.0 * (ax - ay)) * delta
+    } else {
+        let delta = h0 - ax
+        t1 = 2.0 * delta * (ax - 2.0 * ay)
+        t2 = (4.0 * delta - ay) * ay + delta * delta
+    }
+    h0 - (t1 + t2) / (2.0 * h0)
+}
+
+pub fn oracle_hypot(x: f64, y: f64) -> f64 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        if x == std.f64.INFINITY || x == 0.0 - std.f64.INFINITY || y == std.f64.INFINITY || y == 0.0 - std.f64.INFINITY {
+            return std.f64.INFINITY
+        }
+        return x + y
+    }
+    let ax = std.f64.max(std.f64.abs(x), std.f64.abs(y))
+    let ay = std.f64.min(std.f64.abs(x), std.f64.abs(y))
+    let scale = std.f64.from_bits(0x1a70000000000000u64)
+    let large_val = std.f64.from_bits(0x5fe0000000000000u64)
+    let tiny_val = std.f64.from_bits(0x2340000000000000u64)
+    let eps = std.f64.from_bits(0x3c90000000000000u64)
+    if ax > large_val {
+        if ay <= ax * eps {
+            return ax + ay
+        }
+        return hypot_kernel(ax * scale, ay * scale) / scale
+    }
+    if ay < tiny_val {
+        if ax >= ay / eps {
+            return ax + ay
+        }
+        return hypot_kernel(ax / scale, ay / scale) * scale
+    }
+    if ay <= ax * eps {
+        return ax + ay
+    }
+    hypot_kernel(ax, ay)
+}
