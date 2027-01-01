@@ -171,6 +171,19 @@ fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoErr
     let _done = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
 }
 
+
+/// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
+fn flow_extract_tokens(move data: Vec<u8>) -> Vec<Token> fails { PdfError } {
+    let doc = load_document(data)?
+    let pdf = backend_build(move doc, move parse_limits_default())?
+    let outcome = extract_outcome(move pdf, move extraction_limits_default())?
+    if outcome.issues.len() > 0 {
+        fail PdfError.UnresolvedContent
+    }
+    let stream = tokens_for_document(outcome.document)?
+    stream.tokens
+}
+
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
     let args = std.os.args()
     if args.len() == 2 && args[0] == "inflate" {
@@ -318,6 +331,41 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc 
             },
             e => {
                 write_stderr("error: pdf tokenization failed: ")
+                write_stderr(pdf_error_name(e))
+                write_stderr("\n")
+                2
+            },
+        }
+    }
+    if args.len() == 3 && args[0] == "pdfflow-diff" {
+        // End-to-end oracle: extract + tokenize + diff two PDFs, printing
+        // the canonical script encoding (`pdfbench flow-tsv-diff` parity
+        // driven entirely by the Blood-native pipeline).
+        return try {
+            let old_bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let new_bytes = std.sys.Fs.read_regular_bounded(args[2], MAX_DUMP_BYTES)?
+            let old_tokens = flow_extract_tokens(std.slice.to_vec(std.bytes.Bytes.view_of(old_bytes)))?
+            let new_tokens = flow_extract_tokens(std.slice.to_vec(std.bytes.Bytes.view_of(new_bytes)))?
+            let result = provide { std.tasks.PoolTasks } {
+                diff(old_tokens, new_tokens)
+            }
+            match result {
+                .Err(error) => {
+                    write_stderr("error: diff failed self-verification\n")
+                    3
+                },
+                .Ok(d) => {
+                    write_stdout(render_diff(d))?
+                    0
+                },
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_stderr("error: pdf flow failed: ")
                 write_stderr(pdf_error_name(e))
                 write_stderr("\n")
                 2
