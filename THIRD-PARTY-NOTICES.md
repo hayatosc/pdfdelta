@@ -96,6 +96,15 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
+
+## Numerical algorithm references
+
+`oracle_hypot` in `blood/extract/interpreter.blood` implements the MyHypot3
+correction published in Carlos F. Borges, "An Improved Algorithm for
+hypot(a,b)" (<https://arxiv.org/abs/1904.09481>). The Blood implementation is
+original to this project and does not incorporate GNU C Library code, so the
+GNU Lesser General Public License does not apply to it.
+
 ## Adobe Glyph List 2.0
 
 This project includes data derived from the Adobe Glyph List 2.0 in

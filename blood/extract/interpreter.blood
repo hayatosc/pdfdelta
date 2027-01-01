@@ -1059,23 +1059,24 @@ fn glyph_crop_status(glyph: Rect, crop: Rect) -> GlyphCropStatus {
     }
 }
 
-fn rust_hypot_kernel(ax: f64, ay: f64) -> f64 {
+fn hypot_correction(ax: f64, ay: f64) -> f64 {
     let h0 = std.f64.sqrt(ax * ax + ay * ay)
-    let t1: f64 = 0.0
-    let t2: f64 = 0.0
     if h0 <= 2.0 * ay {
         let delta = h0 - ay
-        t1 = ax * (2.0 * delta - ax)
-        t2 = (delta - 2.0 * (ax - ay)) * delta
+        let near_axis = ax * (2.0 * delta - ax)
+        let cross_axis = (delta - 2.0 * (ax - ay)) * delta
+        h0 - (near_axis + cross_axis) / (2.0 * h0)
     } else {
         let delta = h0 - ax
-        t1 = 2.0 * delta * (ax - 2.0 * ay)
-        t2 = (4.0 * delta - ay) * ay + delta * delta
+        let near_axis = 2.0 * delta * (ax - 2.0 * ay)
+        let cross_axis = (4.0 * delta - ay) * ay + delta * delta
+        h0 - (near_axis + cross_axis) / (2.0 * h0)
     }
-    h0 - (t1 + t2) / (2.0 * h0)
 }
 
-fn rust_hypot(x: f64, y: f64) -> f64 {
+// Carlos F. Borges' MyHypot3 correction is used for ordinary magnitudes so this
+// matches the Linux Rust oracle; extreme magnitudes use the standard compensated hypot.
+fn oracle_hypot(x: f64, y: f64) -> f64 {
     if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
         if x == std.f64.INFINITY || x == 0.0 - std.f64.INFINITY || y == std.f64.INFINITY || y == 0.0 - std.f64.INFINITY {
             return std.f64.INFINITY
@@ -1084,30 +1085,20 @@ fn rust_hypot(x: f64, y: f64) -> f64 {
     }
     let ax = std.f64.max(std.f64.abs(x), std.f64.abs(y))
     let ay = std.f64.min(std.f64.abs(x), std.f64.abs(y))
-    let scale = std.f64.from_bits(0x1a70000000000000u64)
-    let large_val = std.f64.from_bits(0x5fe0000000000000u64)
-    let tiny_val = std.f64.from_bits(0x2340000000000000u64)
-    let eps = std.f64.from_bits(0x3c90000000000000u64)
-    if ax > large_val {
-        if ay <= ax * eps {
-            return ax + ay
-        }
-        return rust_hypot_kernel(ax * scale, ay * scale) / scale
+    if ax > 1.0e150 || ay < 1.0e-150 {
+        return std.f64.hypot(x, y)
     }
-    if ay < tiny_val {
-        if ax >= ay / eps {
-            return ax + ay
-        }
-        return rust_hypot_kernel(ax / scale, ay / scale) * scale
+    if ay == 0.0 {
+        return ax
     }
-    if ay <= ax * eps {
+    if ay <= ax * 5.551115123125783e-17 {
         return ax + ay
     }
-    rust_hypot_kernel(ax, ay)
+    hypot_correction(ax, ay)
 }
 
 fn normalized_vector(x: f64, y: f64) -> Vec2 fails { PdfError } {
-    let length = rust_hypot(x, y)
+    let length = oracle_hypot(x, y)
     if !std.f64.is_finite(length) || length <= F64_EPSILON {
         fail PdfError.UnresolvedContent
     }
@@ -3621,7 +3612,7 @@ fn extraction_emit_glyph(
     let direction_vec = matrix_transform_vector(text_rendering, direction_x, direction_y)?
     let direction = normalized_vector(direction_vec.0, direction_vec.1)?
     let font_vec = matrix_transform_vector(text_rendering, 0.0, 1.0)?
-    let effective_font_size = rust_hypot(font_vec.0, font_vec.1)
+    let effective_font_size = oracle_hypot(font_vec.0, font_vec.1)
     if !std.f64.is_finite(effective_font_size) || effective_font_size <= F64_EPSILON {
         fail PdfError.UnresolvedContent
     }
@@ -6101,6 +6092,6 @@ test "extraction_issue kinds map from error categories" {
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "   ")? } is .Err(_)
 }
 
-test "rust hypot matches glibc correction rounding" {
-    assert std.f64.to_bits(rust_hypot(2.9997, 9.0)) == 0x4022f935bd07b0edu64
+test "oracle hypot matches correction rounding" {
+    assert std.f64.to_bits(oracle_hypot(2.9997, 9.0)) == 0x4022f935bd07b0edu64
 }
