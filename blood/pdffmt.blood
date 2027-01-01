@@ -1,0 +1,179 @@
+//! Rust-`Display`-compatible f64 formatting: shortest round-trip digits in
+//! plain decimal notation (never scientific), matching `format!("{}", x)`.
+//! Strategy: take correctly-rounded precision-p significant digits from
+//! `push_f64_sci` for increasing p, keep the first p whose plain decimal
+//! rendering parses back to the identical bit pattern.
+
+namespace pdfdelta
+
+fn digit_bytes_of(b: u8) -> u8 {
+    b + 48
+}
+
+/// Extracts (sign_negative, digits, exponent) from `[-]d[.ddd]e±X` sci text.
+fn parse_sci(text: [u8]) -> (bool, Vec<u8>, i64) fails { PdfError } {
+    let i: u64 = 0
+    let negative = false
+    if text.len() > 0 && text[0] == 45 {
+        negative = true
+        i = 1
+    }
+    let digits: Vec<u8> = []
+    let exp: i64 = 0
+    let in_exp = false
+    let exp_negative = false
+    let seen_first = false
+    while i < text.len() {
+        let c = text[i]
+        if c == 46 {
+            // skip decimal point
+        } else if c == 101 {
+            in_exp = true
+        } else if in_exp && c == 45 {
+            exp_negative = true
+        } else if in_exp && c == 43 {
+            // skip plus
+        } else if c >= 48 && c <= 57 {
+            if in_exp {
+                exp = exp * 10 + (c - 48).to_i64()
+            } else {
+                digits.push(c - 48)
+                seen_first = true
+            }
+        } else {
+            fail PdfError.Syntax
+        }
+        i = i + 1
+    }
+    if !seen_first {
+        fail PdfError.Syntax
+    }
+    if exp_negative {
+        exp = 0 - exp
+    }
+    (negative, digits, exp)
+}
+
+fn render_plain(negative: bool, digits: [u8], exp: i64) -> str {
+    let out = ""
+    if negative {
+        std.text.push_byte(mut out, 45)
+    }
+    let p = digits.len().to_i64()
+    if exp >= p - 1 {
+        // all digits in the integer part, zero-padded
+        for d in digits {
+            std.text.push_byte(mut out, digit_bytes_of(d))
+        }
+        let z: i64 = 0
+        while z < exp - (p - 1) {
+            std.text.push_byte(mut out, 48)
+            z = z + 1
+        }
+    } else if exp >= 0 {
+        let ipoint = (exp + 1).to_u64()
+        let i: u64 = 0
+        while i < ipoint {
+            std.text.push_byte(mut out, digit_bytes_of(digits[i]))
+            i = i + 1
+        }
+        std.text.push_byte(mut out, 46)
+        while i < digits.len() {
+            std.text.push_byte(mut out, digit_bytes_of(digits[i]))
+            i = i + 1
+        }
+    } else {
+        std.text.push(mut out, "0.")
+        let z: i64 = 0
+        while z < 0 - exp - 1 {
+            std.text.push_byte(mut out, 48)
+            z = z + 1
+        }
+        for d in digits {
+            std.text.push_byte(mut out, digit_bytes_of(d))
+        }
+    }
+    out
+}
+
+/// Formats `x` exactly as Rust's `{}` Display does for finite f64 values.
+pub fn fmt_f64_display(x: f64) -> str {
+    if std.f64.is_nan(x) {
+        return "NaN"
+    }
+    if std.f64.is_infinite(x) {
+        if x > 0.0 {
+            return "inf"
+        }
+        return "-inf"
+    }
+    let bits = std.f64.to_bits(x)
+    if x == 0.0 {
+        if bits >= 9223372036854775808 {
+            return "-0"
+        }
+        return "0"
+    }
+    let p: u8 = 1
+    while p <= 17 {
+        let sci = ""
+        std.text.push_f64_sci(mut sci, x, p - 1)
+        let sci_bytes = std.bytes.of_str(sci)
+        let fallback: (bool, Vec<u8>, i64) = (false, [48 - 48], 0)
+        let parsed = try {
+            parse_sci(sci_bytes)?
+        } catch {
+            _ => fallback,
+        }
+        let plain = render_plain(parsed.0, parsed.1, parsed.2)
+        let _p = plain.len()
+        let roundtrip: Option<f64> = try {
+            .Some(std.num.parse_f64(sci)?)
+        } catch {
+            std.Malformed { .. } => .None,
+        }
+        match roundtrip {
+            .Some(v) => {
+                if std.f64.to_bits(v) == bits {
+                    return plain
+                }
+            },
+            .None => {},
+        }
+        p = p + 1
+    }
+    // 17 significant digits always round-trip for binary64; unreachable in practice
+    let sci = ""
+    std.text.push_f64_sci(mut sci, x, 16)
+    let parsed = parse_sci(std.bytes.of_str(sci)) ?? (false, [0], 0)
+    render_plain(parsed.0, parsed.1, parsed.2)
+}
+
+test "rust display compatibility" {
+    let cases: Vec<(f64, str)> = [
+        (3.0, "3"),
+        (0.1, "0.1"),
+        (1.0 / 3.0, "0.3333333333333333"),
+        (0.5, "0.5"),
+        (100.0, "100"),
+        (-42.5, "-42.5"),
+        (1234.5678, "1234.5678"),
+        (0.30000000000000004, "0.30000000000000004"),
+        (1e15, "1000000000000000"),
+        (1e16, "10000000000000000"),
+        (1e21, "1000000000000000000000"),
+        (0.000001, "0.000001"),
+        (0.0000001, "0.0000001"),
+        (0.00007, "0.00007"),
+        (123456789012345680000.0, "123456789012345680000"),
+        (5e-324, "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000005"),
+        (2.2250738585072014e-308, "0.000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000022250738585072014"),
+    ]
+    for case in cases {
+        std.test.assert_eq_str("fmt", fmt_f64_display(case.0), case.1)
+    }
+    std.test.assert_eq_str("fmt", fmt_f64_display(0.0), "0")
+    std.test.assert_eq_str("fmt", fmt_f64_display(-0.0), "-0")
+    std.test.assert_eq_str("fmt", fmt_f64_display(1e100), "10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+    std.test.assert_eq_str("fmt", fmt_f64_display(1.7976931348623157e308), "179769313486231570000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000")
+}
