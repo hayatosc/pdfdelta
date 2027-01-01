@@ -431,7 +431,7 @@ fn hayro_find_in_ranges_index_cid(entries: [HayroCidRange], code: u32) -> Option
     .None
 }
 
-fn hayro_find_in_ranges_index_bf(entries: [HayroBfRange], code: u32) -> Option<u64> {
+fn hayro_find_in_ranges_index_bf(entries: Vec<HayroBfRange>, code: u32) -> Option<u64> {
     let size = entries.len()
     if size == 0 {
         return .None
@@ -440,7 +440,7 @@ fn hayro_find_in_ranges_index_bf(entries: [HayroBfRange], code: u32) -> Option<u
     let right: u64 = size
     while left < right {
         let mid = left + (right - left) / 2
-        let r = entries[mid]
+        let r = entries.get_view(mid) ?? return .None
         if code < r.start {
             right = mid
         } else if code > r.end {
@@ -453,7 +453,7 @@ fn hayro_find_in_ranges_index_bf(entries: [HayroBfRange], code: u32) -> Option<u
 }
 
 /// `CMap::lookup_cid_code`.
-pub fn hayro_lookup_cid_code(cmap: HayroCMap, code: u32, byte_len: u8) -> Option<u32> {
+pub fn hayro_lookup_cid_code(cmap: view HayroCMap, code: u32, byte_len: u8) -> Option<u32> {
     let bl = byte_len.to_u64()
     if bl < 1 || bl > 4 {
         return .None
@@ -499,14 +499,14 @@ pub fn hayro_lookup_cid_code(cmap: HayroCMap, code: u32, byte_len: u8) -> Option
 }
 
 /// `CMap::lookup_bf_string` (recursing into the base cmap).
-pub fn hayro_lookup_bf_string(cmap: HayroCMap, code: u32) -> Option<HayroBfString> {
+pub fn hayro_lookup_bf_string(cmap: view HayroCMap, code: u32) -> Option<HayroBfString> {
     hayro_lookup_bf_string_inner(cmap, code, true)
 }
 
-fn hayro_lookup_bf_string_inner(cmap: HayroCMap, code: u32, recurse: bool) -> Option<HayroBfString> {
+fn hayro_lookup_bf_string_inner(cmap: view HayroCMap, code: u32, recurse: bool) -> Option<HayroBfString> {
     match hayro_find_in_ranges_index_bf(cmap.bf_entries, code) {
         .Some(idx) => {
-            let entry = cmap.bf_entries[idx]
+            let entry = cmap.bf_entries.get_view(idx) ?? return .None
             // u16::try_from(code - entry.range.start).ok()?
             if code < entry.start {
                 return .None
@@ -3412,3 +3412,16 @@ test "hayro parse usecmap without preceding name fails" {
     assert hayro_cmap_parse(data).is_none()
 }
 
+
+@budget(max_heap_allocs: 0)
+priv fn hayro_bf_search_zero_alloc(entries: Vec<HayroBfRange>) -> Option<u64> {
+    hayro_find_in_ranges_index_bf(entries, 25)
+}
+
+test "hayro bf range binary search does not allocate" {
+    let entries: Vec<HayroBfRange> = []
+    entries.push(HayroBfRange { start: 0, end: 10, dst_base: [65u16].to_vec() })
+    entries.push(HayroBfRange { start: 20, end: 30, dst_base: [97u16].to_vec() })
+    let found = hayro_bf_search_zero_alloc(entries) ?? 999
+    assert found == 1
+}

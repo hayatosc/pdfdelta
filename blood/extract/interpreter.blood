@@ -1059,8 +1059,55 @@ fn glyph_crop_status(glyph: Rect, crop: Rect) -> GlyphCropStatus {
     }
 }
 
+fn rust_hypot_kernel(ax: f64, ay: f64) -> f64 {
+    let h0 = std.f64.sqrt(ax * ax + ay * ay)
+    let t1: f64 = 0.0
+    let t2: f64 = 0.0
+    if h0 <= 2.0 * ay {
+        let delta = h0 - ay
+        t1 = ax * (2.0 * delta - ax)
+        t2 = (delta - 2.0 * (ax - ay)) * delta
+    } else {
+        let delta = h0 - ax
+        t1 = 2.0 * delta * (ax - 2.0 * ay)
+        t2 = (4.0 * delta - ay) * ay + delta * delta
+    }
+    h0 - (t1 + t2) / (2.0 * h0)
+}
+
+fn rust_hypot(x: f64, y: f64) -> f64 {
+    if !std.f64.is_finite(x) || !std.f64.is_finite(y) {
+        if x == std.f64.INFINITY || x == 0.0 - std.f64.INFINITY || y == std.f64.INFINITY || y == 0.0 - std.f64.INFINITY {
+            return std.f64.INFINITY
+        }
+        return x + y
+    }
+    let ax = std.f64.max(std.f64.abs(x), std.f64.abs(y))
+    let ay = std.f64.min(std.f64.abs(x), std.f64.abs(y))
+    let scale = std.f64.from_bits(0x1a70000000000000u64)
+    let large_val = std.f64.from_bits(0x5fe0000000000000u64)
+    let tiny_val = std.f64.from_bits(0x2340000000000000u64)
+    let eps = std.f64.from_bits(0x3c90000000000000u64)
+    if ax > large_val {
+        if ay <= ax * eps {
+            return ax + ay
+        }
+        return rust_hypot_kernel(ax * scale, ay * scale) / scale
+    }
+    if ay < tiny_val {
+        if ax >= ay / eps {
+            return ax + ay
+        }
+        return rust_hypot_kernel(ax / scale, ay / scale) * scale
+    }
+    if ay <= ax * eps {
+        return ax + ay
+    }
+    rust_hypot_kernel(ax, ay)
+}
+
 fn normalized_vector(x: f64, y: f64) -> Vec2 fails { PdfError } {
-    let length = std.f64.hypot(x, y)
+    let length = rust_hypot(x, y)
     if !std.f64.is_finite(length) || length <= F64_EPSILON {
         fail PdfError.UnresolvedContent
     }
@@ -3574,7 +3621,7 @@ fn extraction_emit_glyph(
     let direction_vec = matrix_transform_vector(text_rendering, direction_x, direction_y)?
     let direction = normalized_vector(direction_vec.0, direction_vec.1)?
     let font_vec = matrix_transform_vector(text_rendering, 0.0, 1.0)?
-    let effective_font_size = std.f64.hypot(font_vec.0, font_vec.1)
+    let effective_font_size = rust_hypot(font_vec.0, font_vec.1)
     if !std.f64.is_finite(effective_font_size) || effective_font_size <= F64_EPSILON {
         fail PdfError.UnresolvedContent
     }
@@ -3741,11 +3788,13 @@ fn extraction_emit_glyph(
 }
 
 /// Scanlist lookup helpers for the font/bound-font/extgstate caches.
-fn font_cache_lookup(cache: Vec<(FontCacheKey, CachedFont)>, key: FontCacheKey) -> Option<CachedFont> {
-    for pair in cache {
-        if fontcachekey_eq(pair.0, key) {
-            return .Some(pair.1.clone())
+fn font_cache_index(cache: Vec<(FontCacheKey, CachedFont)>, key: FontCacheKey) -> Option<u64> {
+    let i: u64 = 0
+    while i < cache.len() {
+        if fontcachekey_eq(cache[i].0, key) {
+            return .Some(i)
         }
+        i = i + 1
     }
     .None
 }
@@ -3774,7 +3823,7 @@ fn bound_font_lookup(cache: Vec<(BoundFontKey, BoundFont)>, key: BoundFontKey) -
 /// decode_font (lines 2896-3086).
 fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]) -> DecodedRun fails { PdfError } {
     let key = selection.cache_key.clone()
-    if font_cache_lookup(ext.font_cache, key).is_none() {
+    if font_cache_index(ext.font_cache, key).is_none() {
         if ext.font_cache.len() >= ext.limits.max_fonts {
             fail PdfError.LimitFonts
         }
@@ -3825,12 +3874,12 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
 
     let remaining_glyphs = txt_saturating_sub_u64(ext.limits.max_glyphs, ext.consumed_glyphs)
     let remaining_mapped_text_bytes = txt_saturating_sub_u64(ext.limits.max_total_decoded_bytes, ext.decoded_bytes)
-    let cached = font_cache_lookup(ext.font_cache, key) ?? fail PdfError.UnresolvedContent
-    let font_id = cached.id
-    let ascent = fontdecoder_ascent_1000_em(cached.decoder)
-    let descent = fontdecoder_descent_1000_em(cached.decoder)
-    let writing_mode = fontdecoder_writing_mode(cached.decoder)
-    let glyphs = fontdecoder_decode(cached.decoder, bytes, remaining_glyphs, remaining_mapped_text_bytes)?
+    let cached_index = font_cache_index(ext.font_cache, key) ?? fail PdfError.UnresolvedContent
+    let font_id = ext.font_cache[cached_index].1.id
+    let ascent = fontdecoder_ascent_1000_em(ext.font_cache[cached_index].1.decoder)
+    let descent = fontdecoder_descent_1000_em(ext.font_cache[cached_index].1.decoder)
+    let writing_mode = fontdecoder_writing_mode(ext.font_cache[cached_index].1.decoder)
+    let glyphs = fontdecoder_decode(ext.font_decoder_cache, ext.font_cache[cached_index].1.decoder, bytes, remaining_glyphs, remaining_mapped_text_bytes)?
     let consumed = txt_checked_add_u64(ext.consumed_glyphs, glyphs.len()) ?? fail PdfError.LimitGlyphs
     if consumed > ext.limits.max_glyphs {
         fail PdfError.LimitGlyphs
@@ -3867,10 +3916,10 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
     let have_loaded_identity = false
     let font_hash: Option<Vec<u8>> = .None
     if needs_program_identity {
-        let cached2 = font_cache_lookup(ext.font_cache, key) ?? fail PdfError.UnresolvedContent
-        if cached2.font_hash is .Some(hash) {
+        let cached2_index = font_cache_index(ext.font_cache, key) ?? fail PdfError.UnresolvedContent
+        if ext.font_cache[cached2_index].1.font_hash is .Some(hash) {
             font_hash = .Some(hash.clone())
-        } else if cached2.identity_source is .Some(source) {
+        } else if ext.font_cache[cached2_index].1.identity_source is .Some(source) {
             let identity = load_font_identity(ext.pdf, source, txt_saturating_sub_u64(remaining_mapped_text_bytes, mapped_text_bytes))?
             loaded_identity_hash = identity.hash.clone()
             loaded_identity_bytes = identity.decoded_bytes
@@ -5116,7 +5165,8 @@ fn extraction_reserve_next_page(mut ext: Extraction, completed_pages: u64, total
         return
     }
     let average_glyphs = (ext.glyphs.len() + completed_pages - 1) / completed_pages
-    let estimated_total = average_glyphs * total_pages
+    let lookahead_pages = std.num.min(total_pages, completed_pages + 2)
+    let estimated_total = std.num.min(std.u64.saturating_mul(average_glyphs, lookahead_pages), ext.limits.max_glyphs)
     if estimated_total > ext.glyphs.len() && ext.glyphs.cap() < estimated_total {
         ext.glyphs.reserve(estimated_total - ext.glyphs.len())
     }
@@ -6049,4 +6099,8 @@ test "extraction_issue kinds map from error categories" {
     // Blank descriptions are rejected.
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "")? } is .Err(_)
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "   ")? } is .Err(_)
+}
+
+test "rust hypot matches glibc correction rounding" {
+    assert std.f64.to_bits(rust_hypot(2.9997, 9.0)) == 0x4022f935bd07b0edu64
 }
