@@ -453,6 +453,7 @@ fn finish_stream(
                     if starts_with_pub(probe, [101, 110, 100, 115, 116, 114, 101, 97, 109]) {
                         c.pos = after + 9
                         let content = std.slice.to_vec(data[content_start..after])
+                        dict_set(mut dict, [76u8, 101, 110, 103, 116, 104].to_vec(), PdfObj.Integer(content.len().to_i64()))
                         return PdfObj.Stream(dict, content, std.u64.MAX)
                     }
                     return recover_stream(mut c, dict, recover_stream_length, recovery_end, content_start)
@@ -532,6 +533,7 @@ fn recover_stream(
     match recovered {
         .Some(data_end) => {
             let content = std.slice.to_vec(data[content_start..data_end])
+            dict_set(mut dict, [76u8, 101, 110, 103, 116, 104].to_vec(), PdfObj.Integer(content.len().to_i64()))
             .Some(PdfObj.Stream(dict, content, std.u64.MAX))
         },
         .None => .None,
@@ -1240,6 +1242,7 @@ fn reread_stream_content(data: [u8], mut store: ObjStore, num: u32, gen: u16) fa
                 return
             }
             let new_content = std.slice.to_vec(data[start..end])
+            dict_set(mut dict, [76u8, 101, 110, 103, 116, 104].to_vec(), PdfObj.Integer(new_content.len().to_i64()))
             store.objects.insert(key, PdfObj.Stream(dict, new_content, std.u64.MAX))
         },
         _ => {},
