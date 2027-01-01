@@ -2409,7 +2409,7 @@ pub fn simplefont_decode(dec: SimpleFontDecoder, input: [u8], max_output_glyphs:
     for code in input {
         let mapping = match dec.to_unicode {
             .Some(cmap) => match cmap.exact_mapping_entry([code]) {
-                .Some(m) => m.clone(),
+                .Some(m) => m,
                 .None => fallback_mapping(dec, code),
             },
             .None => fallback_mapping(dec, code),

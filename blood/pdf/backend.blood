@@ -540,7 +540,7 @@ fn strict_header_version(raw: [u8]) -> PdfVersionInfo fails { PdfError } {
     parse_version_text(raw[0..i], raw[i + 1..raw.len()])?
 }
 
-pub fn backend_load(move data: Vec<u8>, move limits: ParseLimits) -> ParsedPdfDoc fails { PdfError } {
+pub fn backend_load(data: [u8], move limits: ParseLimits) -> ParsedPdfDoc fails { PdfError } {
     let load_limits = limits.clone()
     let doc = load_document_with_limits(data, load_limits)?
     backend_build(move doc, move limits)?

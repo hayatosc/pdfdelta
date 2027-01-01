@@ -163,6 +163,12 @@ fn write_stderr(s: str) needs { std.sys.Stdio } {
     let _ok = (try std.sys.Stdio.write_err_bytes(s)).is_ok()
 }
 
+fn write_extraction_incomplete(issue: ExtractionIssue) needs { std.sys.Stdio } {
+    write_stderr("invalid benchmark input: extraction is incomplete: ")
+    write_stderr(issue.description)
+    write_stderr("\n")
+}
+
 fn cli_args() -> Vec<str> needs { std.sys.Env } {
     let args: Vec<str> = []
     let i: u64 = 0
@@ -185,7 +191,7 @@ fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoErr
 
 
 /// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
-fn flow_extract_tokens(move data: Vec<u8>) -> Vec<Token> fails { PdfError } {
+fn flow_extract_tokens(data: [u8]) -> Vec<Token> fails { PdfError } {
     let pdf = backend_load(data, parse_limits_default())?
     let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
     if outcome.issues.len() > 0 {
@@ -239,7 +245,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // Validation harness: canonical object-level oracle dump of one PDF.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
+            let doc = load_document(std.bytes.Bytes.view_of(bytes))?
             let text = dump_objects(doc)
             write_stdout(text)?
             0
@@ -260,7 +266,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // Validation harness: page count, version, and per-page object ids.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let pdf = backend_load(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)), parse_limits_default())?
+            let pdf = backend_load(std.bytes.Bytes.view_of(bytes), parse_limits_default())?
             let out = ""
             std.text.push(mut out, "version ")
             std.text.push_u64(mut out, pdf.version.major.to_u64())
@@ -295,10 +301,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // one PDF, byte-identical to `pdfbench flow-glyph-dump`.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let pdf = backend_load(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)), parse_limits_default())?
+            let pdf = backend_load(std.bytes.Bytes.view_of(bytes), parse_limits_default())?
             let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
-                write_stderr("error: extraction is incomplete\n")
+                write_extraction_incomplete(outcome.issues[0])
                 2
             } else {
                 write_stdout(dump_glyphs(outcome.document))?
@@ -322,10 +328,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // PDF, byte-identical to `pdfbench flow-tsv-dump`.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let pdf = backend_load(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)), parse_limits_default())?
+            let pdf = backend_load(std.bytes.Bytes.view_of(bytes), parse_limits_default())?
             let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
-                write_stderr("error: extraction is incomplete\n")
+                write_extraction_incomplete(outcome.issues[0])
                 2
             } else {
                 let stream = tokens_for_document(outcome.document)?
@@ -352,8 +358,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         return try {
             let old_bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
             let new_bytes = std.sys.Fs.read_regular_bounded(args[2], MAX_DUMP_BYTES)?
-            let old_tokens = flow_extract_tokens(std.slice.to_vec(std.bytes.Bytes.view_of(old_bytes)))?
-            let new_tokens = flow_extract_tokens(std.slice.to_vec(std.bytes.Bytes.view_of(new_bytes)))?
+            let old_tokens = flow_extract_tokens(std.bytes.Bytes.view_of(old_bytes))?
+            let new_tokens = flow_extract_tokens(std.bytes.Bytes.view_of(new_bytes))?
             let result = provide { std.tasks.PoolTasks } {
                 diff(old_tokens, new_tokens)
             }

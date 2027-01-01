@@ -123,6 +123,7 @@ fn validate_zlib_stage(input: [u8]) fails { PdfError } {
         fail PdfError.Syntax
     }
     let _out = inflate_zlib(input, MAX_DECODED_STREAM_BYTES) catch {
+        InflateError.OutputLimit {} => fail PdfError.LimitDecodedStreamBytes,
         _ => fail PdfError.Syntax,
     }
 }
@@ -178,6 +179,7 @@ pub fn decode_validated_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u
             fail PdfError.Syntax
         }
         let inflated = inflate_zlib(content, MAX_DECODED_STREAM_BYTES) catch {
+            InflateError.OutputLimit {} => fail PdfError.LimitDecodedStreamBytes,
             _ => fail PdfError.Syntax,
         }
         if inflated.len() > limit {

@@ -21,7 +21,16 @@ run = [
   "cd blood && blood test",
   "cd blood && blood build",
   "blood/check-oracle.sh",
+  "python3 blood/check-mutation.py",
 ]
+
+[tasks.test-blood-mutation]
+description = "Run the Rust/Blood differential mutation oracle"
+run = "python3 blood/check-mutation.py"
+
+[tasks.test-blood-realworld]
+description = "Run the Rust/Blood real-world corpus parity oracle"
+run = "python3 blood/check-realworld.py"
 
 [tasks.fmt]
 description = "Check Rust formatting"

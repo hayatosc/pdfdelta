@@ -1049,6 +1049,7 @@ fn validate_object_stream_index(
     count: u64,
     max_decoded_stream_bytes: u64,
 ) -> (Vec<u32>, u64) fails { PdfError } {
+    let decoded = decode_validated_stream_bytes(dict, content, max_decoded_stream_bytes)?
     let first = match dict_get(dict, [70, 105, 114, 115, 116]) {
         .Some(PdfObj.Integer(v)) => v,
         _ => fail PdfError.InvalidObjectStream,
@@ -1056,7 +1057,6 @@ fn validate_object_stream_index(
     if first < 0 {
         fail PdfError.InvalidObjectStream
     }
-    let decoded = decode_validated_stream_bytes(dict, content, max_decoded_stream_bytes)?
     if first.to_u64() > decoded.len() {
         fail PdfError.InvalidObjectStream
     }
@@ -1352,14 +1352,12 @@ fn resolve_in_map(
 }
 
 /// Public entry: load a whole PDF into an object map plus trailer.
-pub fn load_document_with_limits(data: Vec<u8>, limits: ParseLimits) -> LoadedPdf fails { PdfError } {
+pub fn load_document_with_limits(data: [u8], limits: ParseLimits) -> LoadedPdf fails { PdfError } {
     if data.len() > limits.max_input_bytes {
         fail PdfError.LimitInputBytes
     }
-    let view = std.Vec.view_of(data)
-    let header_pos = find_substring_fwd(view, [37, 80, 68, 70, 45], 0) ?? fail PdfError.InvalidHeader
-    let trimmed = std.slice.to_vec(view[header_pos..view.len()])
-    let tv = std.Vec.view_of(trimmed)
+    let header_pos = find_substring_fwd(data, [37, 80, 68, 70, 45], 0) ?? fail PdfError.InvalidHeader
+    let tv = data[header_pos..data.len()]
     let version_token = parse_header(tv)?
     let resolved: std.Option<(Xref, PdfDictPairs, u64)> = try {
         .Some(resolve_xref_and_trailer(tv)?)
@@ -1418,7 +1416,6 @@ pub fn load_document_with_limits(data: Vec<u8>, limits: ParseLimits) -> LoadedPd
     }
     let version = parse_version_token(version_token)
     LoadedPdf {
-        data: trimmed,
         base_offset: header_pos,
         objects: store.objects,
         trailer,
@@ -1457,7 +1454,6 @@ fn parse_version_token(token: [u8]) -> (u8, u8) {
 
 /// The loaded document surface used by the extraction pipeline.
 pub struct LoadedPdf {
-    data: Vec<u8>,
     base_offset: u64,
     objects: std.Map<u64, PdfObj>,
     trailer: PdfDictPairs,
@@ -1471,7 +1467,7 @@ pub struct LoadedPdf {
     version_raw: Vec<u8>,
 }
 
-pub fn load_document(data: Vec<u8>) -> LoadedPdf fails { PdfError } {
+pub fn load_document(data: [u8]) -> LoadedPdf fails { PdfError } {
     load_document_with_limits(data, parse_limits_default())?
 }
 
