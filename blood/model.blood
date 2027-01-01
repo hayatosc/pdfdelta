@@ -1,0 +1,192 @@
+/// Token model of the pdfdelta token-stream diff engine, ported from
+/// `crates/pdfdelta-diff` (Rust). Field-for-field parity applies only to the
+/// evidence the diff algorithm reads; presentation evidence that never
+/// influences the diff is not part of this port.
+namespace pdfdelta
+
+/// Axis-aligned glyph bounds in PDF user space.
+@derive(Copy, Eq)
+pub struct Rect {
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+}
+
+/// One word or punctuation token in document reading order.
+pub struct Token {
+    text: str,
+    page: u32,
+    bounds: Option<Rect>,
+    block: u64,
+    line_break_after: bool,
+    page_break_after: bool,
+}
+
+/// A half-open token range, the port of `Range<usize>`.
+@derive(Copy, Eq, Hash, Ord)
+pub struct Span {
+    start: u64,
+    end: u64,
+}
+
+pub fn Span.len(s: Span) -> u64 { s.end - s.start }
+pub fn Span.is_empty(s: Span) -> bool { s.start == s.end }
+
+/// One change of a token-stream edit script.
+@derive(Copy)
+pub enum Change {
+    /// Old tokens removed without a matching new run.
+    Delete { old: Span }
+    /// New tokens added without a matching new run.
+    Insert { new: Span }
+    /// Old tokens replaced by new tokens.
+    Replace { old: Span, new: Span }
+    /// A contiguous run removed from one place and inserted at another.
+    Move { old: Span, new: Span }
+    /// A run whose text is unchanged but whose reading-order position moved.
+    ReadingOrder { old: Span, new: Span }
+    /// Token text is unchanged; only line or page boundaries moved.
+    LayoutOnly { old: Span, new: Span }
+}
+
+/// Old token range covered by this change; empty for an insertion.
+pub fn Change.old_range(c: Change) -> Span {
+    match c {
+        .Delete { old, .. } => old,
+        .Replace { old, .. } => old,
+        .Move { old, .. } => old,
+        .ReadingOrder { old, .. } => old,
+        .LayoutOnly { old, .. } => old,
+        .Insert { .. } => Span { start: 0, end: 0 },
+    }
+}
+
+/// New token range covered by this change; empty for a deletion.
+pub fn Change.new_range(c: Change) -> Span {
+    match c {
+        .Insert { new, .. } => new,
+        .Replace { new, .. } => new,
+        .Move { new, .. } => new,
+        .ReadingOrder { new, .. } => new,
+        .LayoutOnly { new, .. } => new,
+        .Delete { .. } => Span { start: 0, end: 0 },
+    }
+}
+
+/// Numeric kind tag used for equality and canonical output.
+pub fn Change.kind(c: Change) -> u8 {
+    match c {
+        .Delete { .. } => 0,
+        .Insert { .. } => 1,
+        .Replace { .. } => 2,
+        .Move { .. } => 3,
+        .ReadingOrder { .. } => 4,
+        .LayoutOnly { .. } => 5,
+    }
+}
+
+/// Kind label used in the canonical diff encoding.
+pub fn Change.kind_name(c: Change) -> str {
+    match c {
+        .Delete { .. } => "delete",
+        .Insert { .. } => "insert",
+        .Replace { .. } => "replace",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+/// Structural equality of two changes.
+pub fn change_eq(a: Change, b: Change) -> bool {
+    a.kind() == b.kind() && a.old_range() == b.old_range() && a.new_range() == b.new_range()
+}
+
+/// Whether two change lists are equal elementwise.
+pub fn changes_eq(a: [Change], b: [Change]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if !change_eq(a[i], b[i]) {
+            return false
+        }
+    }
+    true
+}
+
+/// Interns the token texts of both streams into one shared vocabulary.
+///
+/// Equal texts receive equal ids on both sides, and ids are assigned in
+/// first-seen order over `old` then `new`.
+pub fn intern_tokens(old: [Token], new: [Token]) -> (Vec<u32>, Vec<u32>) {
+    let ids: Map<str, u32> = Map.new()
+    let old_ids: Vec<u32> = []
+    for token in old {
+        old_ids.push(intern(mut ids, token.text))
+    }
+    let new_ids: Vec<u32> = []
+    for token in new {
+        new_ids.push(intern(mut ids, token.text))
+    }
+    (old_ids, new_ids)
+}
+
+fn intern(mut ids: Map<str, u32>, text: str) -> u32 {
+    let found = ids.lookup(text)
+    if found is .Some(id) {
+        return id
+    }
+    let id = ids.len().to_u32()
+    ids.insert(text.clone(), id)
+    id
+}
+
+/// Marks the first token of every reconstructed block.
+pub fn block_starts(tokens: [Token]) -> Vec<bool> {
+    let starts: Vec<bool> = Vec.filled(tokens.len(), false)
+    for i in 0..tokens.len() {
+        starts[i] = i == 0 || tokens[i - 1].block != tokens[i].block
+    }
+    starts
+}
+
+/// Builds a default token for tests.
+priv fn tok(text: str) -> Token {
+    Token {
+        text: text.clone(),
+        page: 0,
+        bounds: .None,
+        block: 0,
+        line_break_after: false,
+        page_break_after: false,
+    }
+}
+
+test "intern assigns first-seen ids over old then new" {
+    let old: Vec<Token> = [tok("a"), tok("b"), tok("a")]
+    let new: Vec<Token> = [tok("b"), tok("c")]
+    let (old_ids, new_ids) = intern_tokens(old, new)
+    assert old_ids == [0, 1, 0]
+    assert new_ids == [1, 2]
+}
+
+test "block starts mark transitions" {
+    let t0 = tok("a")
+    let t1 = tok("b")
+    t1.block = 1
+    let t2 = tok("c")
+    t2.block = 1
+    let starts = block_starts([t0, t1, t2])
+    assert starts == [true, true, false]
+}
+
+test "change ranges" {
+    let c = Change.Move { old: Span { start: 2, end: 7 }, new: Span { start: 1, end: 6 } }
+    assert c.old_range() == Span { start: 2, end: 7 }
+    assert c.new_range().len() == 5
+    assert c.kind() == 3
+    assert c.kind_name() == "move"
+    assert change_eq(c, Change.Move { old: Span { start: 2, end: 7 }, new: Span { start: 1, end: 6 } })
+}

@@ -1,0 +1,221 @@
+/// Command-line harness: diffs two token dumps in the v1 exchange format and
+/// prints the canonical script encoding, byte-identical to the Rust harness
+/// (`pdfbench flow-tsv-diff`).
+namespace pdfdelta
+
+/// Input failures; surfaced as exit code 2.
+@derive(Copy)
+pub enum InputError {
+    BadHeader,
+    BadLine { line: u64 },
+    VerifyFailed,
+}
+
+/// Token dumps are small; one GiB is a generous cap.
+const MAX_DUMP_BYTES: u64 = 1_073_741_824
+
+fn read_dump(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_DUMP_BYTES)?
+    std.bytes.Bytes.to_str(bytes)?
+}
+
+fn parse_field_u64(s: str, line_number: u64) -> u64 fails { InputError } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail InputError.BadLine { line: line_number },
+    }
+}
+
+fn parse_field_u32(s: str, line_number: u64) -> u32 fails { InputError } {
+    try {
+        std.num.parse_u32(s)?
+    } catch {
+        _ => fail InputError.BadLine { line: line_number },
+    }
+}
+
+fn parse_field_f64(s: str, line_number: u64) -> f64 fails { InputError } {
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        _ => fail InputError.BadLine { line: line_number },
+    }
+}
+
+fn parse_token_line(line: str, line_number: u64) -> Token fails { InputError } {
+    let fields = std.text.split(line, "\t")
+    if fields.len() != 9 {
+        fail InputError.BadLine { line: line_number }
+    }
+    let bounds: Option<Rect> = if fields[5].is_empty() {
+        if !fields[6].is_empty() || !fields[7].is_empty() || !fields[8].is_empty() {
+            fail InputError.BadLine { line: line_number }
+        }
+        Option.None
+    } else {
+        Option.Some(Rect {
+            x0: parse_field_f64(fields[5], line_number)?,
+            y0: parse_field_f64(fields[6], line_number)?,
+            x1: parse_field_f64(fields[7], line_number)?,
+            y1: parse_field_f64(fields[8], line_number)?,
+        })
+    }
+    Token {
+        text: fields[0].clone(),
+        page: parse_field_u32(fields[1], line_number)?,
+        block: parse_field_u64(fields[2], line_number)?,
+        line_break_after: parse_field_u64(fields[3], line_number)? != 0,
+        page_break_after: parse_field_u64(fields[4], line_number)? != 0,
+        bounds,
+    }
+}
+
+/// Parses one token dump back into tokens.
+pub fn parse_tokens(text: str) -> Vec<Token> fails { InputError } {
+    let lines = std.text.lines(text)
+    if lines.len() == 0 || lines[0] != "#pdfdelta-tokens-v1" {
+        fail InputError.BadHeader
+    }
+    let tokens: Vec<Token> = []
+    for i in 1..lines.len() {
+        tokens.push(parse_token_line(lines[i], i + 1)?)
+    }
+    tokens
+}
+
+fn render_kind_stats(mut out: str, name: str, ks: ChangeStats) {
+    out.push("stats\t${name}\t${ks.changes}\t${ks.old_tokens}\t${ks.new_tokens}\n")
+}
+
+/// Prints the canonical script encoding of a verified diff.
+pub fn render_diff(d: Diff) -> str {
+    let out = "#pdfdelta-diff-v1\n"
+    for change in d.changes {
+        let old = change.old_range()
+        let new = change.new_range()
+        let kind = change.kind_name()
+        out.push("change\t${kind}\t${old.start}\t${old.end}\t${new.start}\t${new.end}\n")
+    }
+    let stats = d.stats()
+    out.push("stats\told_tokens\t${stats.old_tokens}\n")
+    out.push("stats\tnew_tokens\t${stats.new_tokens}\n")
+    out.push("stats\tequal_tokens\t${stats.equal_tokens}\n")
+    render_kind_stats(mut out, "delete", stats.delete)
+    render_kind_stats(mut out, "insert", stats.insert)
+    render_kind_stats(mut out, "replace", stats.replace)
+    render_kind_stats(mut out, "move", stats.moves)
+    render_kind_stats(mut out, "reading-order", stats.reading_order)
+    render_kind_stats(mut out, "layout-only", stats.layout_only)
+    out
+}
+
+fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let bytes = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_str(mut bytes, s)
+    let _done = std.sys.Stdio.write_out_or_broken_pipe(std.bytes.Bytes.view_of(bytes))?
+}
+
+fn write_stderr(s: str) needs { std.os.Libc } {
+    let bytes = std.bytes.Bytes.new()
+    std.bytes.Bytes.push_str(mut bytes, s)
+    std.os.write_stderr(std.bytes.Bytes.view_of(bytes))
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.os.Libc } {
+    let args = std.os.args()
+    if args.len() != 3 || args[0] != "diff" {
+        write_stderr("usage: pdfdelta-blood diff <old.tsv> <new.tsv>\n")
+        return 2
+    }
+    try {
+        let old_text = read_dump(args[1])?
+        let new_text = read_dump(args[2])?
+        let parse_start_ns = std.perf.now_ns()
+        let old_tokens = parse_tokens(old_text)?
+        let new_tokens = parse_tokens(new_text)?
+        let diff_start_ns = std.perf.now_ns()
+        let result = provide { std.tasks.PoolTasks } {
+            diff(old_tokens, new_tokens)
+        }
+        let diff_end_ns = std.perf.now_ns()
+        if result is .Err(error) {
+            fail InputError.VerifyFailed
+        }
+        if result is .Ok(d) {
+            write_stdout(render_diff(d))?
+            let parse_ns = diff_start_ns - parse_start_ns
+            let diff_ns = diff_end_ns - diff_start_ns
+            write_stderr("parse_ns\t${parse_ns}\ndiff_ns\t${diff_ns}\n")
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr("error: cannot read input\n")
+            1
+        },
+        std.Malformed { .. } => {
+            write_stderr("error: input is not valid utf-8\n")
+            2
+        },
+        InputError.BadHeader {} | InputError.BadLine { .. } => {
+            write_stderr("error: invalid token dump\n")
+            2
+        },
+        InputError.VerifyFailed {} => {
+            write_stderr("error: diff failed self-verification\n")
+            3
+        },
+    }
+}
+
+test "parse a minimal dump" {
+    let dump = "#pdfdelta-tokens-v1\nhello\t0\t0\t0\t0\t\t\t\t\nworld\t0\t0\t1\t0\t1.5\t2.25\t3.5\t4.75\n"
+    let tokens = parse_tokens(dump) ?? []
+    assert tokens.len() == 2
+    assert tokens[0].text == "hello"
+    assert tokens[0].bounds is .None
+    assert tokens[1].line_break_after
+    assert !tokens[1].page_break_after
+    if tokens[1].bounds is .Some(b) {
+        assert b.x0 == 1.5
+        assert b.y1 == 4.75
+    } else {
+        assert false
+    }
+}
+
+test "reject a bad header" {
+    let outcome = try {
+        let _tokens = parse_tokens("nope\n")?
+        false
+    } catch {
+        InputError.BadHeader {} => true,
+        InputError.BadLine { .. } | InputError.VerifyFailed {} => false,
+    }
+    assert outcome
+}
+
+test "render encoding matches the harness layout" {
+    let stats = diff_stats_new(3, 3, [
+        Change.Replace { old: Span { start: 1, end: 2 }, new: Span { start: 1, end: 3 } },
+    ])
+    let d = Diff {
+        spine: [(0, 0), (2, 3)],
+        changes: [Change.Replace { old: Span { start: 1, end: 2 }, new: Span { start: 1, end: 3 } }],
+        stats,
+    }
+    let text = render_diff(d)
+    let lines = std.text.lines(text)
+    assert lines[0] == "#pdfdelta-diff-v1"
+    assert lines[1] == "change\treplace\t1\t2\t1\t3"
+    assert lines[2] == "stats\told_tokens\t3"
+    assert lines[3] == "stats\tnew_tokens\t3"
+    assert lines[4] == "stats\tequal_tokens\t2"
+    assert lines[5] == "stats\tdelete\t0\t0\t0"
+    assert lines[6] == "stats\tinsert\t0\t0\t0"
+    assert lines[7] == "stats\treplace\t1\t1\t2"
+    assert lines[8] == "stats\tmove\t0\t0\t0"
+    assert lines[9] == "stats\treading-order\t0\t0\t0"
+    assert lines[10] == "stats\tlayout-only\t0\t0\t0"
+}

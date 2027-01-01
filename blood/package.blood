@@ -1,0 +1,6 @@
+Package {
+    name: "pdfdelta-blood"
+    version: "0.1.0"
+    entry: "pdfdelta.main"
+    ffi: Ffi {}
+}

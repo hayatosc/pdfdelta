@@ -1,0 +1,1538 @@
+/// Diff orchestration, ported from `crates/pdfdelta-diff/src/lib.rs`.
+///
+/// Two alignment strategies are evaluated under three move rules; the script
+/// with the fewest changed tokens wins, ties prefer the richer rule and then
+/// the block-aware strategy. Boundary bridge rewrites reconcile equal tokens
+/// the spine left on opposite sides of a run, same-row transpositions become
+/// reading-order changes, and the final script is verified by replay.
+namespace pdfdelta
+
+/// Alignment strategy tags; `strategy_rank` prefers Runs on ties.
+const STRATEGY_RUNS: u8 = 0
+const STRATEGY_INFORMATION: u8 = 1
+
+/// Ordering used to break equal changed-token counts between strategies.
+fn strategy_rank(strategy: u8) -> u8 {
+    if strategy == STRATEGY_RUNS { 0 } else { 1 }
+}
+
+/// The permissive move rule: any detected run may be a move.
+const BASELINE_RULE: MoveRule = MoveRule { allow_same_page: false, min_information: 0 }
+
+/// The information-weighted move rule.
+const INFORMATION_RULE: MoveRule = MoveRule {
+    allow_same_page: false,
+    min_information: MOVE_MIN_INFORMATION_WEIGHT,
+}
+
+/// The contents-page rule: also promote same-page dot-leader runs that sit
+/// beside numeric or low-information changes.
+const CONTENTS_RULE: MoveRule = MoveRule {
+    allow_same_page: true,
+    min_information: MOVE_MIN_INFORMATION_WEIGHT,
+}
+
+/// Maximum number of changes for which the rotation rewrite is attempted.
+const ROTATION_MAX_CHANGES: u64 = 2_048
+
+/// Maximum number of accepted rewrites in one bridge pass.
+const MAX_BRIDGE_REWRITES: u64 = 256
+
+/// Maximum number of accepted rotation rewrites in one bridge pass.
+const MAX_ROTATION_REWRITES: u64 = 32
+
+/// Maximum equal-text insert candidates checked for one delete.
+const MAX_ROTATION_CANDIDATES: u64 = 16
+
+/// Maximum number of accepted transposition rewrites in one bridge pass.
+const MAX_TRANSPOSITION_REWRITES: u64 = 64
+
+/// The token streams and derived alignment inputs of one diff.
+pub struct DiffStreams {
+    old: [Token],
+    new: [Token],
+    old_ids: [u32],
+    new_ids: [u32],
+    weights: [u64],
+}
+
+/// Verified diff of two token sequences.
+pub struct Diff {
+    /// Equal pairs `(old_index, new_index)`, strictly increasing on both
+    /// sides.
+    spine: Vec<(u64, u64)>,
+    /// Changes covering every non-spine token exactly once.
+    changes: Vec<Change>,
+    stats: DiffStats,
+}
+
+/// Token and change counts of this diff.
+pub fn Diff.stats(d: Diff) -> DiffStats { d.stats }
+
+/// Number of changes and covered tokens of one change kind.
+@derive(Copy, Eq)
+pub struct ChangeStats {
+    changes: u64 = 0,
+    old_tokens: u64 = 0,
+    new_tokens: u64 = 0,
+}
+
+/// Token and change counts of a verified diff.
+@derive(Copy, Eq)
+pub struct DiffStats {
+    /// Number of old tokens.
+    old_tokens: u64 = 0,
+    /// Number of new tokens.
+    new_tokens: u64 = 0,
+    /// Old tokens whose text survives into the new stream.
+    equal_tokens: u64 = 0,
+    /// Deletions.
+    delete: ChangeStats = ChangeStats {},
+    /// Insertions.
+    insert: ChangeStats = ChangeStats {},
+    /// Replacements.
+    replace: ChangeStats = ChangeStats {},
+    /// Moves.
+    moves: ChangeStats = ChangeStats {},
+    /// Same-row reading-order transpositions.
+    reading_order: ChangeStats = ChangeStats {},
+    /// Layout-only changes.
+    layout_only: ChangeStats = ChangeStats {},
+}
+
+fn diff_stats_new(old_tokens: u64, new_tokens: u64, changes: [Change]) -> DiffStats {
+    let stats = DiffStats { old_tokens, new_tokens }
+    for change in changes {
+        if change.kind() == 0 {
+            stats.delete.changes += 1
+            stats.delete.old_tokens += change.old_range().len()
+            stats.delete.new_tokens += change.new_range().len()
+        } else if change.kind() == 1 {
+            stats.insert.changes += 1
+            stats.insert.old_tokens += change.old_range().len()
+            stats.insert.new_tokens += change.new_range().len()
+        } else if change.kind() == 2 {
+            stats.replace.changes += 1
+            stats.replace.old_tokens += change.old_range().len()
+            stats.replace.new_tokens += change.new_range().len()
+        } else if change.kind() == 3 {
+            stats.moves.changes += 1
+            stats.moves.old_tokens += change.old_range().len()
+            stats.moves.new_tokens += change.new_range().len()
+        } else if change.kind() == 4 {
+            stats.reading_order.changes += 1
+            stats.reading_order.old_tokens += change.old_range().len()
+            stats.reading_order.new_tokens += change.new_range().len()
+        } else {
+            stats.layout_only.changes += 1
+            stats.layout_only.old_tokens += change.old_range().len()
+            stats.layout_only.new_tokens += change.new_range().len()
+        }
+    }
+    stats.equal_tokens = old_tokens - stats.delete.old_tokens - stats.replace.old_tokens
+    stats
+}
+
+/// A residual-gap refinement and the gap classification it produced.
+struct RefinedScript {
+    spine: Vec<(u64, u64)>,
+    base: ScriptBase,
+}
+
+/// Encodes a cache key: strategy plus the sorted promoted pair set.
+fn alignment_key(strategy: u8, promoted: [(u64, u64)]) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, strategy.to_u64())
+    std.text.push(mut key, "/")
+    for pair in promoted {
+        std.text.push_u64(mut key, pair.0)
+        std.text.push(mut key, ":")
+        std.text.push_u64(mut key, pair.1)
+        std.text.push(mut key, ",")
+    }
+    key
+}
+
+/// Memoizes document-level alignments by strategy and forced spine pairs.
+struct AlignmentCache {
+    entries: Map<str, Vec<(u64, u64)>>,
+    refined: Map<str, RefinedScript>,
+    segments: SegmentCache,
+}
+
+fn AlignmentCache.new() -> AlignmentCache {
+    AlignmentCache { entries: Map.new(), refined: Map.new(), segments: SegmentCache.new() }
+}
+
+/// Returns the alignment for `promoted`, computing it only on a miss.
+fn cache_spine(
+    mut cache: AlignmentCache,
+    streams: DiffStreams,
+    strategy: u8,
+    old_blocks: [bool],
+    new_blocks: [bool],
+    promoted: [(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let key = alignment_key(strategy, promoted)
+    let found = cache.entries.lookup(key)
+    if found is .Some(cached) {
+        return cached
+    }
+    let aligned = if strategy == STRATEGY_INFORMATION {
+        align_with_fixed_cached(
+            streams.old_ids,
+            streams.new_ids,
+            streams.weights,
+            promoted,
+            mut cache.segments,
+        )
+    } else {
+        align_runs_cached(
+            streams.old_ids,
+            streams.new_ids,
+            streams.weights,
+            promoted,
+            old_blocks,
+            new_blocks,
+            mut cache.segments,
+        )
+    }
+    cache.entries.insert(key, aligned.clone())
+    aligned
+}
+
+/// Returns the refined spine and its classified base script for `promoted`.
+fn cache_refine(
+    mut cache: AlignmentCache,
+    strategy: u8,
+    promoted: [(u64, u64)],
+    spine: [(u64, u64)],
+    streams: DiffStreams,
+) -> RefinedScript {
+    let key = alignment_key(strategy, promoted)
+    let found = cache.refined.lookup(key)
+    if found is .Some(cached) {
+        return cached
+    }
+    let refined_spine = refine_residual_gaps(spine, streams.old_ids, streams.new_ids)
+    let base = build_script_base(streams.old, streams.new, refined_spine)
+    let refined = RefinedScript { spine: refined_spine, base }
+    cache.refined.insert(key, refined.clone())
+    refined
+}
+
+/// Adds plain LCS matches inside every gap left by the weighted spine.
+fn refine_residual_gaps(
+    spine: [(u64, u64)],
+    old_ids: [u32],
+    new_ids: [u32],
+) -> Vec<(u64, u64)> {
+    let budget = RESIDUAL_GAP_TOTAL_CELLS
+    if spine.is_empty() {
+        return residual_lcs(old_ids, new_ids, mut budget)
+    }
+    let refined: Vec<(u64, u64)> = []
+    let old_start: u64 = 0
+    let new_start: u64 = 0
+    for pair in spine {
+        let old_index = pair.0
+        let new_index = pair.1
+        // Aligners return a strictly increasing spine, but a caller may pass
+        // a forced or bridged spine.
+        if old_index < old_start || new_index < new_start {
+            continue
+        }
+        for match_pair in residual_lcs(
+            old_ids[old_start..old_index],
+            new_ids[new_start..new_index],
+            mut budget,
+        ) {
+            refined.push((old_start + match_pair.0, new_start + match_pair.1))
+        }
+        refined.push((old_index, new_index))
+        old_start = old_index + 1
+        new_start = new_index + 1
+    }
+    for match_pair in residual_lcs(old_ids[old_start..], new_ids[new_start..], mut budget) {
+        refined.push((old_start + match_pair.0, new_start + match_pair.1))
+    }
+    refined.sort()
+    refined.dedup()
+    refined
+}
+
+fn spine_eq(a: [(u64, u64)], b: [(u64, u64)]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn diff_once(
+    streams: DiffStreams,
+    strategy: u8,
+    old_blocks: [bool],
+    new_blocks: [bool],
+    rule: MoveRule,
+    mut cache: AlignmentCache,
+    dot_leaders: DotLeaderCache,
+) -> (Vec<(u64, u64)>, Vec<Change>, bool) {
+    let context = ScriptContext {
+        old: streams.old,
+        new: streams.new,
+        old_ids: streams.old_ids,
+        new_ids: streams.new_ids,
+        weights: streams.weights,
+        dot_leaders: dot_leaders.clone(),
+    }
+    let promoted: Vec<(u64, u64)> = []
+    let first_round_candidates: Option<bool> = Option.None
+    loop {
+        let spine = cache_spine(mut cache, streams, strategy, old_blocks, new_blocks, promoted)
+        let round = build_script_and_promotions(context, spine, rule)
+        if first_round_candidates is .None {
+            first_round_candidates = Option.Some(round.2)
+        }
+        // Promotions are kept sorted and deduplicated, so membership is a
+        // binary search even for tens of thousands of forced pairs.
+        let fresh: Vec<(u64, u64)> = []
+        for pair in round.1 {
+            if !contains_pair(promoted, pair) {
+                fresh.push(pair)
+            }
+        }
+        fresh.sort()
+        fresh.dedup()
+        if fresh.is_empty() {
+            let refined = cache_refine(mut cache, strategy, promoted, spine, streams)
+            // The residual-gap refinement normally adds equal pairs, but when
+            // every gap is already fully matched the spine is unchanged and
+            // the script just built is the answer.
+            let changes = if spine_eq(refined.spine, spine) {
+                round.0
+            } else {
+                script_from_base(context, refined.base, rule).0
+            }
+            return (refined.spine, changes, first_round_candidates ?? false)
+        }
+        promoted.append_move(move fresh)
+        promoted.sort()
+        promoted.dedup()
+        if promoted.len() > std.u64.saturating_add(streams.old.len(), streams.new.len()) {
+            let refined = cache_refine(mut cache, strategy, promoted, spine, streams)
+            let changes = script_from_base(context, refined.base, rule).0
+            return (refined.spine, changes, first_round_candidates ?? false)
+        }
+    }
+}
+
+/// Whether the sorted `pairs` contains `pair`.
+fn contains_pair(pairs: [(u64, u64)], pair: (u64, u64)) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if pairs[mid] < pair {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo < pairs.len() && pairs[lo] == pair
+}
+
+/// One evaluated alignment/script variant during diff selection.
+struct ScriptCandidate {
+    count: u64,
+    rule_rank: u8,
+    strategy: u8,
+    spine: Vec<(u64, u64)>,
+    changes: Vec<Change>,
+}
+
+/// The best variant so far plus the last script recorded for deduplication.
+struct Selection {
+    best: Option<ScriptCandidate>,
+    considered_spine: Vec<(u64, u64)>,
+    considered_changes: Vec<Change>,
+    has_considered: bool,
+}
+
+fn Selection.new() -> Selection {
+    Selection { best: Option.None, considered_spine: [], considered_changes: [], has_considered: false }
+}
+
+/// Consumes the selection and yields the winning candidate.
+fn Selection.take_best(move selection: Selection) -> Option<ScriptCandidate> {
+    selection.best
+}
+
+/// Records a variant unless the same spine and script were already recorded.
+fn selection_record(
+    mut selection: Selection,
+    streams: DiffStreams,
+    strategy: u8,
+    rule_rank: u8,
+    move spine: Vec<(u64, u64)>,
+    move changes: Vec<Change>,
+) {
+    if selection.has_considered
+        && spine_eq(selection.considered_spine, spine)
+        && changes_eq(selection.considered_changes, changes)
+    {
+        return
+    }
+    selection.considered_spine = spine.clone()
+    selection.considered_changes = changes.clone()
+    selection.has_considered = true
+    selection_consider(mut selection, streams, strategy, rule_rank, move spine, move changes)
+}
+
+/// Applies the boundary bridge and keeps the best variant seen so far.
+fn selection_consider(
+    mut selection: Selection,
+    streams: DiffStreams,
+    strategy: u8,
+    rule_rank: u8,
+    move spine: Vec<(u64, u64)>,
+    move changes: Vec<Change>,
+) {
+    let bridged = bridge_equal_boundaries(streams, move spine, move changes)
+    let count = changed_token_count(bridged.1)
+    let better = if selection.best is .Some(candidate) {
+        count < candidate.count
+            || (count == candidate.count && rule_rank > candidate.rule_rank)
+            || (count == candidate.count
+                && rule_rank == candidate.rule_rank
+                && strategy_rank(strategy) < strategy_rank(candidate.strategy))
+    } else {
+        true
+    }
+    if better {
+        selection.best = Option.Some(ScriptCandidate {
+            count,
+            rule_rank,
+            strategy,
+            spine: bridged.0,
+            changes: bridged.1,
+        })
+    }
+}
+
+/// Computes and verifies an edit script transforming `old` into `new`.
+///
+/// Returns `VerifyError` when the produced script fails replay, which would
+/// indicate a bug in the alignment or script builder.
+pub fn diff(old: [Token], new: [Token]) -> Result<Diff, VerifyError> needs { std.tasks.Tasks } {
+    let ids = intern_tokens(old, new)
+    let old_ids = ids.0
+    let new_ids = ids.1
+    let weights = information_weights(old_ids, new_ids)
+    let old_blocks = block_starts(old)
+    let new_blocks = block_starts(new)
+    let streams = DiffStreams { old, new, old_ids, new_ids, weights }
+    // Each strategy keeps its own alignment cache and is independent of the
+    // other, so the two run as parallel task arms. Their recorded variants
+    // are merged in the original strategy order, which keeps the tie-breaking
+    // identical to a sequential evaluation.
+    let both = all {
+        evaluate(streams, STRATEGY_INFORMATION, old_blocks, new_blocks),
+        evaluate(streams, STRATEGY_RUNS, old_blocks, new_blocks),
+    }
+    let information_records = both.0
+    let runs_records = both.1
+    let selection = Selection.new()
+    for record in move information_records {
+        selection_record(mut selection, streams, STRATEGY_INFORMATION, record.0, move record.1, move record.2)
+    }
+    for record in move runs_records {
+        selection_record(mut selection, streams, STRATEGY_RUNS, record.0, move record.1, move record.2)
+    }
+    let best_opt = selection.take_best()
+    if best_opt is .Some(best) {
+        let changes = best.changes
+        reclassify_reading_order(streams, mut changes)
+        let verdict = verify(old, new, changes)
+        if verdict is .Err(error) {
+            return .Err(error)
+        }
+        let stats = diff_stats_new(old.len(), new.len(), changes)
+        return .Ok(Diff { spine: best.spine, changes, stats })
+    }
+    // Unreachable: at least one diff variant was evaluated.
+    .Err(VerifyError.RangeOutOfBounds)
+}
+
+/// Evaluates the three move rules for one alignment strategy.
+///
+/// Records are returned in descending rule-rank order: contents (2),
+/// information (1), baseline (0).
+fn evaluate(
+    streams: DiffStreams,
+    strategy: u8,
+    old_blocks: [bool],
+    new_blocks: [bool],
+) -> Vec<(u8, Vec<(u64, u64)>, Vec<Change>)> {
+    let cache = AlignmentCache.new()
+    let records: Vec<(u8, Vec<(u64, u64)>, Vec<Change>)> = []
+    let dot_leaders = DotLeaderCache.new(streams.old, streams.new)
+    let baseline = diff_once(
+        streams,
+        strategy,
+        old_blocks,
+        new_blocks,
+        BASELINE_RULE,
+        mut cache,
+        dot_leaders,
+    )
+    if !baseline.2 {
+        records.push((2, baseline.0, baseline.1))
+        return records
+    }
+    let information = diff_once(
+        streams,
+        strategy,
+        old_blocks,
+        new_blocks,
+        INFORMATION_RULE,
+        mut cache,
+        dot_leaders,
+    )
+    let richer = if dot_leaders.contents_promotion_possible() {
+        let result = diff_once(
+            streams,
+            strategy,
+            old_blocks,
+            new_blocks,
+            CONTENTS_RULE,
+            mut cache,
+            dot_leaders,
+        )
+        (result.0, result.1)
+    } else {
+        (information.0.clone(), information.1.clone())
+    }
+    // Record every rule with its own rank. When two rules produce the same
+    // script the higher rank already dominates the lower one, so the extra
+    // entry changes neither the selected script nor the tie-breaking.
+    records.push((2, richer.0, richer.1))
+    records.push((1, information.0, information.1))
+    records.push((0, baseline.0, baseline.1))
+    records
+}
+
+/// Number of tokens whose text changes under this script.
+fn changed_token_count(changes: [Change]) -> u64 {
+    let total: u64 = 0
+    for change in changes {
+        let add = match change {
+            .Delete { old } => old.len(),
+            .Insert { new } => new.len(),
+            .Replace { old, new } => std.u64.saturating_add(old.len(), new.len()),
+            _ => 0,
+        }
+        total = std.u64.saturating_add(total, add)
+    }
+    total
+}
+
+/// Reconciles equal tokens that the spine left on opposite sides of a run.
+fn bridge_equal_boundaries(
+    streams: DiffStreams,
+    move spine: Vec<(u64, u64)>,
+    move changes: Vec<Change>,
+) -> (Vec<(u64, u64)>, Vec<Change>) {
+    let current = spine
+    let rotations: u64 = 0
+    for i in 0..MAX_BRIDGE_REWRITES {
+        let dropped = try_drop_move_remainder(streams.old, streams.new, current, changes)
+        if dropped is .Some(next) {
+            current = next.0
+            changes = next.1
+            continue
+        }
+        if rotations >= MAX_ROTATION_REWRITES {
+            break
+        }
+        let rotated = try_rotate_spine_run(streams.old, streams.new, current, changes)
+        if rotated is .Some(next) {
+            current = next.0
+            changes = next.1
+            rotations += 1
+        } else {
+            break
+        }
+    }
+    for i in 0..MAX_TRANSPOSITION_REWRITES {
+        let preferred = try_prefer_smaller_structural_move(streams, current, changes)
+        if preferred is .None {
+            break
+        }
+        if preferred is .Some(next) {
+            current = next.0
+            changes = next.1
+        }
+    }
+    (current, changes)
+}
+
+/// Drops an equal delete/insert pair that sits on opposite sides of a move.
+fn try_drop_move_remainder(
+    old: [Token],
+    new: [Token],
+    spine: [(u64, u64)],
+    changes: [Change],
+) -> Option<(Vec<(u64, u64)>, Vec<Change>)> {
+    let delete_by_start: Map<u64, u64> = Map.new()
+    let delete_by_end: Map<u64, u64> = Map.new()
+    let insert_by_start: Map<u64, u64> = Map.new()
+    let insert_by_end: Map<u64, u64> = Map.new()
+    for index in 0..changes.len() {
+        match changes[index] {
+            .Delete { old: range } => {
+                delete_by_start.insert(range.start, index)
+                delete_by_end.insert(range.end, index)
+            }
+            .Insert { new: range } => {
+                insert_by_start.insert(range.start, index)
+                insert_by_end.insert(range.end, index)
+            }
+            _ => {}
+        }
+    }
+    for change in changes {
+        if change is .Move { old: move_old, new: move_new } {
+            let pairs: Vec<(Option<u64>, Option<u64>)> = [
+                (delete_by_start.lookup(move_old.end), insert_by_end.lookup(move_new.start)),
+                (delete_by_end.lookup(move_old.start), insert_by_start.lookup(move_new.end)),
+            ]
+            for pair in pairs {
+                if pair.0 is .Some(delete_index) && pair.1 is .Some(insert_index) {
+                    let deleted: Span = Span { start: 0, end: 0 }
+                    let inserted: Span = Span { start: 0, end: 0 }
+                    let valid = true
+                    if changes[delete_index] is .Delete { old: range } {
+                        deleted = range
+                    } else {
+                        valid = false
+                    }
+                    if changes[insert_index] is .Insert { new: range } {
+                        inserted = range
+                    } else {
+                        valid = false
+                    }
+                    if !valid {
+                        continue
+                    }
+                    if deleted.len() != inserted.len()
+                        || !texts_equal_ranges(old, deleted, new, inserted)
+                    {
+                        continue
+                    }
+                    let candidate_spine = spine.to_vec()
+                    for offset in 0..deleted.len() {
+                        candidate_spine.push((deleted.start + offset, inserted.start + offset))
+                    }
+                    candidate_spine.sort()
+                    if !strictly_increasing(candidate_spine) {
+                        continue
+                    }
+                    let candidate = changes.to_vec()
+                    remove_two(mut candidate, delete_index, insert_index)
+                    if verify(old, new, candidate).is_ok() {
+                        return .Some((candidate_spine, candidate))
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+fn texts_equal_ranges(old: [Token], old_span: Span, new: [Token], new_span: Span) -> bool {
+    if old_span.len() != new_span.len() {
+        return false
+    }
+    for offset in 0..old_span.len() {
+        if old[old_span.start + offset].text != new[new_span.start + offset].text {
+            return false
+        }
+    }
+    true
+}
+
+/// Position of the spine pair with `old_index` in the first coordinate.
+fn spine_find_old(spine: [(u64, u64)], old_index: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = spine.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if spine[mid].0 < old_index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < spine.len() && spine[lo].0 == old_index {
+        .Some(lo)
+    } else {
+        Option.None
+    }
+}
+
+/// Position of the spine pair with `new_index` in the second coordinate.
+fn spine_find_new(spine: [(u64, u64)], new_index: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi: u64 = spine.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if spine[mid].1 < new_index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    if lo < spine.len() && spine[lo].1 == new_index {
+        .Some(lo)
+    } else {
+        Option.None
+    }
+}
+
+/// Moves a contiguous spine run so an equal delete/insert pair becomes equal.
+fn try_rotate_spine_run(
+    old: [Token],
+    new: [Token],
+    spine: [(u64, u64)],
+    changes: [Change],
+) -> Option<(Vec<(u64, u64)>, Vec<Change>)> {
+    if changes.len() > ROTATION_MAX_CHANGES || spine.is_empty() {
+        return Option.None
+    }
+    // The spine is strictly increasing on both sides, so both coordinate
+    // lookups are binary searches and no id-to-id maps are built.
+    let run_from = run_lengths(spine)
+    let inserts_by_text: Map<str, Vec<u64>> = Map.new()
+    for index in 0..changes.len() {
+        if changes[index] is .Insert { new: range } {
+            let key = rotation_key(new, range)
+            let list = inserts_by_text.lookup(key).unwrap_or([])
+            list.push(index)
+            inserts_by_text.insert(key, list)
+        }
+    }
+    for delete_index in 0..changes.len() {
+        if changes[delete_index] is .Delete { old: deleted } {
+            if deleted.is_empty() {
+                continue
+            }
+            let key = rotation_key(old, deleted)
+            let candidates_opt = inserts_by_text.lookup(key)
+            if candidates_opt is .None {
+                continue
+            }
+            if candidates_opt is .Some(candidates) {
+                let limit = std.num.min(candidates.len(), MAX_ROTATION_CANDIDATES)
+                for ci in 0..limit {
+                    let insert_index = candidates[ci]
+                    if changes[insert_index] is .Insert { new: inserted } {
+                        let rotations: Vec<(Span, Span)> = []
+                        // Run starts right after the insert and ends before
+                        // the delete.
+                        if spine_find_new(spine, inserted.end) is .Some(position) {
+                            let start = spine[position].0
+                            let length = deleted.start.saturating_sub(start)
+                            if length > 0 {
+                                let run_ok = if spine_find_old(spine, start) is .Some(run_pos) {
+                                    run_from[run_pos] >= length
+                                } else {
+                                    false
+                                }
+                                if run_ok {
+                                    rotations.push((
+                                        Span { start, end: deleted.start },
+                                        Span { start: inserted.end, end: inserted.end + length },
+                                    ))
+                                }
+                            }
+                        }
+                        // Run starts right after the delete and ends before
+                        // the insert.
+                        if spine_find_old(spine, deleted.end) is .Some(position) {
+                            let start_new = spine[position].1
+                            let length = inserted.start.saturating_sub(start_new)
+                            if length > 0 {
+                                let run_ok = if spine_find_old(spine, deleted.end) is .Some(run_pos) {
+                                    run_from[run_pos] >= length
+                                } else {
+                                    false
+                                }
+                                if run_ok {
+                                    rotations.push((
+                                        Span { start: deleted.end, end: deleted.end + length },
+                                        Span { start: start_new, end: inserted.start },
+                                    ))
+                                }
+                            }
+                        }
+                        for rotation in rotations {
+                            let move_old = rotation.0
+                            let move_new = rotation.1
+                            if move_old.end > old.len() || move_new.end > new.len() || move_old.is_empty() {
+                                continue
+                            }
+                            let candidate_spine: Vec<(u64, u64)> = []
+                            for pair in spine {
+                                if !(pair.0 >= move_old.start && pair.0 < move_old.end) {
+                                    candidate_spine.push(pair)
+                                }
+                            }
+                            for offset in 0..deleted.len() {
+                                candidate_spine.push((deleted.start + offset, inserted.start + offset))
+                            }
+                            candidate_spine.sort()
+                            if !strictly_increasing(candidate_spine) {
+                                continue
+                            }
+                            let candidate = changes.to_vec()
+                            remove_two(mut candidate, delete_index, insert_index)
+                            let move_change = Change.Move { old: move_old, new: move_new }
+                            let position: u64 = candidate.len()
+                            for i in 0..candidate.len() {
+                                let range = candidate[i].old_range()
+                                if !range.is_empty() && range.start > move_old.start {
+                                    position = i
+                                    break
+                                }
+                            }
+                            candidate.insert(position, move_change) ?? ()
+                            if verify(old, new, candidate).is_ok() {
+                                return .Some((candidate_spine, candidate))
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Joined text of one token range with its length as the map key.
+fn rotation_key(tokens: [Token], range: Span) -> str {
+    let key: str = ""
+    std.text.push_u64(mut key, range.len())
+    std.text.push(mut key, "\u{1e}")
+    let parts: Vec<str> = []
+    for i in range.start..range.end {
+        parts.push(tokens[i].text.clone())
+    }
+    std.text.push(mut key, std.text.join(parts, "\u{1f}"))
+    key
+}
+
+/// Consecutive increasing spine run length starting at each spine position.
+fn run_lengths(spine: [(u64, u64)]) -> Vec<u64> {
+    let runs: Vec<u64> = Vec.filled(spine.len(), 1)
+    if spine.len() >= 2 {
+        for i in 0..(spine.len() - 1) {
+            let position = spine.len() - 2 - i
+            let next = spine[position + 1]
+            let current = spine[position]
+            if next.0 == current.0 + 1 && next.1 == current.1 + 1 {
+                runs[position] = runs[position + 1] + 1
+            }
+        }
+    }
+    runs
+}
+
+fn remove_two(mut changes: Vec<Change>, first: u64, second: u64) {
+    let high = std.num.max(first, second)
+    let low = std.num.min(first, second)
+    let _dropped_high = changes.remove_copy(high) ?? Change.Delete { old: Span { start: 0, end: 0 } }
+    let _dropped_low = changes.remove_copy(low) ?? Change.Delete { old: Span { start: 0, end: 0 } }
+}
+
+fn strictly_increasing(spine: [(u64, u64)]) -> bool {
+    for i in 0..spine.len().saturating_sub(1) {
+        if !(spine[i].0 < spine[i + 1].0 && spine[i].1 < spine[i + 1].1) {
+            return false
+        }
+    }
+    true
+}
+
+/// Rewrites one transposition to the explanation that relocates the smaller
+/// structural unit.
+fn try_prefer_smaller_structural_move(
+    streams: DiffStreams,
+    spine: [(u64, u64)],
+    changes: [Change],
+) -> Option<(Vec<(u64, u64)>, Vec<Change>)> {
+    for change_index in 0..changes.len() {
+        if changes[change_index] is .Move { old: move_old, new: move_new } {
+            let current_blocks = block_span(streams.old, move_old)
+            let current_information = relocation_information(streams.old_ids, streams.weights, move_old)
+            let runs = mirrored_equal_runs(streams.old, streams.new, spine, move_old, move_new)
+            for run in runs {
+                let run_old = run.0
+                let run_new = run.1
+                let run_position = run.2
+                let alt_blocks = block_span(streams.old, run_old)
+                if alt_blocks >= current_blocks {
+                    continue
+                }
+                let information = relocation_information(streams.old_ids, streams.weights, run_old)
+                if run_old.len() < MOVE_MIN_TOKENS
+                    || information < MOVE_MIN_INFORMATION_WEIGHT
+                    || information < current_information
+                {
+                    continue
+                }
+                let candidate_spine: Vec<(u64, u64)> = []
+                for i in 0..spine.len() {
+                    if !(i >= run_position && i < run_position + run_old.len()) {
+                        candidate_spine.push(spine[i])
+                    }
+                }
+                for offset in 0..move_old.len() {
+                    candidate_spine.push((move_old.start + offset, move_new.start + offset))
+                }
+                candidate_spine.sort()
+                if !strictly_increasing(candidate_spine) {
+                    continue
+                }
+                let candidate = changes.to_vec()
+                candidate[change_index] = Change.Move { old: run_old, new: run_new }
+                if verify(streams.old, streams.new, candidate).is_ok() {
+                    return .Some((candidate_spine, candidate))
+                }
+            }
+        }
+    }
+    Option.None
+}
+
+/// Returns the equal spine runs that mirror a move.
+fn mirrored_equal_runs(
+    old: [Token],
+    new: [Token],
+    spine: [(u64, u64)],
+    move_old: Span,
+    move_new: Span,
+) -> Vec<(Span, Span, u64)> {
+    let runs: Vec<(Span, Span, u64)> = []
+    // The run is before the move on the old side and after it on the new
+    // side.
+    if move_old.start > 0 && move_new.end < new.len() {
+        if spine_find_old(spine, move_old.start - 1) is .Some(last) {
+            let new_end = spine[last].1
+            if new_end >= move_new.end {
+                let length = new_end - move_new.end + 1
+                if length <= move_old.start && length <= new.len() - move_new.end && last + 1 >= length {
+                    let first = last + 1 - length
+                    if spine_run_matches(spine, first, move_old.start - length, move_new.end, length) {
+                        runs.push((
+                            Span { start: move_old.start - length, end: move_old.start },
+                            Span { start: move_new.end, end: move_new.end + length },
+                            first,
+                        ))
+                    }
+                }
+            }
+        }
+    }
+    // The run is after the move on the old side and before it on the new
+    // side.
+    if move_old.end < old.len() && move_new.start > 0 {
+        if spine_find_old(spine, move_old.end) is .Some(first) {
+            let new_start = spine[first].1
+            let length = move_new.start.saturating_sub(new_start)
+            if length > 0
+                && move_old.end + length <= old.len()
+                && new_start + length == move_new.start
+                && spine_run_matches(spine, first, move_old.end, new_start, length)
+            {
+                runs.push((
+                    Span { start: move_old.end, end: move_old.end + length },
+                    Span { start: new_start, end: move_new.start },
+                    first,
+                ))
+            }
+        }
+    }
+    runs
+}
+
+/// Whether `spine[position..position + length]` is the consecutive run
+/// starting at the given old and new indices.
+fn spine_run_matches(
+    spine: [(u64, u64)],
+    position: u64,
+    old_start: u64,
+    new_start: u64,
+    length: u64,
+) -> bool {
+    if position + length > spine.len() {
+        return false
+    }
+    for offset in 0..length {
+        let pair = spine[position + offset]
+        if pair.0 != old_start + offset || pair.1 != new_start + offset {
+            return false
+        }
+    }
+    true
+}
+
+/// Number of reconstructed blocks a token range intersects.
+fn block_span(tokens: [Token], range: Span) -> u64 {
+    let count: u64 = 0
+    let previous: Option<u64> = Option.None
+    for i in range.start..range.end {
+        let block = tokens[i].block
+        let differs = if previous is .Some(known) { known != block } else { true }
+        if differs {
+            count += 1
+            previous = Option.Some(block)
+        }
+    }
+    count
+}
+
+/// Information weight of a run, matching the move detector's measure.
+fn relocation_information(old_ids: [u32], weights: [u64], range: Span) -> u64 {
+    let total: u64 = 0
+    for i in range.start..range.end {
+        let index = old_ids[i].to_u64()
+        let weight = if index < weights.len() { weights[index] } else { 1 }
+        total = std.u64.saturating_add(total, weight.saturating_sub(1))
+    }
+    total
+}
+
+/// Minimum relative vertical overlap of two visual line extents for their
+/// runs to share a row band.
+const READING_ORDER_ROW_OVERLAP_MIN: f64 = 0.5
+
+/// Maximum number of adjacent lines added on each side of a run when its
+/// visual cell is reconstructed.
+const READING_ORDER_CELL_STEPS: u64 = 2
+
+/// Maximum vertical gap between two lines of one visual cell, relative to the
+/// smaller line height.
+const READING_ORDER_CELL_GAP: f64 = 1.0
+
+/// Relative tolerance for a wrapped line to stay inside its column.
+const READING_ORDER_COLUMN_TOLERANCE: f64 = 0.15
+
+/// Minimum horizontal overlap of two lines in the same column, relative to
+/// the narrower line.
+const READING_ORDER_COLUMN_OVERLAP_MIN: f64 = 0.5
+
+/// One reconstructed visual line, independent of the chosen reading order.
+@derive(Copy)
+struct VisualLine {
+    page: u32,
+    x0: f64,
+    x1: f64,
+    y0: f64,
+    y1: f64,
+    start: u64,
+    end: u64,
+}
+
+fn VisualLine.width(line: VisualLine) -> f64 { line.x1 - line.x0 }
+fn VisualLine.height(line: VisualLine) -> f64 { line.y1 - line.y0 }
+
+/// Builds a line box from a contiguous token range on one page.
+///
+/// Returns `.None` when the range is empty, crosses a page, lacks source
+/// bounds, or has no positive area.
+fn visual_line_from_tokens(tokens: [Token], start: u64, end: u64) -> Option<VisualLine> {
+    if start >= tokens.len() || end > tokens.len() || start >= end {
+        return Option.None
+    }
+    let page = tokens[start].page
+    let x0 = std.f64.INFINITY
+    let x1 = std.f64.NEG_INFINITY
+    let y0 = std.f64.INFINITY
+    let y1 = std.f64.NEG_INFINITY
+    for i in start..end {
+        if tokens[i].page != page {
+            return Option.None
+        }
+        if tokens[i].bounds is .None {
+            return Option.None
+        }
+        if tokens[i].bounds is .Some(bounds) {
+            x0 = std.num.min(x0, bounds.x0)
+            x1 = std.num.max(x1, bounds.x1)
+            y0 = std.num.min(y0, bounds.y0)
+            y1 = std.num.max(y1, bounds.y1)
+        }
+    }
+    if x1 > x0 && y1 > y0 {
+        .Some(VisualLine { page, x0, x1, y0, y1, start, end })
+    } else {
+        Option.None
+    }
+}
+
+/// Source-backed visual lines of a document, grouped by page and sorted from
+/// bottom to top.
+fn visual_lines(tokens: [Token]) -> Map<u32, Vec<VisualLine>> {
+    let pages: Map<u32, Vec<VisualLine>> = Map.new()
+    let start: u64 = 0
+    for index in 0..tokens.len() {
+        let token = tokens[index]
+        let closes = token.line_break_after
+            || index + 1 == tokens.len()
+            || tokens[index + 1].page != token.page
+        if closes {
+            let line_opt = visual_line_from_tokens(tokens, start, index + 1)
+            if line_opt is .Some(line) {
+                let list = pages.lookup(line.page).unwrap_or([])
+                list.push(line)
+                pages.insert(line.page, list)
+            }
+            start = index + 1
+        }
+    }
+    let values = pages.values_view_mut()
+    for lines in mut values {
+        lines.sort_by { left, right =>
+            if left.y0 != right.y0 {
+                if left.y0 < right.y0 { .Less } else { .Greater }
+            } else if left.x0 != right.x0 {
+                if left.x0 < right.x0 { .Less } else { .Greater }
+            } else {
+                .Equal
+            }
+        }
+    }
+    pages
+}
+
+/// Visual lines of one contiguous token range.
+fn run_visual_lines(tokens: [Token], range: Span) -> Option<Vec<VisualLine>> {
+    if range.is_empty() {
+        return Option.None
+    }
+    let lines: Vec<VisualLine> = []
+    let start = range.start
+    for index in range.start..range.end {
+        let token = tokens[index]
+        let closes = token.line_break_after
+            || index + 1 == range.end
+            || tokens[index + 1].page != token.page
+        if closes {
+            let line_opt = visual_line_from_tokens(tokens, start, index + 1)
+            if line_opt is .None {
+                return Option.None
+            }
+            lines.push(line_opt ?? VisualLine { page: 0, x0: 0.0, x1: 0.0, y0: 0.0, y1: 0.0, start: 0, end: 0 })
+            start = index + 1
+        }
+    }
+    if lines.is_empty() {
+        return Option.None
+    }
+    let page = lines[0].page
+    for line in lines {
+        if line.page != page {
+            return Option.None
+        }
+    }
+    .Some(lines)
+}
+
+/// Prefix counts of changed tokens for O(1) membership checks.
+struct ChangedMask {
+    prefix: Vec<u64>,
+}
+
+fn changed_mask_new(len: u64, changes: [Change], old_side: bool) -> ChangedMask {
+    let changed: Vec<bool> = Vec.filled(len, false)
+    for change in changes {
+        let range = if old_side { change.old_range() } else { change.new_range() }
+        for i in range.start..range.end {
+            if i < len {
+                changed[i] = true
+            }
+        }
+    }
+    let prefix: Vec<u64> = [0]
+    for flag in changed {
+        prefix.push(prefix[prefix.len() - 1] + (if flag { 1 } else { 0 }))
+    }
+    ChangedMask { prefix }
+}
+
+fn ChangedMask.is_changed(mask: ChangedMask, index: u64) -> bool {
+    mask.prefix[index + 1] > mask.prefix[index]
+}
+
+/// Maps every uncovered old token to its paired uncovered new token.
+fn uncovered_pairs(
+    old_len: u64,
+    new_len: u64,
+    old_changed: ChangedMask,
+    new_changed: ChangedMask,
+) -> Vec<Option<u64>> {
+    let old_uncovered: Vec<u64> = []
+    for index in 0..old_len {
+        if !old_changed.is_changed(index) {
+            old_uncovered.push(index)
+        }
+    }
+    let new_uncovered: Vec<u64> = []
+    for index in 0..new_len {
+        if !new_changed.is_changed(index) {
+            new_uncovered.push(index)
+        }
+    }
+    let pairs: Vec<Option<u64>> = Vec.filled(old_len, Option.None)
+    let limit = std.num.min(old_uncovered.len(), new_uncovered.len())
+    for i in 0..limit {
+        pairs[old_uncovered[i]] = Option.Some(new_uncovered[i])
+    }
+    pairs
+}
+
+/// Relative vertical overlap of two visual lines on the same page.
+fn visual_line_overlap(left: VisualLine, right: VisualLine) -> f64 {
+    if left.page != right.page {
+        return 0.0
+    }
+    let smaller = std.num.min(left.height(), right.height())
+    if smaller <= 0.0 {
+        return 0.0
+    }
+    let overlap = std.num.max(std.num.min(left.y1, right.y1) - std.num.max(left.y0, right.y0), 0.0)
+    overlap / smaller
+}
+
+/// Relative horizontal overlap of two visual lines on the same page.
+fn visual_column_overlap(left: VisualLine, right: VisualLine) -> f64 {
+    let narrower = std.num.min(left.width(), right.width())
+    if narrower <= 0.0 {
+        return 0.0
+    }
+    let overlap = std.num.max(std.num.min(left.x1, right.x1) - std.num.max(left.x0, right.x0), 0.0)
+    overlap / narrower
+}
+
+/// Whether two runs occupy disjoint horizontal extents.
+fn runs_are_side_by_side(left: [VisualLine], right: [VisualLine]) -> bool {
+    let left_x0 = std.f64.INFINITY
+    let left_x1 = std.f64.NEG_INFINITY
+    let right_x0 = std.f64.INFINITY
+    let right_x1 = std.f64.NEG_INFINITY
+    for line in left {
+        left_x0 = std.num.min(left_x0, line.x0)
+        left_x1 = std.num.max(left_x1, line.x1)
+    }
+    for line in right {
+        right_x0 = std.num.min(right_x0, line.x0)
+        right_x1 = std.num.max(right_x1, line.x1)
+    }
+    left_x1 <= right_x0 || right_x1 <= left_x0
+}
+
+/// Whether `left` is visually left of `right`.
+fn left_of(left: [VisualLine], right: [VisualLine]) -> bool {
+    let left_center = std.f64.NEG_INFINITY
+    let right_center = std.f64.INFINITY
+    for line in left {
+        left_center = std.num.max(left_center, (line.x0 + line.x1) / 2.0)
+    }
+    for line in right {
+        right_center = std.num.min(right_center, (line.x0 + line.x1) / 2.0)
+    }
+    left_center < right_center
+}
+
+/// Reconstructs the lines of one visual cell around `run`.
+fn expand_visual_cell(
+    run: [VisualLine],
+    pages: Map<u32, Vec<VisualLine>>,
+    other: Span,
+) -> Vec<VisualLine> {
+    let current = run.to_vec()
+    let column_x0 = std.f64.INFINITY
+    let column_x1 = std.f64.NEG_INFINITY
+    for line in current {
+        column_x0 = std.num.min(column_x0, line.x0)
+        column_x1 = std.num.max(column_x1, line.x1)
+    }
+    let tolerance = READING_ORDER_COLUMN_TOLERANCE * std.num.max(column_x1 - column_x0, 0.0)
+    let seen: Set<(u64, u64)> = Set.new()
+    for line in current {
+        seen.insert((line.start, line.end))
+    }
+    for step in 0..READING_ORDER_CELL_STEPS {
+        let added: Vec<VisualLine> = []
+        for line in current {
+            let page_opt = pages.lookup(line.page)
+            if page_opt is .None {
+                continue
+            }
+            if page_opt is .Some(page_lines) {
+                let best_above: Option<(f64, f64, VisualLine)> = Option.None
+                let best_below: Option<(f64, f64, VisualLine)> = Option.None
+                for candidate in page_lines {
+                    if candidate.start < other.end && candidate.end > other.start {
+                        continue
+                    }
+                    if seen.contains((candidate.start, candidate.end)) {
+                        continue
+                    }
+                    if candidate.x0 < column_x0 - tolerance || candidate.x1 > column_x1 + tolerance {
+                        continue
+                    }
+                    if visual_column_overlap(line, candidate) < READING_ORDER_COLUMN_OVERLAP_MIN {
+                        continue
+                    }
+                    let line_center = (line.y0 + line.y1) / 2.0
+                    let candidate_center = (candidate.y0 + candidate.y1) / 2.0
+                    let above = candidate_center >= line_center
+                    let gap = if above {
+                        std.num.max(candidate.y0 - line.y1, 0.0)
+                    } else {
+                        std.num.max(line.y0 - candidate.y1, 0.0)
+                    }
+                    if gap > READING_ORDER_CELL_GAP * std.num.min(line.height(), candidate.height()) {
+                        continue
+                    }
+                    let distance = (candidate_center - line_center).abs()
+                    if above {
+                        let replace = if best_above is .Some(best) {
+                            gap < best.0 || (gap == best.0 && distance < best.1)
+                        } else {
+                            true
+                        }
+                        if replace {
+                            best_above = Option.Some((gap, distance, candidate))
+                        }
+                    } else {
+                        let replace = if best_below is .Some(best) {
+                            gap < best.0 || (gap == best.0 && distance < best.1)
+                        } else {
+                            true
+                        }
+                        if replace {
+                            best_below = Option.Some((gap, distance, candidate))
+                        }
+                    }
+                }
+                if best_above is .Some(chosen) {
+                    if seen.insert((chosen.2.start, chosen.2.end)) {
+                        added.push(chosen.2)
+                    }
+                }
+                if best_below is .Some(chosen) {
+                    if seen.insert((chosen.2.start, chosen.2.end)) {
+                        added.push(chosen.2)
+                    }
+                }
+            }
+        }
+        if added.is_empty() {
+            break
+        }
+        current.append_move(move added)
+    }
+    current
+}
+
+/// Best relative vertical overlap of two expanded cell line sets.
+fn cell_row_overlap(left: [VisualLine], right: [VisualLine]) -> f64 {
+    let best = 0.0
+    for left_line in left {
+        for right_line in right {
+            best = std.num.max(best, visual_line_overlap(left_line, right_line))
+        }
+    }
+    best
+}
+
+/// Reclassifies same-row reading-order transpositions as layout evidence.
+fn reclassify_reading_order(streams: DiffStreams, mut changes: Vec<Change>) {
+    let any_move = for change in changes {
+        if change.kind() == 3 {
+            break true
+        }
+    } else {
+        false
+    }
+    if !any_move {
+        return
+    }
+    let old_pages = visual_lines(streams.old)
+    let new_pages = visual_lines(streams.new)
+    let old_changed = changed_mask_new(streams.old.len(), changes, true)
+    let new_changed = changed_mask_new(streams.new.len(), changes, false)
+    let pairs = uncovered_pairs(streams.old.len(), streams.new.len(), old_changed, new_changed)
+    for change in mut changes {
+        if change is .Move { old: move_old, new: move_new } {
+            let run_old_opt = run_visual_lines(streams.old, move_old)
+            if run_old_opt is .None {
+                continue
+            }
+            let run_new_opt = run_visual_lines(streams.new, move_new)
+            if run_new_opt is .None {
+                continue
+            }
+            let run_old = run_old_opt ?? []
+            let run_new = run_new_opt ?? []
+            let candidates: Vec<(Span, Span)> = []
+            // E is before the move on the old side and after it on the new
+            // side.
+            if move_old.start > 0 {
+                let old_end = move_old.start - 1
+                if pairs[old_end] is .Some(new_end) && new_end >= move_new.end {
+                    let old_start = old_end
+                    let new_start = new_end
+                    while old_start > 0
+                        && new_start > move_new.end
+                        && pairs[old_start - 1] == Option.Some(new_start - 1)
+                    {
+                        old_start -= 1
+                        new_start -= 1
+                    }
+                    candidates.push((
+                        Span { start: old_start, end: old_end + 1 },
+                        Span { start: new_start, end: new_end + 1 },
+                    ))
+                }
+            }
+            // E is after the move on the old side and before it on the new
+            // side.
+            if move_old.end < pairs.len() {
+                if pairs[move_old.end] is .Some(new_start) && new_start < move_new.start {
+                    let length: u64 = 1
+                    while move_old.end + length < streams.old.len()
+                        && new_start + length < move_new.start
+                        && pairs[move_old.end + length] == Option.Some(new_start + length)
+                    {
+                        length += 1
+                    }
+                    candidates.push((
+                        Span { start: move_old.end, end: move_old.end + length },
+                        Span { start: new_start, end: new_start + length },
+                    ))
+                }
+            }
+            for candidate in candidates {
+                let equal_old = candidate.0
+                let equal_new = candidate.1
+                if equal_old.is_empty() || equal_new.is_empty() {
+                    continue
+                }
+                let cell_old_opt = run_visual_lines(streams.old, equal_old)
+                if cell_old_opt is .None {
+                    continue
+                }
+                let cell_new_opt = run_visual_lines(streams.new, equal_new)
+                if cell_new_opt is .None {
+                    continue
+                }
+                let cell_old = cell_old_opt ?? []
+                let cell_new = cell_new_opt ?? []
+                if !runs_are_side_by_side(run_old, cell_old)
+                    || !runs_are_side_by_side(run_new, cell_new)
+                    || left_of(run_old, cell_old) != left_of(run_new, cell_new)
+                {
+                    continue
+                }
+                let expanded_run_old = expand_visual_cell(run_old, old_pages, equal_old)
+                let expanded_cell_old = expand_visual_cell(cell_old, old_pages, move_old)
+                let expanded_run_new = expand_visual_cell(run_new, new_pages, equal_new)
+                let expanded_cell_new = expand_visual_cell(cell_new, new_pages, move_new)
+                if cell_row_overlap(expanded_run_old, expanded_cell_old) < READING_ORDER_ROW_OVERLAP_MIN
+                    || cell_row_overlap(expanded_run_new, expanded_cell_new) < READING_ORDER_ROW_OVERLAP_MIN
+                {
+                    continue
+                }
+                change = Change.ReadingOrder { old: move_old, new: move_new }
+                break
+            }
+        }
+    }
+}
+
+test "strictly increasing check" {
+    assert strictly_increasing([(0, 0), (1, 1)])
+    assert !strictly_increasing([(1, 0), (1, 1)])
+    assert !strictly_increasing([(0, 1), (1, 1)])
+    assert strictly_increasing([])
+}
+
+test "run lengths count consecutive diagonal pairs" {
+    assert run_lengths([(0, 0), (1, 1), (2, 2), (5, 9)]) == [3, 2, 1, 1]
+    assert run_lengths([]) == []
+}
+
+test "changed token count charges only content changes" {
+    let changes: Vec<Change> = [
+        Change.Delete { old: Span { start: 0, end: 3 } },
+        Change.Move { old: Span { start: 3, end: 8 }, new: Span { start: 0, end: 5 } },
+    ]
+    assert changed_token_count(changes) == 3
+}
+
+test "rotation key splits by length and text" {
+    let toks: Vec<Token> = [tok("a"), tok("b")]
+    assert rotation_key(toks, Span { start: 0, end: 2 }) == rotation_key(toks, Span { start: 0, end: 2 })
+    assert rotation_key(toks, Span { start: 0, end: 1 }) != rotation_key(toks, Span { start: 0, end: 2 })
+}
+
+test "identical streams diff clean" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [tok("a"), tok("b"), tok("c")]
+        let result = diff(old, old)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            assert d.changes.is_empty()
+            assert d.stats().equal_tokens == 3
+            assert d.stats().old_tokens == 3
+        }
+    }
+}
+
+test "one replacement diffs and verifies" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [tok("a"), tok("b"), tok("c")]
+        let new: Vec<Token> = [tok("a"), tok("x"), tok("c")]
+        let result = diff(old, new)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            assert d.changes.len() == 1
+            assert d.changes[0].kind() == 2
+            assert d.stats().replace.changes == 1
+            assert d.stats().equal_tokens == 2
+        }
+    }
+}
+
+test "moved run becomes one move" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [tok("k0"), tok("m0"), tok("m1"), tok("m2"), tok("m3"), tok("m4"), tok("t0")]
+        let new: Vec<Token> = [tok("k0"), tok("t0"), tok("m0"), tok("m1"), tok("m2"), tok("m3"), tok("m4")]
+        let result = diff(old, new)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            assert d.changes.len() == 1
+            assert d.changes[0].kind() == 3
+            assert d.stats().moves.changes == 1
+            assert d.stats().equal_tokens == 7
+        }
+    }
+}
