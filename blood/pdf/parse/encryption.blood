@@ -1,0 +1,469 @@
+namespace pdfdelta
+
+const PDF_PASSWORD_PAD: [u8; 32] = [
+    0x28, 0xbf, 0x4e, 0x5e, 0x4e, 0x75, 0x8a, 0x41, 0x64, 0x00, 0x4e, 0x56, 0xff, 0xfa, 0x01, 0x08,
+    0x2e, 0x2e, 0x00, 0xb6, 0xd0, 0x68, 0x3e, 0x80, 0x2f, 0x0c, 0xa9, 0xfe, 0x64, 0x53, 0x69, 0x7a,
+]
+
+pub enum PdfCryptMethod {
+    Identity,
+    Rc4,
+    Aes128,
+    Aes256,
+}
+
+pub struct PdfEncryptionState {
+    revision: i64,
+    key_length_bits: u64,
+    encrypt_metadata: bool,
+    file_id: Vec<u8>,
+    file_encryption_key: Vec<u8>,
+    stream_filter: Vec<u8>,
+    string_filter: Vec<u8>,
+    crypt_filters: Vec<(Vec<u8>, PdfCryptMethod)>,
+    encrypt_object_num: u32,
+    encrypt_object_gen: u16,
+}
+
+fn bytes_eq(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn bytes_prefix_eq(a: [u8], b: [u8], len: u64) -> bool {
+    if a.len() < len || b.len() < len {
+        return false
+    }
+    for i in 0..len {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn padded_password(password: [u8]) -> Vec<u8> {
+    let len = std.num.min(password.len(), 32)
+    let out: Vec<u8> = Vec.with_capacity(32)
+    out.push_bytes(password[0..len])
+    for i in len..32 {
+        out.push(PDF_PASSWORD_PAD[i - len])
+    }
+    out
+}
+
+fn permissions_le_bytes(permissions: i64) -> Vec<u8> {
+    [
+        (permissions & 255).to_u8(),
+        ((permissions >> 8) & 255).to_u8(),
+        ((permissions >> 16) & 255).to_u8(),
+        ((permissions >> 24) & 255).to_u8(),
+    ]
+}
+
+fn md5_vec(data: [u8]) -> Vec<u8> {
+    std.slice.to_vec(std.crypto.md5(data))
+}
+
+fn encryption_file_key_r4(
+    password: [u8],
+    owner_value: [u8],
+    permissions: i64,
+    file_id: [u8],
+    revision: i64,
+    key_length_bits: u64,
+    encrypt_metadata: bool,
+) -> Vec<u8> fails { PdfError } {
+    let input: Vec<u8> = []
+    input.push_bytes(padded_password(password))
+    input.push_bytes(owner_value)
+    input.push_bytes(permissions_le_bytes(permissions))
+    input.push_bytes(file_id)
+    if revision >= 4 && !encrypt_metadata {
+        input.push_bytes([0xff, 0xff, 0xff, 0xff])
+    }
+    let hash = std.crypto.md5(input)
+    let n = if revision >= 3 { key_length_bits / 8 } else { 5 }
+    if n == 0 || n > 16 {
+        fail PdfError.UnsupportedEncryption
+    }
+    if revision >= 3 {
+        for _i in 0..50 {
+            hash = std.crypto.md5(hash[0..n])
+        }
+    }
+    std.slice.to_vec(hash[0..n])
+}
+
+fn encryption_user_hash_r4(
+    file_key: [u8],
+    file_id: [u8],
+    revision: i64,
+) -> Vec<u8> fails { PdfError } {
+    if revision == 2 {
+        return rc4_crypt(file_key, PDF_PASSWORD_PAD)?
+    }
+    let input: Vec<u8> = []
+    input.push_bytes(PDF_PASSWORD_PAD)
+    input.push_bytes(file_id)
+    let result = rc4_crypt(file_key, std.crypto.md5(input))?
+    let key: Vec<u8> = Vec.with_capacity(file_key.len())
+    for i in 1..20 {
+        key.clear()
+        for b in file_key {
+            key.push(b ^ i.to_u8())
+        }
+        result = rc4_crypt(key, result)?
+    }
+    for _i in 0..16 {
+        result.push(0)
+    }
+    result
+}
+
+fn encryption_method_from_name(name: [u8]) -> PdfCryptMethod fails { PdfError } {
+    if bytes_eq(name, [86, 50]) {
+        return PdfCryptMethod.Rc4
+    }
+    if bytes_eq(name, [65, 69, 83, 86, 50]) {
+        return PdfCryptMethod.Aes128
+    }
+    if bytes_eq(name, [65, 69, 83, 86, 51]) {
+        return PdfCryptMethod.Aes256
+    }
+    if bytes_eq(name, [73, 100, 101, 110, 116, 105, 116, 121]) {
+        return PdfCryptMethod.Identity
+    }
+    fail PdfError.UnsupportedEncryption
+}
+
+fn parse_crypt_filters(dict: PdfDictPairs) -> Vec<(Vec<u8>, PdfCryptMethod)> fails { PdfError } {
+    let out: Vec<(Vec<u8>, PdfCryptMethod)> = []
+    match dict_get(dict, [67, 70]) {
+        .Some(PdfObj.Dictionary(filters)) => {
+            for pair in filters.pairs {
+                match pair.1 {
+                    PdfObj.Dictionary(filter_dict) => {
+                        match dict_get(filter_dict, [67, 70, 77]) {
+                            .Some(PdfObj.Name(method_name)) => {
+                                out.push((pair.0.clone(), encryption_method_from_name(method_name)?))
+                            },
+                            _ => {},
+                        }
+                    },
+                    _ => {},
+                }
+            }
+        },
+        _ => {},
+    }
+    out
+}
+
+fn dict_name_bytes(dict: PdfDictPairs, key: [u8]) -> Vec<u8> {
+    match dict_get(dict, key) {
+        .Some(PdfObj.Name(n)) => n,
+        _ => [],
+    }
+}
+
+fn encryption_file_id(trailer: PdfDictPairs) -> Vec<u8> fails { PdfError } {
+    match dict_get(trailer, [73, 68]) {
+        .Some(PdfObj.Array(items)) => {
+            if items.is_empty() {
+                fail PdfError.UnsupportedEncryption
+            }
+            match items[0].clone() {
+                PdfObj.String(bytes) => bytes,
+                _ => fail PdfError.UnsupportedEncryption,
+            }
+        },
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+}
+
+fn build_encryption_state(
+    objects: std.Map<u64, PdfObj>,
+    trailer: PdfDictPairs,
+) -> std.Option<PdfEncryptionState> fails { PdfError } {
+    let encrypt_obj = dict_get(trailer, [69, 110, 99, 114, 121, 112, 116]) ?? return .None
+    let (encrypt_num, encrypt_gen, encrypt_dict) = match encrypt_obj {
+        PdfObj.Reference(num, gen) => {
+            let resolved = resolve_in_map(objects, PdfObj.Reference(num, gen), 0) ?? fail PdfError.UnsupportedEncryption
+            match resolved {
+                PdfObj.Dictionary(dict) => (num, gen, dict),
+                _ => fail PdfError.UnsupportedEncryption,
+            }
+        },
+        PdfObj.Dictionary(dict) => (0u32, 0u16, dict),
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    match dict_get(encrypt_dict, [70, 105, 108, 116, 101, 114]) {
+        .Some(PdfObj.Name(filter_name)) => {
+            if !bytes_eq(filter_name, [83, 116, 97, 110, 100, 97, 114, 100]) {
+                fail PdfError.UnsupportedEncryption
+            }
+        },
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    let version = match dict_get(encrypt_dict, [86]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    let revision = match dict_get(encrypt_dict, [82]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    if version < 1 || version == 3 || version > 4 || revision < 2 || revision > 4 {
+        fail PdfError.UnsupportedEncryption
+    }
+    let key_length_bits = match dict_get(encrypt_dict, [76, 101, 110, 103, 116, 104]) {
+        .Some(PdfObj.Integer(v)) => {
+            if v <= 0 {
+                fail PdfError.UnsupportedEncryption
+            }
+            if version == 1 && v != 40 {
+                fail PdfError.UnsupportedEncryption
+            }
+            if version == 2 && (v % 8 != 0 || v < 40 || v > 128) {
+                fail PdfError.UnsupportedEncryption
+            }
+            if version == 4 && v != 128 {
+                fail PdfError.UnsupportedEncryption
+            }
+            v.to_u64()
+        },
+        _ => if version == 4 { 128 } else { 40 },
+    }
+    let owner_value = match dict_get(encrypt_dict, [79]) {
+        .Some(PdfObj.String(bytes)) => bytes,
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    if owner_value.len() != 32 {
+        fail PdfError.UnsupportedEncryption
+    }
+    let user_value = match dict_get(encrypt_dict, [85]) {
+        .Some(PdfObj.String(bytes)) => bytes,
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    if user_value.len() != 32 {
+        fail PdfError.UnsupportedEncryption
+    }
+    let permissions = match dict_get(encrypt_dict, [80]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => fail PdfError.UnsupportedEncryption,
+    }
+    let encrypt_metadata = match dict_get(encrypt_dict, [69, 110, 99, 114, 121, 112, 116, 77, 101, 116, 97, 100, 97, 116, 97]) {
+        .Some(PdfObj.Boolean(v)) => v,
+        _ => true,
+    }
+    let file_id = encryption_file_id(trailer)?
+    let empty_password: Vec<u8> = []
+    let file_key = encryption_file_key_r4(
+        empty_password,
+        owner_value,
+        permissions,
+        file_id,
+        revision,
+        key_length_bits,
+        encrypt_metadata,
+    )?
+    let user_hash = encryption_user_hash_r4(file_key, file_id, revision)?
+    let compare_len = if revision >= 3 { 16 } else { user_hash.len() }
+    if !bytes_prefix_eq(user_hash, user_value, compare_len) {
+        fail PdfError.UnsupportedEncryption
+    }
+    .Some(PdfEncryptionState {
+        revision,
+        key_length_bits,
+        encrypt_metadata,
+        file_id,
+        file_encryption_key: file_key,
+        stream_filter: dict_name_bytes(encrypt_dict, [83, 116, 109, 70]),
+        string_filter: dict_name_bytes(encrypt_dict, [83, 116, 114, 70]),
+        crypt_filters: parse_crypt_filters(encrypt_dict)?,
+        encrypt_object_num: encrypt_num,
+        encrypt_object_gen: encrypt_gen,
+    })
+}
+
+fn lookup_crypt_method(state: PdfEncryptionState, name: [u8], default_method: PdfCryptMethod) -> PdfCryptMethod {
+    if name.len() == 0 {
+        return default_method
+    }
+    for pair in state.crypt_filters {
+        if bytes_eq(pair.0, name) {
+            return pair.1
+        }
+    }
+    default_method
+}
+
+fn object_crypt_key(file_key: [u8], num: u32, gen: u16, use_aes_salt: bool) -> Vec<u8> {
+    let input: Vec<u8> = Vec.with_capacity(file_key.len() + 9)
+    input.push_bytes(file_key)
+    input.push((num & 255).to_u8())
+    input.push(((num >> 8) & 255).to_u8())
+    input.push(((num >> 16) & 255).to_u8())
+    input.push((gen & 255).to_u8())
+    input.push(((gen >> 8) & 255).to_u8())
+    if use_aes_salt {
+        input.push_bytes([115, 65, 108, 84])
+    }
+    let hash = std.crypto.md5(input)
+    let key_len = std.num.min(file_key.len() + 5, 16)
+    std.slice.to_vec(hash[0..key_len])
+}
+
+fn decrypt_crypt_data(method: PdfCryptMethod, state: PdfEncryptionState, num: u32, gen: u16, ciphertext: [u8]) -> Vec<u8> fails { PdfError } {
+    match method {
+        PdfCryptMethod.Identity => std.slice.to_vec(ciphertext),
+        PdfCryptMethod.Rc4 => {
+            let key = object_crypt_key(state.file_encryption_key, num, gen, false)
+            rc4_crypt(key, ciphertext)?
+        },
+        PdfCryptMethod.Aes128 => {
+            let key = object_crypt_key(state.file_encryption_key, num, gen, true)
+            aes_cbc_decrypt(key, ciphertext)?
+        },
+        PdfCryptMethod.Aes256 => {
+            aes_cbc_decrypt(state.file_encryption_key, ciphertext)?
+        },
+    }
+}
+
+fn filter_array_has_crypt(value: PdfObj) -> bool {
+    match value {
+        PdfObj.Name(name) => bytes_eq(name, [67, 114, 121, 112, 116]),
+        PdfObj.Array(items) => {
+            for item in items {
+                match item {
+                    PdfObj.Name(name) => {
+                        if bytes_eq(name, [67, 114, 121, 112, 116]) {
+                            return true
+                        }
+                    },
+                    _ => {},
+                }
+            }
+            false
+        },
+        _ => false,
+    }
+}
+
+fn override_stream_method(state: PdfEncryptionState, dict: PdfDictPairs) -> std.Option<PdfCryptMethod> {
+    let has_crypt = match dict_get(dict, [70, 105, 108, 116, 101, 114]) {
+        .Some(filter) => filter_array_has_crypt(filter),
+        _ => false,
+    }
+    if !has_crypt {
+        return .None
+    }
+    match dict_get(dict, [68, 101, 99, 111, 100, 101, 80, 97, 114, 109, 115]) {
+        .Some(PdfObj.Dictionary(parms)) => {
+            match dict_get(parms, [78, 97, 109, 101]) {
+                .Some(PdfObj.Name(name)) => .Some(lookup_crypt_method(state, name, PdfCryptMethod.Identity)),
+                _ => .Some(PdfCryptMethod.Identity),
+            }
+        },
+        _ => .None,
+    }
+}
+
+fn decrypt_pdf_object(state: PdfEncryptionState, num: u32, gen: u16, move obj: PdfObj, depth: u64) -> PdfObj fails { PdfError } {
+    if depth > MAX_RECURSION_DEPTH {
+        fail PdfError.LimitReferenceDepth
+    }
+    match move obj {
+        PdfObj.Array(items) => {
+            let decrypted_items: Vec<PdfObj> = Vec.with_capacity(items.len())
+            for item in items {
+                decrypted_items.push(decrypt_pdf_object(state, num, gen, item.clone(), depth + 1)?)
+            }
+            PdfObj.Array(decrypted_items)
+        },
+        PdfObj.Dictionary(dict) => {
+            let decrypted_pairs: Vec<(Vec<u8>, PdfObj)> = Vec.with_capacity(dict.pairs.len())
+            for pair in dict.pairs {
+                decrypted_pairs.push((pair.0.clone(), decrypt_pdf_object(state, num, gen, pair.1.clone(), depth + 1)?))
+            }
+            PdfObj.Dictionary(PdfDictPairs { pairs: decrypted_pairs })
+        },
+        PdfObj.String(bytes) => {
+            let method = lookup_crypt_method(state, state.string_filter, PdfCryptMethod.Rc4)
+            PdfObj.String(decrypt_crypt_data(method, state, num, gen, bytes)?)
+        },
+        PdfObj.Stream(dict, content, start) => {
+            if dict_type_is(dict.clone(), [88, 82, 101, 102]) {
+                return PdfObj.Stream(dict, content, start)
+            }
+            if dict_type_is(dict.clone(), [77, 101, 116, 97, 100, 97, 116, 97]) && !state.encrypt_metadata {
+                return PdfObj.Stream(dict, content, start)
+            }
+            let default_method = lookup_crypt_method(state, state.stream_filter, PdfCryptMethod.Rc4)
+            let method = override_stream_method(state, dict.clone()) ?? default_method
+            let plaintext = decrypt_crypt_data(method, state, num, gen, content)?
+            dict_set(mut dict, [76u8, 101, 110, 103, 116, 104].to_vec(), PdfObj.Integer(plaintext.len().to_i64()))
+            PdfObj.Stream(dict, plaintext, start)
+        },
+        other => other.clone(),
+    }
+}
+
+fn decrypt_loaded_objects(mut store: ObjStore, state: PdfEncryptionState) fails { PdfError } {
+    let keys: Vec<u64> = []
+    for key in store.objects.keys_view() {
+        keys.push(key)
+    }
+    let encrypt_key = obj_key(state.encrypt_object_num, state.encrypt_object_gen)
+    for key in keys {
+        if key == encrypt_key {
+            continue
+        }
+        let obj: PdfObj = store.objects.get(key) ?? continue
+        let num = (key / 65536).to_u32()
+        let gen = (key % 65536).to_u16()
+        store.objects.insert(key, decrypt_pdf_object(state, num, gen, obj.clone(), 0)?)
+    }
+}
+
+fn encryption_test_state(version: i64, length: i64, include_length: bool) -> std.Option<PdfEncryptionState> fails { PdfError } {
+    let file_id = [1u8, 2, 3, 4].to_vec()
+    let owner = std.slice.to_vec([0u8; 32])
+    let file_key = encryption_file_key_r4([], owner, 0 - 4, file_id, 4, 128, true)?
+    let user = encryption_user_hash_r4(file_key, file_id, 4)?
+    let dict = dict_new()
+    dict_set(mut dict, b"Filter".to_vec(), PdfObj.Name(b"Standard".to_vec()))
+    dict_set(mut dict, b"V".to_vec(), PdfObj.Integer(version))
+    dict_set(mut dict, b"R".to_vec(), PdfObj.Integer(4))
+    if include_length {
+        dict_set(mut dict, b"Length".to_vec(), PdfObj.Integer(length))
+    }
+    dict_set(mut dict, b"O".to_vec(), PdfObj.String(owner))
+    dict_set(mut dict, b"U".to_vec(), PdfObj.String(user))
+    dict_set(mut dict, b"P".to_vec(), PdfObj.Integer(0 - 4))
+    let trailer = dict_new()
+    dict_set(mut trailer, b"ID".to_vec(), PdfObj.Array([PdfObj.String(file_id)]))
+    dict_set(mut trailer, b"Encrypt".to_vec(), PdfObj.Dictionary(dict))
+    build_encryption_state(std.Map.new(), trailer)?
+}
+
+
+test "encryption v4 defaults missing length to 128 bits" {
+    let state = encryption_test_state(4, 0, false)?
+    assert state.is_some()
+    let s = state ?? return assert false
+    assert s.file_encryption_key.len() == 16
+}
+
+test "encryption v4 rejects nonstandard explicit length" {
+    assert (try encryption_test_state(4, 40, true)).err().is_some()
+}

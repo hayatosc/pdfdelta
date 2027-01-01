@@ -78,9 +78,9 @@ pub fn fontdecodercache_load(mut cache: FontDecoderCache, pdf: ParsedPdfDoc, mov
     }
 }
 
-pub fn fontdecoder_decode(decoder: FontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } {
+pub fn fontdecoder_decode(cache: FontDecoderCache, decoder: FontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } {
     match decoder {
-        FontDecoder.Composite(dec) => composite_decode(dec, input, max_output_glyphs, max_mapped_text_bytes)?,
+        FontDecoder.Composite(dec) => composite_decode_with_cmaps(dec, input, max_output_glyphs, max_mapped_text_bytes, cache.widths.collection_cmaps)?,
         FontDecoder.Simple(dec) => simplefont_decode(dec, input, max_output_glyphs, max_mapped_text_bytes)?,
     }
 }

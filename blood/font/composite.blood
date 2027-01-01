@@ -1431,6 +1431,7 @@ struct CompositeLoadedEncoding {
 pub struct CompositeFontDecoder {
     to_unicode: Option<ToUnicodeCMap>,
     predefined_unicode: Option<ToUnicodeCMap>,
+    collection_unicode_key: Option<u64>,
     collection_max_cid: Option<u16>,
     widths: Vec<(u16, f64)>,
     default_width: f64,
@@ -1452,12 +1453,15 @@ pub struct LoadedCompositeFont {
 
 /// `WidthTables`: shared width tables keyed by object reference key
 /// (object_number * 65536 + generation).
+const COMPOSITE_COLLECTION_TABLE_BYTES: u64 = 1000000
+
 pub struct CompositeWidthTables {
     entries: std.Map<u64, Vec<(u16, f64)>>,
+    collection_cmaps: std.Map<u64, HayroCMap>,
 }
 
 pub fn composite_width_tables_new() -> CompositeWidthTables {
-    CompositeWidthTables { entries: std.Map.new() }
+    CompositeWidthTables { entries: std.Map.new(), collection_cmaps: std.Map.new() }
 }
 
 fn composite_tables_key(reference: ObjectRef) -> u64 {
@@ -1608,6 +1612,72 @@ fn composite_predefined_cid_identity(pdf: ParsedPdfDoc, descendant: PdfDictPairs
         return .None
     }
     .Some(font_identity_predefined_cid(move registry.clone(), move ordering.clone()))
+}
+
+fn composite_collection_cmap_key(name: HayroCMapName) -> u64 {
+    match name {
+        HayroCMapName.AdobeJapan1Ucs2 => 1,
+        HayroCMapName.AdobeGb1Ucs2 => 2,
+        HayroCMapName.AdobeCns1Ucs2 => 3,
+        HayroCMapName.AdobeKorea1Ucs2 => 4,
+        _ => 0,
+    }
+}
+
+fn composite_collection_cmap_name(key: u64) -> Option<HayroCMapName> {
+    match key {
+        1 => .Some(HayroCMapName.AdobeJapan1Ucs2),
+        2 => .Some(HayroCMapName.AdobeGb1Ucs2),
+        3 => .Some(HayroCMapName.AdobeCns1Ucs2),
+        4 => .Some(HayroCMapName.AdobeKorea1Ucs2),
+        _ => .None,
+    }
+}
+
+fn composite_load_collection_unicode(pdf: ParsedPdfDoc, descendant: PdfDictPairs, max_indirections: u64, mut tables: CompositeWidthTables) -> Option<u64> fails { PdfError } {
+    let info_obj = match dict_get(descendant, std.bytes.of_str("CIDSystemInfo")) {
+        .Some(obj) => obj,
+        .None => return .None,
+    }
+    let info_resolved = font_resolve_object(pdf, move info_obj, max_indirections)?
+    let info = match info_resolved {
+        PdfObj.Dictionary(d) => d,
+        _ => return .None,
+    }
+    let registry_obj = match dict_get(info, std.bytes.of_str("Registry")) {
+        .Some(obj) => obj,
+        .None => return .None,
+    }
+    let registry_resolved = font_resolve_object(pdf, move registry_obj, max_indirections)?
+    let registry = match registry_resolved {
+        PdfObj.String(bytes) => bytes,
+        _ => return .None,
+    }
+    let ordering_obj = match dict_get(info, std.bytes.of_str("Ordering")) {
+        .Some(obj) => obj,
+        .None => return .None,
+    }
+    let ordering_resolved = font_resolve_object(pdf, move ordering_obj, max_indirections)?
+    let ordering = match ordering_resolved {
+        PdfObj.String(bytes) => bytes,
+        _ => return .None,
+    }
+    if registry != std.bytes.of_str("Adobe") {
+        return .None
+    }
+    let family = hayro_cid_family_from_registry_ordering(registry, ordering)
+    let name = hayro_cid_family_ucs2_cmap(family) ?? return .None
+    let key = composite_collection_cmap_key(name)
+    if key == 0 {
+        return .None
+    }
+    if tables.collection_cmaps.get_view(key) is .Some(_) {
+        return .Some(key)
+    }
+    let bytes = hayro_load_embedded(name) ?? return .None
+    let parsed = hayro_cmap_parse(bytes) ?? return .None
+    tables.collection_cmaps.insert(key, parsed)
+    .Some(key)
 }
 
 /// `load_default_width`.
@@ -1915,20 +1985,29 @@ pub fn composite_load_shared(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits
     }
     let cid_max_bytes = std.u64.saturating_sub(remaining_font_bytes, decoded_to_unicode_stream_bytes)
     let (cid_identities, decoded_outline_bytes) = composite_load_cid_identities(pdf, descendant, encoding.encoding, identity_kind, cid_max_bytes)?
+    let predefined_unicode_len: u64 = 0
     let predefined_unicode: Option<ToUnicodeCMap> = if collection_max_cid is .Some(_) && to_unicode is .None {
-        if 294111 > remaining_font_bytes {
+        let bytes = composite_unicode_bytes()
+        predefined_unicode_len = bytes.len()
+        if predefined_unicode_len > remaining_font_bytes {
             fail PdfError.LimitTotalDecodedBytes
         }
-        .Some(parse_to_unicode_for_width(composite_unicode_bytes(), to_unicode_cmap_limits, 2)?)
+        .Some(parse_to_unicode_for_width(bytes, to_unicode_cmap_limits, 2)?)
     } else {
         .None
     }
+    let collection_unicode_key: Option<u64> = if to_unicode is .None && !composite_encoding_is_unijis(encoding.encoding) && COMPOSITE_COLLECTION_TABLE_BYTES <= remaining_font_bytes {
+        composite_load_collection_unicode(pdf, descendant, limits.max_indirections, mut tables)?
+    } else {
+        .None
+    }
+    let collection_bytes: u64 = if collection_unicode_key is .Some(_) { COMPOSITE_COLLECTION_TABLE_BYTES } else { 0 }
     let decoded_to_unicode_bytes: u64 = if predefined_unicode is .Some(_) {
-        294111
+        predefined_unicode_len
     } else {
         decoded_to_unicode_stream_bytes
     }
-    let decoded_to_unicode_bytes: std.Option<u64> = try std.u64.checked_add(decoded_to_unicode_bytes, 0)
+    let decoded_to_unicode_bytes: std.Option<u64> = try std.u64.checked_add(decoded_to_unicode_bytes, collection_bytes)
     let decoded_to_unicode_bytes: u64 = match decoded_to_unicode_bytes {
         .Some(value) => value,
         .None => fail PdfError.LimitTotalDecodedBytes,
@@ -1961,6 +2040,7 @@ pub fn composite_load_shared(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits
         decoder: CompositeFontDecoder {
             to_unicode: to_unicode,
             predefined_unicode: predefined_unicode,
+            collection_unicode_key: collection_unicode_key,
             collection_max_cid: collection_max_cid,
             widths: widths,
             default_width: default_width,
@@ -1977,8 +2057,54 @@ pub fn composite_load_shared(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits
     }
 }
 
+fn composite_collection_mapping(collection_cmaps: std.Map<u64, HayroCMap>, key: Option<u64>, cid: u16) -> Option<UnicodeMapping> {
+    let cmap_key = key ?? return .None
+    let cmap = collection_cmaps.get_view(cmap_key) ?? return .None
+    match hayro_lookup_bf_string(cmap, cid.to_u32()) {
+        .Some(HayroBfString.Char(scalar)) => {
+            let text = ""
+            std.text.push_scalar(mut text, scalar)
+            .Some(UnicodeMapping.Mapped(text))
+        },
+        .Some(HayroBfString.Str(bytes)) => {
+            try {
+                .Some(UnicodeMapping.Mapped(std.bytes.to_str(bytes)?))
+            } catch {
+                _ => .None,
+            }
+        },
+        .None => .None,
+    }
+}
+
 /// `CompositeFontDecoder::decode`.
 pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } {
+    let tables = composite_width_tables_new()
+    match dec.collection_unicode_key {
+        .Some(key) => {
+            if tables.collection_cmaps.get_view(key) is .None {
+                match composite_collection_cmap_name(key) {
+                    .Some(name) => {
+                        match hayro_load_embedded(name) {
+                            .Some(bytes) => {
+                                match hayro_cmap_parse(bytes) {
+                                    .Some(cmap) => tables.collection_cmaps.insert(key, cmap),
+                                    .None => {},
+                                }
+                            },
+                            .None => {},
+                        }
+                    },
+                    .None => {},
+                }
+            }
+        },
+        .None => {},
+    }
+    composite_decode_with_cmaps(dec, input, max_output_glyphs, max_mapped_text_bytes, tables.collection_cmaps)?
+}
+
+pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64, collection_cmaps: std.Map<u64, HayroCMap>) -> Vec<DecodedGlyph> fails { PdfError } {
     match composite_encoding_fixed_width(dec.encoding) {
         .Some(width) => {
             if input.len() % width != 0 {
@@ -1990,7 +2116,11 @@ pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyph
         },
         .None => {},
     }
-    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(input.len())
+    let glyph_capacity = match composite_encoding_fixed_width(dec.encoding) {
+        .Some(width) => input.len() / width,
+        .None => 0,
+    }
+    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(glyph_capacity)
     let mapped_text_bytes: u64 = 0
     let position: u64 = 0
     while position < input.len() {
@@ -2012,14 +2142,24 @@ pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyph
             .Some(cmap) => {
                 match cmap.exact_mapping_entry(source) {
                     .Some(entry) => .Some(entry),
-                    .None => .None,
+                    .None => {
+                        if notdef {
+                            .None
+                        } else {
+                            composite_collection_mapping(collection_cmaps, dec.collection_unicode_key, glyph_id)
+                        }
+                    },
                 }
             },
             .None => {
                 if !notdef {
-                    match dec.predefined_unicode {
+                    let predefined_mapping: Option<UnicodeMapping> = match dec.predefined_unicode {
                         .Some(predefined) => predefined.exact_mapping_entry(composite_u16_be_bytes(glyph_id)),
                         .None => .None,
+                    }
+                    match predefined_mapping {
+                        .Some(entry) => .Some(entry),
+                        .None => composite_collection_mapping(collection_cmaps, dec.collection_unicode_key, glyph_id),
                     }
                 } else {
                     .None
@@ -2236,15 +2376,18 @@ fn ctest_unijis_fixture() -> (ParsedPdfDoc, PdfDictPairs, FontDecoderLimits) {
     (pdf, font, limits)
 }
 
-test "composite identity_h adobe japan1 keeps placeholders without the feature" {
+test "composite identity_h adobe japan1 uses predefined collection unicode" {
     let (pdf, font, limits) = ctest_unijis_fixture()
     dict_set(mut font, std.bytes.of_str("Encoding"), PdfObj.Name(std.bytes.of_str("Identity-H")))
     let loaded = ctest_load(pdf, font, limits)?
-    let glyphs = composite_decode(loaded.decoder, [0, 34, 13, 203], 2, 100)?
-    assert glyphs.len() == 2
-    for glyph in glyphs {
-        ctest_expect_unmapped(glyph.mapping)
-    }
+    let glyphs = composite_decode(loaded.decoder, [0, 34, 13, 203, 255, 255], 3, 100)?
+    assert glyphs.len() == 3
+    assert glyphs[0].glyph_id == 34
+    ctest_expect_mapped(glyphs[0].mapping, "A")
+    assert glyphs[1].glyph_id == 3531
+    ctest_expect_mapped(glyphs[1].mapping, "富")
+    assert glyphs[2].glyph_id == 65535
+    ctest_expect_unmapped(glyphs[2].mapping)
 }
 
 test "composite decodes unijis utf16 through cids with raw surrogate codes" {
