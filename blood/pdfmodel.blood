@@ -1,0 +1,292 @@
+//! Shared evidence-model types for the extraction port, mirroring
+//! `crates/pdfdelta-core/src/model.rs`.
+
+/// Object reference facade: object number and generation.
+@derive(Copy, std.Eq)
+pub struct ObjectRef {
+    pub object_number: u32,
+    pub generation: u16,
+}
+
+pub fn object_ref_eq(a: ObjectRef, b: ObjectRef) -> bool {
+    a.object_number == b.object_number && a.generation == b.generation
+}
+
+@derive(Copy, std.Eq)
+pub struct Vec2 {
+    pub x: f64,
+    pub y: f64,
+}
+
+pub fn vec2_eq(a: Vec2, b: Vec2) -> bool {
+    a.x == b.x && a.y == b.y
+}
+
+@derive(Copy, std.Eq)
+pub struct Rect {
+    pub min: Vec2,
+    pub max: Vec2,
+}
+
+pub fn rect_eq(a: Rect, b: Rect) -> bool {
+    vec2_eq(a.min, b.min) && vec2_eq(a.max, b.max)
+}
+
+/// Evidence kind recorded in the first byte of a font identity hash.
+@derive(Copy, std.Eq)
+pub enum GlyphIdentitySource {
+    Name,
+    Outline,
+    Program,
+}
+
+pub const FONT_PROGRAM_TAG: u8 = 1
+pub const FONT_NAME_TAG: u8 = 2
+pub const FONT_OUTLINE_TAG: u8 = 3
+
+/// Tags a digest so identity_source recovers the evidence kind.
+pub fn font_hash_tagged(tag: u8, move digest: Vec<u8>) -> Vec<u8> {
+    if digest.len() > 0 {
+        digest[0] = tag
+    }
+    digest
+}
+
+pub fn font_hash_identity_source(hash: [u8]) -> GlyphIdentitySource {
+    if hash.len() > 0 && hash[0] == FONT_NAME_TAG {
+        return GlyphIdentitySource.Name
+    }
+    if hash.len() > 0 && hash[0] == FONT_OUTLINE_TAG {
+        return GlyphIdentitySource.Outline
+    }
+    GlyphIdentitySource.Program
+}
+
+pub enum DecodedText {
+    Mapped(str),
+    Unmapped(Vec<u8>, u16),
+}
+
+@derive(Copy, std.Eq)
+pub enum TextRenderMode {
+    Fill,
+    Stroke,
+    FillAndStroke,
+    Invisible,
+    FillAndClip,
+    StrokeAndClip,
+    FillStrokeAndClip,
+    Clip,
+}
+
+pub fn render_mode_ord(m: TextRenderMode) -> u8 {
+    match m {
+        TextRenderMode.Fill => 0,
+        TextRenderMode.Stroke => 1,
+        TextRenderMode.FillAndStroke => 2,
+        TextRenderMode.Invisible => 3,
+        TextRenderMode.FillAndClip => 4,
+        TextRenderMode.StrokeAndClip => 5,
+        TextRenderMode.FillStrokeAndClip => 6,
+        TextRenderMode.Clip => 7,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum GlyphCropStatus {
+    Inside,
+    PartiallyOutside,
+    Outside,
+}
+
+pub fn crop_status_ord(s: GlyphCropStatus) -> u8 {
+    match s {
+        GlyphCropStatus.Inside => 0,
+        GlyphCropStatus.PartiallyOutside => 1,
+        GlyphCropStatus.Outside => 2,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub enum GlyphPathClipStatus {
+    Unclipped,
+    Inside,
+    PartiallyOutside,
+    Outside,
+}
+
+pub fn path_clip_status_ord(s: GlyphPathClipStatus) -> u8 {
+    match s {
+        GlyphPathClipStatus.Unclipped => 0,
+        GlyphPathClipStatus.Inside => 1,
+        GlyphPathClipStatus.PartiallyOutside => 2,
+        GlyphPathClipStatus.Outside => 3,
+    }
+}
+
+@derive(Copy, std.Eq)
+pub struct GlyphProvenance {
+    pub content_stream: ObjectRef,
+    pub operator_index: u32,
+}
+
+pub struct Glyph {
+    pub id: u64,
+    pub text: DecodedText,
+    pub raw_code: Vec<u8>,
+    pub page: u32,
+    pub bbox: Rect,
+    pub baseline: Vec2,
+    pub direction: Vec2,
+    pub font_id: u32,
+    pub font_size: f64,
+    pub render_order: u32,
+    pub render_mode: TextRenderMode,
+    pub crop_status: GlyphCropStatus,
+    pub path_clip_status: GlyphPathClipStatus,
+    pub provenance: GlyphProvenance,
+}
+
+/// Native-comparison visibility precondition.
+pub fn glyph_is_comparison_visible(g: Glyph) -> bool {
+    let mode_ok = match g.render_mode {
+        TextRenderMode.Invisible | TextRenderMode.Clip => false,
+        _ => true,
+    }
+    mode_ok && g.crop_status != GlyphCropStatus.Outside && g.path_clip_status != GlyphPathClipStatus.Outside
+}
+
+@derive(Copy)
+pub struct VectorLine {
+    pub id: u64,
+    pub page: u32,
+    pub from: Vec2,
+    pub to: Vec2,
+    pub width: f64,
+    pub render_order: u32,
+    pub provenance: GlyphProvenance,
+}
+
+pub struct GlyphDisplacement {
+    pub glyph: u64,
+    pub page: u32,
+    pub raw_code: Vec<u8>,
+    pub width_1000_em: f64,
+    pub font_size: f64,
+    pub character_spacing: f64,
+    pub word_spacing_applied: f64,
+    pub horizontal_scale_percent: f64,
+    pub horizontal_scale: f64,
+    pub rise: f64,
+    pub horizontal: bool,
+    pub run: u32,
+    pub text_matrix: Vec<f64>,
+    pub ctm: Vec<f64>,
+    pub page_transform: Vec<f64>,
+}
+
+pub struct MarkedContent {
+    pub page: u32,
+    pub form: Option<ObjectRef>,
+    pub mcid: u32,
+    pub glyph_start: u64,
+    pub glyph_end: u64,
+    pub complete: bool,
+}
+
+@derive(Copy, std.Eq)
+pub enum NonTextPaintKind {
+    Path,
+    Image,
+    InlineImage,
+    Shading,
+    Opaque,
+}
+
+pub struct NonTextPaint {
+    pub page: u32,
+    pub render_order: u32,
+    pub bounds: Option<Rect>,
+    pub content_stream: ObjectRef,
+    pub operator_index: u32,
+    pub kind: NonTextPaintKind,
+    pub identity: Option<str>,
+    pub shape: Option<str>,
+}
+
+/// Extraction outcome document: glyphs plus vector-line evidence.
+pub struct GlyphDocument {
+    pub items: Vec<Glyph>,
+    pub vector_lines: Vec<VectorLine>,
+    pub marked_content: Vec<MarkedContent>,
+    pub displacements: Vec<GlyphDisplacement>,
+    pub non_text_paint_bounds: Vec<NonTextPaint>,
+}
+
+/// Issue kinds mirroring ExtractionIssueKind.
+@derive(Copy)
+pub enum IssueKind {
+    Unsupported,
+    Unresolved,
+}
+
+/// Issue scopes mirroring ExtractionScope.
+pub enum IssueScope {
+    Document,
+    Page(u32),
+    PageGap(u32),
+    GlyphGap(u64),
+    PageGlyphGap(u32, u64, Option<u64>),
+}
+
+pub struct ExtractionIssue {
+    pub kind: IssueKind,
+    pub scope: IssueScope,
+    pub description: str,
+}
+
+pub struct ExtractionOutcome {
+    pub document: GlyphDocument,
+    pub issues: Vec<ExtractionIssue>,
+}
+
+pub fn outcome_is_complete(o: ExtractionOutcome) -> bool {
+    o.issues.len() == 0
+}
+
+/// ExtractionLimits::default() from source.rs.
+pub struct ExtractionLimits {
+    pub max_glyphs: u64,
+    pub max_form_depth: u64,
+    pub max_nesting_depth: u64,
+    pub max_operators: u64,
+    pub max_stream_invocations: u64,
+    pub max_total_decoded_bytes: u64,
+    pub max_operand_stack: u64,
+    pub max_array_elements: u64,
+    pub max_operand_nodes: u64,
+    pub max_fonts: u64,
+    pub max_cmap_entries: u64,
+    pub max_cid_width_entries: u64,
+    pub max_string_bytes: u64,
+    pub max_vector_lines: u64,
+}
+
+pub fn extraction_limits_default() -> ExtractionLimits {
+    ExtractionLimits {
+        max_glyphs: 5000000,
+        max_form_depth: 32,
+        max_nesting_depth: 64,
+        max_operators: 5000000,
+        max_stream_invocations: 5000000,
+        max_total_decoded_bytes: 536870912,
+        max_operand_stack: 4096,
+        max_array_elements: 65536,
+        max_operand_nodes: 10000000,
+        max_fonts: 100000,
+        max_cmap_entries: 1000000,
+        max_cid_width_entries: 65536,
+        max_string_bytes: 67108864,
+        max_vector_lines: 5000000,
+    }
+}

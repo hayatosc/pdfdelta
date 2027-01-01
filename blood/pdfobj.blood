@@ -127,6 +127,18 @@ pub enum PdfError {
     LimitPageTreeNodes,
     LimitPageTreeDepth,
     InvalidConfiguration,
+    UnresolvedContent,
+    UnsupportedContent,
+    LimitContentNodes,
+    LimitContentOperators,
+    LimitGlyphs,
+    LimitFormDepth,
+    LimitStreamInvocations,
+    LimitTotalDecodedBytes,
+    LimitFonts,
+    LimitCmapEntries,
+    LimitCidWidthEntries,
+    LimitVectorLines,
 }
 
 pub const MAX_BRACKET_DEPTH: u64 = 100
