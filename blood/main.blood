@@ -186,8 +186,7 @@ fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoErr
 
 /// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
 fn flow_extract_tokens(move data: Vec<u8>) -> Vec<Token> fails { PdfError } {
-    let doc = load_document(data)?
-    let pdf = backend_build(move doc, move parse_limits_default())?
+    let pdf = backend_load(data, parse_limits_default())?
     let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
     if outcome.issues.len() > 0 {
         fail PdfError.UnresolvedContent
@@ -261,8 +260,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // Validation harness: page count, version, and per-page object ids.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
-            let pdf = backend_build(move doc, move parse_limits_default())?
+            let pdf = backend_load(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)), parse_limits_default())?
             let out = ""
             std.text.push(mut out, "version ")
             std.text.push_u64(mut out, pdf.version.major.to_u64())
@@ -297,8 +295,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // one PDF, byte-identical to `pdfbench flow-glyph-dump`.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
-            let pdf = backend_build(move doc, move parse_limits_default())?
+            let pdf = backend_load(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)), parse_limits_default())?
             let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
                 write_stderr("error: extraction is incomplete\n")
@@ -325,8 +322,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
         // PDF, byte-identical to `pdfbench flow-tsv-dump`.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let doc = load_document(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)))?
-            let pdf = backend_build(move doc, move parse_limits_default())?
+            let pdf = backend_load(std.slice.to_vec(std.bytes.Bytes.view_of(bytes)), parse_limits_default())?
             let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
                 write_stderr("error: extraction is incomplete\n")
