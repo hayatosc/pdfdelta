@@ -1001,3 +1001,105 @@ test "props brotli output cap enforced" {
     }
     assert outcome == 1
 }
+
+// Independent oracle for the quadratic-reference formulation of
+// norm_normalization_masks. The production implementation is a monotonic
+// sweep; this brute-force checker is intentionally written without that
+// invariant so the optimized scan is compared, not trusted.
+fn prop_normalization_masks_bruteforce(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
+    let masks: Vec<u8> = []
+    for _ in 0..tokens.len() {
+        masks.push(0)
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let scalar: u64 = 0
+    for pair in tokens {
+        let start = scalar
+        if comparable_token_is_scalar(pair.0) {
+            scalar += 1
+        }
+        ranges.push((start, scalar))
+    }
+    for event in events {
+        let bit = norm_kind_bit(event.kind)
+        for index in 0..ranges.len() {
+            let (start, end) = ranges[index]
+            let touches = if start == end {
+                event.canonical_range.start <= start && start <= event.canonical_range.end
+            } else {
+                start < event.canonical_range.end && end > event.canonical_range.start
+            }
+            if touches {
+                masks[index] = masks[index] | bit
+            }
+        }
+    }
+    masks
+}
+
+test "props normalization mask sweep equals brute force" (seed: u64) {
+    let rng = prop_rng_new(seed, 101)
+    for round in 0..40 {
+        let token_count = 1 + prop_rng_below(mut rng, 20)
+        let tokens: Vec<(ComparableToken, TextSource)> = []
+        let scalar_count: u64 = 0
+        for i in 0..token_count {
+            if prop_rng_below(mut rng, 4) == 0 {
+                tokens.push((ComparableToken.Unmapped(Vec.with_capacity<u8>(0), i.to_u16()), text_source_empty()))
+            } else {
+                tokens.push((ComparableToken.Scalar(97 + (i % 20).to_u32()), text_source_empty()))
+                scalar_count += 1
+            }
+        }
+        let event_count = prop_rng_below(mut rng, 12)
+        let events: Vec<NormalizationEvent> = []
+        let start: u64 = 0
+        for i in 0..event_count {
+            start += prop_rng_below(mut rng, 3)
+            if start > scalar_count + 2 {
+                start = scalar_count + 2
+            }
+            let end = start + prop_rng_below(mut rng, 4)
+            let kind = match i % 5 {
+                0 => NormalizationKind.Nfc,
+                1 => NormalizationKind.SoftLineBreak,
+                2 => NormalizationKind.WhitespaceCollapse,
+                3 => NormalizationKind.HyphenationJoin,
+                _ => NormalizationKind.LigatureExpansion,
+            }
+            events.push(NormalizationEvent {
+                kind,
+                raw_range: ScalarRange { start: 0, end: 0 },
+                canonical_range: ScalarRange { start, end },
+                source: text_source_empty(),
+            })
+        }
+        let got = norm_normalization_masks(std.Vec.view_of(tokens), std.Vec.view_of(events))
+        let want = prop_normalization_masks_bruteforce(std.Vec.view_of(tokens), std.Vec.view_of(events))
+        assert got.len() == want.len()
+        for i in 0..got.len() {
+            assert got[i] == want[i]
+        }
+    }
+}
+
+test "props mutated minimal pdfs fail without trapping" (seed: u64) {
+    let rng = prop_rng_new(seed, 103)
+    let bodies: Vec<Vec<u8>> = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+    ]
+    let base = prop_build_pdf(bodies).0
+    for iter in 0..80 {
+        let mutated = base.clone()
+        let index = prop_rng_below(mut rng, mutated.len())
+        let delta = (1 + prop_rng_below(mut rng, 255)).to_u8()
+        mutated[index] = mutated[index] ^ delta
+        let result: std.Option<LoadedPdf> = try {
+            .Some(load_document(mutated)?)
+        } catch {
+            _ => .None,
+        }
+        let _kept = result
+    }
+}

@@ -663,8 +663,13 @@ fn read_msb_bits(input: [u8], bit_pos: u64, width: u32) -> u32 {
     v
 }
 
+@budget(max_heap_allocs: 0)
+priv fn png_paeth_zero_alloc() -> u8 {
+    png_paeth(10, 20, 15)
+}
+
 test "png paeth picks nearest predictor" {
-    assert png_paeth(10, 20, 15) == 15
+    assert png_paeth_zero_alloc() == 15
     assert png_paeth(0, 0, 0) == 0
 }
 
