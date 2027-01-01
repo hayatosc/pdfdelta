@@ -2,6 +2,10 @@
 // sysdeps/ieee754/dbl-64/e_hypot.c.
 // Copyright (C) 2021-2027 Free Software Foundation, Inc.
 // SPDX-License-Identifier: LGPL-2.1-or-later
+//
+// Modified for Blood on 2027-01-01. This file is distributed in the hope that
+// it will be useful, but WITHOUT ANY WARRANTY; without even the implied
+// warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
 
 namespace pdfdelta
 
