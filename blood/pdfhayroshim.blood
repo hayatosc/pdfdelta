@@ -1,0 +1,1088 @@
+// Temporary minimal port of the hayro-cmap text parser, covering exactly the
+// surface pdfcomposite.blood needs until the real pdfhayro.blood lands:
+// textual CMap scanning (PostScript tokens), codespace/cidchar/cidrange/
+// notdefchar/notdefrange/bfchar/bfrange sections, and lookup_cid_code with
+// hayro's exact checked arithmetic. Known simplifications versus hayro:
+// ascii85 strings and radix numbers are rejected, real numbers parse as f64
+// (not f32), and name '#' escapes are not decoded (none of these occur in the
+// bundled UniJIS-UTF16-H resource). usecmap always fails the parse, matching
+// `CMap::parse(bytes, |_| None)`.
+namespace pdfdelta
+
+pub struct HayroCMap {
+    cid_ranges: Vec<Vec<HayroCidRange>>,
+    notdef_ranges: Vec<Vec<HayroCidRange>>,
+    bf_entries: Vec<HayroBfRange>,
+}
+
+struct HayroCidRange {
+    start: u32,
+    end: u32,
+    cid_start: u32,
+}
+
+struct HayroBfRange {
+    start: u32,
+    end: u32,
+    dst: Vec<u16>,
+}
+
+enum HayroToken {
+    TNumInt(i64),
+    TNumReal(f64),
+    TName(Vec<u8>, bool),
+    TStr(Vec<u8>),
+    TArray(Vec<u8>),
+}
+
+struct HayroScanner {
+    input: Vec<u8>,
+    pos: u64,
+}
+
+fn hayro_is_ws(b: u8) -> bool {
+    b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+fn hayro_is_delim(b: u8) -> bool {
+    b == 40 || b == 41 || b == 60 || b == 62 || b == 91 || b == 93 || b == 123 || b == 125 || b == 47 || b == 37
+}
+
+fn hayro_is_regular(b: u8) -> bool {
+    !hayro_is_ws(b) && !hayro_is_delim(b)
+}
+
+fn hayro_is_eol(b: u8) -> bool {
+    b == 10 || b == 13
+}
+
+fn hayro_peek(s: HayroScanner) -> std.Option<u8> {
+    if s.pos >= s.input.len() {
+        return std.Option.None
+    }
+    std.Option.Some(s.input[s.pos])
+}
+
+fn hayro_peek_at(s: HayroScanner, ahead: u64) -> std.Option<u8> {
+    if s.pos + ahead >= s.input.len() {
+        return std.Option.None
+    }
+    std.Option.Some(s.input[s.pos + ahead])
+}
+
+fn hayro_skip_ws(mut s: HayroScanner) {
+    loop {
+        match hayro_peek(s) {
+            std.Option.Some(b) => {
+                if hayro_is_ws(b) {
+                    s.pos = s.pos + 1
+                } else if b == 37 {
+                    s.pos = s.pos + 1
+                    loop {
+                        match hayro_peek(s) {
+                            std.Option.Some(c) => {
+                                if hayro_is_eol(c) {
+                                    break
+                                }
+                                s.pos = s.pos + 1
+                            },
+                            std.Option.None => break,
+                        }
+                    }
+                } else {
+                    return
+                }
+            },
+            std.Option.None => return,
+        }
+    }
+}
+
+fn hayro_scanner_at_end(mut s: HayroScanner) -> bool {
+    hayro_skip_ws(mut s)
+    s.pos >= s.input.len()
+}
+
+fn hayro_hex_digit(c: u8) -> u8 fails { PdfError } {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    fail PdfError.UnresolvedContent
+}
+
+// Hex string content decode: whitespace stripped, odd trailing nibble zero
+// padded low, exactly like hayro-postscript ascii_hex.
+fn hayro_decode_hex(raw: [u8]) -> Vec<u8> fails { PdfError } {
+    let digits: Vec<u8> = []
+    for b in raw {
+        if !hayro_is_ws(b) {
+            digits.push(b)
+        }
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i + 1 < digits.len() {
+        let hi = hayro_hex_digit(digits[i])?
+        let lo = hayro_hex_digit(digits[i + 1])?
+        out.push(hi * 16 + lo)
+        i = i + 2
+    }
+    if i < digits.len() {
+        let hi = hayro_hex_digit(digits[i])?
+        out.push(hi * 16)
+    }
+    out
+}
+
+fn hayro_is_octal(b: u8) -> bool {
+    b >= 48 && b <= 55
+}
+
+// Literal string content decode: escapes, octal, line continuations and bare
+// newline normalization, exactly like hayro-postscript literal.
+fn hayro_decode_literal(raw: [u8]) -> Vec<u8> fails { PdfError } {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < raw.len() {
+        let byte = raw[i]
+        i = i + 1
+        if byte == 92 {
+            if i >= raw.len() {
+                fail PdfError.UnresolvedContent
+            }
+            let next = raw[i]
+            i = i + 1
+            if hayro_is_octal(next) {
+                let value: u64 = (next - 48).to_u64()
+                let consumed: u64 = 1
+                while consumed < 3 && i < raw.len() && hayro_is_octal(raw[i]) {
+                    value = value * 8 + (raw[i] - 48).to_u64()
+                    i = i + 1
+                    consumed = consumed + 1
+                }
+                if value > 255 {
+                    fail PdfError.UnresolvedContent
+                }
+                out.push(value.to_u8())
+            } else if next == 110 {
+                out.push(10)
+            } else if next == 114 {
+                out.push(13)
+            } else if next == 116 {
+                out.push(9)
+            } else if next == 98 {
+                out.push(8)
+            } else if next == 102 {
+                out.push(12)
+            } else if next == 40 {
+                out.push(40)
+            } else if next == 41 {
+                out.push(41)
+            } else if next == 92 {
+                out.push(92)
+            } else if next == 10 {
+            } else if next == 13 {
+                if i < raw.len() && raw[i] == 10 {
+                    i = i + 1
+                }
+            } else {
+                out.push(next)
+            }
+        } else if byte == 10 {
+            out.push(10)
+        } else if byte == 13 {
+            out.push(10)
+            if i < raw.len() && raw[i] == 10 {
+                i = i + 1
+            }
+        } else {
+            out.push(byte)
+        }
+    }
+    out
+}
+
+fn hayro_scan_literal_token(mut s: HayroScanner) -> Vec<u8> fails { PdfError } {
+    s.pos = s.pos + 1
+    let start = s.pos
+    let depth: u64 = 1
+    while depth > 0 {
+        if s.pos >= s.input.len() {
+            fail PdfError.UnresolvedContent
+        }
+        let byte = s.input[s.pos]
+        s.pos = s.pos + 1
+        if byte == 92 {
+            if s.pos >= s.input.len() {
+                fail PdfError.UnresolvedContent
+            }
+            s.pos = s.pos + 1
+        } else if byte == 40 {
+            depth = depth + 1
+        } else if byte == 41 {
+            depth = depth - 1
+        }
+    }
+    hayro_decode_literal(std.Vec.slice(s.input, start, s.pos - 1))?
+}
+
+fn hayro_scan_hex_token(mut s: HayroScanner) -> Vec<u8> fails { PdfError } {
+    s.pos = s.pos + 1
+    let start = s.pos
+    loop {
+        if s.pos >= s.input.len() {
+            fail PdfError.UnresolvedContent
+        }
+        if s.input[s.pos] == 62 {
+            let raw = std.Vec.slice(s.input, start, s.pos)
+            s.pos = s.pos + 1
+            return hayro_decode_hex(raw)?
+        }
+        s.pos = s.pos + 1
+    }
+}
+
+fn hayro_scan_array_token(mut s: HayroScanner) -> Vec<u8> fails { PdfError } {
+    s.pos = s.pos + 1
+    let start = s.pos
+    let depth: u64 = 1
+    while depth > 0 {
+        if s.pos >= s.input.len() {
+            fail PdfError.UnresolvedContent
+        }
+        let byte = s.input[s.pos]
+        if byte == 91 {
+            s.pos = s.pos + 1
+            depth = depth + 1
+        } else if byte == 93 {
+            s.pos = s.pos + 1
+            depth = depth - 1
+        } else if byte == 40 {
+            let lit_depth: u64 = 1
+            s.pos = s.pos + 1
+            while lit_depth > 0 {
+                if s.pos >= s.input.len() {
+                    fail PdfError.UnresolvedContent
+                }
+                let lb = s.input[s.pos]
+                s.pos = s.pos + 1
+                if lb == 92 {
+                    if s.pos >= s.input.len() {
+                        fail PdfError.UnresolvedContent
+                    }
+                    s.pos = s.pos + 1
+                } else if lb == 40 {
+                    lit_depth = lit_depth + 1
+                } else if lb == 41 {
+                    lit_depth = lit_depth - 1
+                }
+            }
+        } else if byte == 60 {
+            if hayro_peek_at(s, 1) is std.Option.Some(126) {
+                fail PdfError.UnresolvedContent
+            }
+            if hayro_peek_at(s, 1) is std.Option.Some(60) {
+                s.pos = s.pos + 2
+            } else {
+                s.pos = s.pos + 1
+                loop {
+                    if s.pos >= s.input.len() {
+                        fail PdfError.UnresolvedContent
+                    }
+                    if s.input[s.pos] == 62 {
+                        s.pos = s.pos + 1
+                        break
+                    }
+                    s.pos = s.pos + 1
+                }
+            }
+        } else if byte == 37 {
+            s.pos = s.pos + 1
+            loop {
+                match hayro_peek(s) {
+                    std.Option.Some(c) => {
+                        if hayro_is_eol(c) {
+                            break
+                        }
+                        s.pos = s.pos + 1
+                    },
+                    std.Option.None => break,
+                }
+            }
+        } else {
+            s.pos = s.pos + 1
+        }
+    }
+    std.Vec.slice(s.input, start, s.pos - 1)
+}
+
+fn hayro_scan_name_token(mut s: HayroScanner) -> Vec<u8> {
+    let start = s.pos
+    loop {
+        match hayro_peek(s) {
+            std.Option.Some(b) => {
+                if !hayro_is_regular(b) {
+                    break
+                }
+                s.pos = s.pos + 1
+            },
+            std.Option.None => break,
+        }
+    }
+    std.Vec.slice(s.input, start, s.pos)
+}
+
+fn hayro_scan_number_token(mut s: HayroScanner) -> HayroToken fails { PdfError } {
+    let start = s.pos
+    if hayro_peek(s) is std.Option.Some(43) {
+        s.pos = s.pos + 1
+    } else if hayro_peek(s) is std.Option.Some(45) {
+        s.pos = s.pos + 1
+    }
+    let digit_start = s.pos
+    loop {
+        match hayro_peek(s) {
+            std.Option.Some(b) => {
+                if b < 48 || b > 57 {
+                    break
+                }
+                s.pos = s.pos + 1
+            },
+            std.Option.None => break,
+        }
+    }
+    let has_digits = s.pos > digit_start
+    let has_dot = hayro_peek(s) is std.Option.Some(46)
+    if has_dot {
+        s.pos = s.pos + 1
+        loop {
+            match hayro_peek(s) {
+                std.Option.Some(b) => {
+                    if b < 48 || b > 57 {
+                        break
+                    }
+                    s.pos = s.pos + 1
+                },
+                std.Option.None => break,
+            }
+        }
+    }
+    if !has_digits && !has_dot {
+        fail PdfError.UnresolvedContent
+    }
+    let has_exp = hayro_peek(s) is std.Option.Some(101) || hayro_peek(s) is std.Option.Some(69)
+    if has_exp {
+        s.pos = s.pos + 1
+        if hayro_peek(s) is std.Option.Some(43) || hayro_peek(s) is std.Option.Some(45) {
+            s.pos = s.pos + 1
+        }
+        loop {
+            match hayro_peek(s) {
+                std.Option.Some(b) => {
+                    if b < 48 || b > 57 {
+                        break
+                    }
+                    s.pos = s.pos + 1
+                },
+                std.Option.None => break,
+            }
+        }
+    }
+    match hayro_peek(s) {
+        std.Option.Some(b) => {
+            if !hayro_is_ws(b) && !hayro_is_delim(b) {
+                fail PdfError.UnresolvedContent
+            }
+        },
+        std.Option.None => {},
+    }
+    let text = std.Vec.slice(s.input, start, s.pos)
+    if has_dot || has_exp {
+        let value = hayro_parse_real(text)?
+        return HayroToken.TNumReal(value)
+    }
+    if !has_digits {
+        fail PdfError.UnresolvedContent
+    }
+    let value = hayro_parse_integer(text)?
+    HayroToken.TNumInt(value)
+}
+
+fn hayro_parse_integer(text: [u8]) -> i64 fails { PdfError } {
+    let i: u64 = 0
+    let negative = false
+    if i < text.len() && text[i] == 43 {
+        i = i + 1
+    } else if i < text.len() && text[i] == 45 {
+        negative = true
+        i = i + 1
+    }
+    let value: i64 = 0
+    while i < text.len() {
+        if text[i] < 48 || text[i] > 57 {
+            fail PdfError.UnresolvedContent
+        }
+        value = value * 10 + (text[i] - 48).to_i64()
+        if value > 2147483648 {
+            fail PdfError.UnresolvedContent
+        }
+        i = i + 1
+    }
+    if negative {
+        0 - value
+    } else {
+        value
+    }
+}
+
+fn hayro_parse_real(text: [u8]) -> f64 fails { PdfError } {
+    let i: u64 = 0
+    let sign: f64 = 1.0
+    if i < text.len() && text[i] == 43 {
+        i = i + 1
+    } else if i < text.len() && text[i] == 45 {
+        sign = 0.0 - 1.0
+        i = i + 1
+    }
+    let value: f64 = 0.0
+    while i < text.len() && text[i] >= 48 && text[i] <= 57 {
+        value = value * 10.0 + (text[i] - 48).to_f64()
+        i = i + 1
+    }
+    if i < text.len() && text[i] == 46 {
+        i = i + 1
+        let scale: f64 = 0.1
+        while i < text.len() && text[i] >= 48 && text[i] <= 57 {
+            value = value + scale * (text[i] - 48).to_f64()
+            scale = scale / 10.0
+            i = i + 1
+        }
+    }
+    if i < text.len() && (text[i] == 101 || text[i] == 69) {
+        i = i + 1
+        let exp_neg = false
+        if i < text.len() && text[i] == 43 {
+            i = i + 1
+        } else if i < text.len() && text[i] == 45 {
+            exp_neg = true
+            i = i + 1
+        }
+        let exp: u64 = 0
+        while i < text.len() && text[i] >= 48 && text[i] <= 57 {
+            exp = exp * 10 + (text[i] - 48).to_u64()
+            if exp > 100000 {
+                fail PdfError.UnresolvedContent
+            }
+            i = i + 1
+        }
+        let multiplier: f64 = 1.0
+        let k: u64 = 0
+        while k < exp {
+            multiplier = multiplier * 10.0
+            k = k + 1
+        }
+        if exp_neg {
+            value = value / multiplier
+        } else {
+            value = value * multiplier
+        }
+    }
+    sign * value
+}
+
+fn hayro_scan_object(mut s: HayroScanner) -> HayroToken fails { PdfError } {
+    hayro_skip_ws(mut s)
+    let byte = match hayro_peek(s) {
+        std.Option.Some(b) => b,
+        std.Option.None => fail PdfError.UnresolvedContent,
+    }
+    if byte == 40 {
+        let decoded = hayro_scan_literal_token(mut s)?
+        return HayroToken.TStr(decoded)
+    }
+    if byte == 60 {
+        if hayro_peek_at(s, 1) is std.Option.Some(126) {
+            fail PdfError.UnresolvedContent
+        }
+        if hayro_peek_at(s, 1) is std.Option.Some(60) {
+            s.pos = s.pos + 2
+            return hayro_scan_object(mut s)?
+        }
+        let decoded = hayro_scan_hex_token(mut s)?
+        return HayroToken.TStr(decoded)
+    }
+    if byte == 47 {
+        s.pos = s.pos + 1
+        let name = hayro_scan_name_token(mut s)
+        return HayroToken.TName(name, true)
+    }
+    if byte == 91 {
+        let inner = hayro_scan_array_token(mut s)?
+        return HayroToken.TArray(inner)
+    }
+    if byte == 62 {
+        if hayro_peek_at(s, 1) is std.Option.Some(62) {
+            s.pos = s.pos + 2
+            return hayro_scan_object(mut s)?
+        }
+        fail PdfError.UnresolvedContent
+    }
+    if byte == 123 {
+        fail PdfError.UnresolvedContent
+    }
+    if byte == 46 || byte == 43 || byte == 45 || (byte >= 48 && byte <= 57) {
+        return hayro_scan_number_token(mut s)?
+    }
+    let name = hayro_scan_name_token(mut s)
+    if name.len() == 0 {
+        fail PdfError.UnresolvedContent
+    }
+    HayroToken.TName(name, false)
+}
+
+fn hayro_token_end_marker(token: HayroToken, marker: [u8]) -> bool {
+    match token {
+        HayroToken.TName(name, literal) => {
+            if literal {
+                return false
+            }
+            name == std.slice.to_vec(marker)
+        },
+        _ => false,
+    }
+}
+
+// Decoded string bytes as a big-endian u32 code; len must be 1..=4.
+fn hayro_bytes_to_u32(bytes: [u8]) -> u32 fails { PdfError } {
+    if bytes.len() == 0 || bytes.len() > 4 {
+        fail PdfError.UnresolvedContent
+    }
+    let value: u32 = 0
+    for b in bytes {
+        if value > 16777215 {
+            fail PdfError.UnresolvedContent
+        }
+        value = value * 256 + b.to_u32()
+    }
+    value
+}
+
+fn hayro_scan_string_code(mut s: HayroScanner) -> (u32, u64) fails { PdfError } {
+    let token = hayro_scan_object(mut s)?
+    match token {
+        HayroToken.TStr(bytes) => {
+            let len = bytes.len()
+            let value = hayro_bytes_to_u32(bytes)?
+            (value, len)
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn hayro_scan_cid_start(mut s: HayroScanner) -> u32 fails { PdfError } {
+    let token = hayro_scan_object(mut s)?
+    match token {
+        HayroToken.TNumInt(value) => {
+            if value < 0 || value > 4294967295 {
+                fail PdfError.UnresolvedContent
+            }
+            value.to_u32()
+        },
+        HayroToken.TNumReal(value) => {
+            if !(value >= 0.0) || value > 4294967295.0 {
+                fail PdfError.UnresolvedContent
+            }
+            let truncated = hayro_trunc_u32(value)?
+            truncated
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn hayro_trunc_u32(value: f64) -> u32 fails { PdfError } {
+    if !(value >= 0.0) {
+        fail PdfError.UnresolvedContent
+    }
+    let v = value
+    if v >= 4294967296.0 {
+        fail PdfError.UnresolvedContent
+    }
+    let int_part = v - (v % 1.0)
+    let text = hayro_u64_decimal(int_part)
+    let result: u64 = 0
+    for b in text {
+        result = result * 10 + (b - 48).to_u64()
+        if result > 4294967295 {
+            fail PdfError.UnresolvedContent
+        }
+    }
+    result.to_u32()
+}
+
+fn hayro_u64_decimal(value: f64) -> Vec<u8> {
+    if value < 1.0 {
+        return [48]
+    }
+    let digits: Vec<u8> = []
+    let v = value
+    let pow: f64 = 1.0
+    while pow * 10.0 <= v {
+        pow = pow * 10.0
+    }
+    while pow >= 1.0 {
+        let digit: u64 = 0
+        let acc: f64 = 0.0
+        while acc + pow <= v {
+            acc = acc + pow
+            digit = digit + 1
+        }
+        v = v - acc
+        digits.push(48 + digit.to_u8())
+        pow = pow / 10.0
+    }
+    digits
+}
+
+fn hayro_parse_codespace_section(mut s: HayroScanner) -> () fails { PdfError } {
+    loop {
+        let token = hayro_scan_object(mut s)?
+        if hayro_token_end_marker(token, [101, 110, 100, 99, 111, 100, 101, 115, 112, 97, 99, 101, 114, 97, 110, 103, 101]) {
+            return
+        }
+        match token {
+            HayroToken.TStr(low_bytes) => {
+                let low_len = low_bytes.len()
+                let _low = hayro_bytes_to_u32(low_bytes)?
+                let (high, high_len) = hayro_scan_string_code(mut s)?
+                let _high = high
+                if high_len != low_len {
+                    fail PdfError.UnresolvedContent
+                }
+            },
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+}
+
+fn hayro_parse_range_section(mut s: HayroScanner, move ranges: Vec<Vec<HayroCidRange>>, end_marker: [u8]) -> Vec<Vec<HayroCidRange>> fails { PdfError } {
+    loop {
+        let token = hayro_scan_object(mut s)?
+        if hayro_token_end_marker(token, end_marker) {
+            return ranges
+        }
+        match token {
+            HayroToken.TStr(start_bytes) => {
+                let byte_len = start_bytes.len()
+                let start = hayro_bytes_to_u32(start_bytes)?
+                let (end, _end_len) = hayro_scan_string_code(mut s)?
+                let cid_start = hayro_scan_cid_start(mut s)?
+                if byte_len >= 1 && byte_len <= 4 {
+                    ranges[byte_len - 1].push(HayroCidRange { start: start, end: end, cid_start: cid_start })
+                }
+            },
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+}
+
+fn hayro_parse_char_section(mut s: HayroScanner, move ranges: Vec<Vec<HayroCidRange>>, end_marker: [u8]) -> Vec<Vec<HayroCidRange>> fails { PdfError } {
+    loop {
+        let token = hayro_scan_object(mut s)?
+        if hayro_token_end_marker(token, end_marker) {
+            return ranges
+        }
+        match token {
+            HayroToken.TStr(code_bytes) => {
+                let byte_len = code_bytes.len()
+                let code = hayro_bytes_to_u32(code_bytes)?
+                let cid_start = hayro_scan_cid_start(mut s)?
+                if byte_len >= 1 && byte_len <= 4 {
+                    ranges[byte_len - 1].push(HayroCidRange { start: code, end: code, cid_start: cid_start })
+                }
+            },
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+}
+
+fn hayro_utf16_units(bytes: [u8]) -> Vec<u16> fails { PdfError } {
+    if bytes.len() == 0 {
+        fail PdfError.UnresolvedContent
+    }
+    let out: Vec<u16> = []
+    let i: u64 = 0
+    if bytes.len() % 2 != 0 {
+        out.push(bytes[0].to_u16())
+        i = 1
+    }
+    while i + 1 < bytes.len() {
+        out.push(bytes[i].to_u16() * 256 + bytes[i + 1].to_u16())
+        i = i + 2
+    }
+    out
+}
+
+fn hayro_scan_dst_units(mut s: HayroScanner) -> Vec<u16> fails { PdfError } {
+    let token = hayro_scan_object(mut s)?
+    match token {
+        HayroToken.TStr(bytes) => hayro_utf16_units(bytes)?,
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn hayro_parse_bf_char_section(mut s: HayroScanner, move entries: Vec<HayroBfRange>) -> Vec<HayroBfRange> fails { PdfError } {
+    loop {
+        let token = hayro_scan_object(mut s)?
+        if hayro_token_end_marker(token, [101, 110, 100, 98, 102, 99, 104, 97, 114]) {
+            return entries
+        }
+        match token {
+            HayroToken.TStr(code_bytes) => {
+                let code = hayro_bytes_to_u32(code_bytes)?
+                let dst = hayro_scan_dst_units(mut s)?
+                entries.push(HayroBfRange { start: code, end: code, dst: dst })
+            },
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+}
+
+fn hayro_parse_bf_range_section(mut s: HayroScanner, move entries: Vec<HayroBfRange>) -> Vec<HayroBfRange> fails { PdfError } {
+    loop {
+        let token = hayro_scan_object(mut s)?
+        if hayro_token_end_marker(token, [101, 110, 100, 98, 102, 114, 97, 110, 103, 101]) {
+            return entries
+        }
+        match token {
+            HayroToken.TStr(start_bytes) => {
+                let start = hayro_bytes_to_u32(start_bytes)?
+                let (end, _end_len) = hayro_scan_string_code(mut s)?
+                let next = hayro_scan_object(mut s)?
+                match next {
+                    HayroToken.TStr(dst_bytes) => {
+                        let dst = hayro_utf16_units(dst_bytes)?
+                        entries.push(HayroBfRange { start: start, end: end, dst: dst })
+                    },
+                    HayroToken.TArray(inner) => {
+                        let sub = HayroScanner { input: inner, pos: 0 }
+                        let code = start
+                        loop {
+                            if code > end {
+                                break
+                            }
+                            if hayro_scanner_at_end(mut sub) {
+                                fail PdfError.UnresolvedContent
+                            }
+                            let dst = hayro_scan_dst_units(mut sub)?
+                            entries.push(HayroBfRange { start: code, end: code, dst: dst })
+                            if code == 4294967295 {
+                                break
+                            }
+                            code = code + 1
+                        }
+                    },
+                    _ => fail PdfError.UnresolvedContent,
+                }
+            },
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+}
+
+fn hayro_ranges_sort(move ranges: Vec<HayroCidRange>) -> Vec<HayroCidRange> {
+    if ranges.len() <= 1 {
+        return ranges
+    }
+    let mid = ranges.len() / 2
+    let right: Vec<HayroCidRange> = []
+    let left: Vec<HayroCidRange> = []
+    let i: u64 = 0
+    for r in ranges {
+        if i < mid {
+            left.push(r.clone())
+        } else {
+            right.push(r.clone())
+        }
+        i = i + 1
+    }
+    let sorted_left = hayro_ranges_sort(move left)
+    let sorted_right = hayro_ranges_sort(move right)
+    hayro_ranges_merge(sorted_left, sorted_right)
+}
+
+fn hayro_ranges_merge(left: Vec<HayroCidRange>, right: Vec<HayroCidRange>) -> Vec<HayroCidRange> {
+    let out: Vec<HayroCidRange> = []
+    let li: u64 = 0
+    let ri: u64 = 0
+    loop {
+        if li >= left.len() && ri >= right.len() {
+            break
+        }
+        if li >= left.len() {
+            out.push(right[ri].clone())
+            ri = ri + 1
+        } else if ri >= right.len() {
+            out.push(left[li].clone())
+            li = li + 1
+        } else if left[li].start <= right[ri].start {
+            out.push(left[li].clone())
+            li = li + 1
+        } else {
+            out.push(right[ri].clone())
+            ri = ri + 1
+        }
+    }
+    out
+}
+
+fn hayro_bf_sort(move entries: Vec<HayroBfRange>) -> Vec<HayroBfRange> {
+    if entries.len() <= 1 {
+        return entries
+    }
+    let mid = entries.len() / 2
+    let right: Vec<HayroBfRange> = []
+    let left: Vec<HayroBfRange> = []
+    let i: u64 = 0
+    for r in entries {
+        if i < mid {
+            left.push(r.clone())
+        } else {
+            right.push(r.clone())
+        }
+        i = i + 1
+    }
+    let sorted_left = hayro_bf_sort(move left)
+    let sorted_right = hayro_bf_sort(move right)
+    hayro_bf_merge(sorted_left, sorted_right)
+}
+
+fn hayro_bf_merge(left: Vec<HayroBfRange>, right: Vec<HayroBfRange>) -> Vec<HayroBfRange> {
+    let out: Vec<HayroBfRange> = []
+    let li: u64 = 0
+    let ri: u64 = 0
+    loop {
+        if li >= left.len() && ri >= right.len() {
+            break
+        }
+        if li >= left.len() {
+            out.push(right[ri].clone())
+            ri = ri + 1
+        } else if ri >= right.len() {
+            out.push(left[li].clone())
+            li = li + 1
+        } else if left[li].start <= right[ri].start {
+            out.push(left[li].clone())
+            li = li + 1
+        } else {
+            out.push(right[ri].clone())
+            ri = ri + 1
+        }
+    }
+    out
+}
+
+pub fn hayro_cmap_parse_noembed(input: [u8]) -> HayroCMap fails { PdfError } {
+    let s = HayroScanner { input: input.to_vec(), pos: 0 }
+    let cid_ranges: Vec<Vec<HayroCidRange>> = [[], [], [], []]
+    let notdef_ranges: Vec<Vec<HayroCidRange>> = [[], [], [], []]
+    let bf_entries: Vec<HayroBfRange> = []
+    loop {
+        if hayro_scanner_at_end(mut s) {
+            break
+        }
+        let token = hayro_scan_object(mut s)?
+        match token {
+            HayroToken.TName(name, literal) => {
+                if !literal {
+                    if name == std.bytes.of_str("begincodespacerange") {
+                        hayro_parse_codespace_section(mut s)?
+                    } else if name == std.bytes.of_str("begincidrange") {
+                        cid_ranges = hayro_parse_range_section(mut s, move cid_ranges, [101, 110, 100, 99, 105, 100, 114, 97, 110, 103, 101])?
+                    } else if name == std.bytes.of_str("begincidchar") {
+                        cid_ranges = hayro_parse_char_section(mut s, move cid_ranges, [101, 110, 100, 99, 105, 100, 99, 104, 97, 114])?
+                    } else if name == std.bytes.of_str("beginnotdefrange") {
+                        notdef_ranges = hayro_parse_range_section(mut s, move notdef_ranges, [101, 110, 100, 110, 111, 116, 100, 101, 102, 114, 97, 110, 103, 101])?
+                    } else if name == std.bytes.of_str("beginnotdefchar") {
+                        notdef_ranges = hayro_parse_char_section(mut s, move notdef_ranges, [101, 110, 100, 110, 111, 116, 100, 101, 102, 99, 104, 97, 114])?
+                    } else if name == std.bytes.of_str("beginbfchar") {
+                        bf_entries = hayro_parse_bf_char_section(mut s, move bf_entries)?
+                    } else if name == std.bytes.of_str("beginbfrange") {
+                        bf_entries = hayro_parse_bf_range_section(mut s, move bf_entries)?
+                    } else if name == std.bytes.of_str("usecmap") {
+                        fail PdfError.UnresolvedContent
+                    }
+                }
+            },
+            _ => {},
+        }
+    }
+    let sorted_cid: Vec<Vec<HayroCidRange>> = []
+    for bucket in cid_ranges {
+        sorted_cid.push(hayro_ranges_sort(move bucket.clone()))
+    }
+    let sorted_notdef: Vec<Vec<HayroCidRange>> = []
+    for bucket in notdef_ranges {
+        sorted_notdef.push(hayro_ranges_sort(move bucket.clone()))
+    }
+    HayroCMap {
+        cid_ranges: sorted_cid,
+        notdef_ranges: sorted_notdef,
+        bf_entries: hayro_bf_sort(move bf_entries),
+    }
+}
+
+fn hayro_find_cid_range(ranges: [HayroCidRange], code: u32) -> std.Option<HayroCidRange> {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = ranges[mid]
+        if code < entry.start {
+            hi = mid
+        } else if code > entry.end {
+            lo = mid + 1
+        } else {
+            return std.Option.Some(entry.clone())
+        }
+    }
+    std.Option.None
+}
+
+fn hayro_find_bf_range(entries: [HayroBfRange], code: u32) -> std.Option<HayroBfRange> {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let entry = entries[mid]
+        if code < entry.start {
+            hi = mid
+        } else if code > entry.end {
+            lo = mid + 1
+        } else {
+            return std.Option.Some(entry.clone())
+        }
+    }
+    std.Option.None
+}
+
+// Single-scalar UTF-16 decode matching hayro's decode_utf16: the whole unit
+// sequence must decode to exactly one valid scalar for a Char result.
+fn hayro_single_utf16_scalar(units: [u16]) -> std.Option<u32> {
+    if units.len() == 0 {
+        return std.Option.None
+    }
+    let first = units[0]
+    if first >= 55296 && first <= 56319 {
+        if units.len() == 2 {
+            let second = units[1]
+            if second >= 56320 && second <= 57343 {
+                let high = (first - 55296).to_u32()
+                let low = (second - 56320).to_u32()
+                return std.Option.Some(65536 + high * 1024 + low)
+            }
+            return std.Option.None
+        }
+        return std.Option.None
+    }
+    if first >= 56320 && first <= 57343 {
+        return std.Option.None
+    }
+    if units.len() == 1 {
+        return std.Option.Some(first.to_u32())
+    }
+    std.Option.None
+}
+
+fn hayro_lookup_bf_char(entries: [HayroBfRange], code: u32) -> std.Option<u32> {
+    let std.Option.Some(entry) = hayro_find_bf_range(entries, code) else {
+        return std.Option.None
+    }
+    let offset64 = code.to_u64() - entry.start.to_u64()
+    if offset64 > 65535 {
+        return std.Option.None
+    }
+    if offset64 == 0 {
+        return hayro_single_utf16_scalar(entry.dst)
+    }
+    if entry.dst.len() == 0 {
+        return std.Option.None
+    }
+    let last = entry.dst[entry.dst.len() - 1]
+    let bumped = last.to_u64() + offset64
+    if bumped > 65535 {
+        return std.Option.None
+    }
+    let units = entry.dst.clone()
+    units[units.len() - 1] = bumped.to_u16()
+    hayro_single_utf16_scalar(units)
+}
+
+pub fn hayro_cmap_lookup_cid_code(cmap: HayroCMap, code: u32, byte_len: u8) -> std.Option<u32> {
+    if byte_len < 1 || byte_len > 4 {
+        return std.Option.None
+    }
+    let index = (byte_len - 1).to_u64()
+    let cid_ranges = cmap.cid_ranges[index]
+    let notdef_ranges = cmap.notdef_ranges[index]
+    match hayro_find_cid_range(cid_ranges, code) {
+        std.Option.Some(entry) => {
+            let offset = code.to_u64() - entry.start.to_u64()
+            let total = entry.cid_start.to_u64() + offset
+            if total > 4294967295 {
+                return std.Option.None
+            }
+            return std.Option.Some(total.to_u32())
+        },
+        std.Option.None => {},
+    }
+    match hayro_find_cid_range(notdef_ranges, code) {
+        std.Option.Some(entry) => {
+            return std.Option.Some(entry.cid_start)
+        },
+        std.Option.None => {},
+    }
+    hayro_lookup_bf_char(cmap.bf_entries, code)
+}
+
+// Smoke test over a tiny textual map covering the section forms; the full
+// UniJIS validation lives in pdfcomposite.blood tests.
+test "hayro shim parses cidchar cidrange and notdef sections" {
+    let data = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 2 begincidchar <03> 10 <04> 11 endcidchar 1 begincidrange <20> <2F> 50 endcidrange 1 beginnotdefrange <05> <07> 1 endnotdefrange")
+    let cmap = hayro_cmap_parse_noembed(data)?
+    let std.Option.Some(a) = hayro_cmap_lookup_cid_code(cmap, 3, 1) else { assert false }
+    assert a == 10
+    let std.Option.Some(b) = hayro_cmap_lookup_cid_code(cmap, 4, 1) else { assert false }
+    assert b == 11
+    let std.Option.Some(c) = hayro_cmap_lookup_cid_code(cmap, 33, 1) else { assert false }
+    assert c == 51
+    let std.Option.Some(d) = hayro_cmap_lookup_cid_code(cmap, 6, 1) else { assert false }
+    assert d == 1
+    assert hayro_cmap_lookup_cid_code(cmap, 100, 1) is std.Option.None
+    assert hayro_cmap_lookup_cid_code(cmap, 3, 2) is std.Option.None
+    assert hayro_cmap_lookup_cid_code(cmap, 3, 0) is std.Option.None
+}
+
+test "hayro shim parses bfchar fallback lookups" {
+    let data = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 2 beginbfchar <41> <0041> <42> <0042> endbfchar")
+    let cmap = hayro_cmap_parse_noembed(data)?
+    let std.Option.Some(a) = hayro_cmap_lookup_cid_code(cmap, 65, 1) else { assert false }
+    assert a == 65
+    assert hayro_cmap_lookup_cid_code(cmap, 67, 1) is std.Option.None
+}
+
+test "hayro shim rejects usecmap like the none resolver" {
+    let data = std.bytes.of_str("/Parent 1 begincodespacerange <00> <FF> endcodespacerange usecmap")
+    assert try {
+        let _ = hayro_cmap_parse_noembed(data)?
+        false
+    } catch {
+        PdfError.UnresolvedContent { .. } => true,
+        e => fail e,
+    }
+}
