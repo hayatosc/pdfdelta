@@ -16,8 +16,11 @@ run = [
   "cargo test --workspace --locked --all-features --lib",
   "RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --all-features --document-private-items --locked",
   "cargo run -p pdfdelta-bench --locked -- verify",
+  "cargo build -p pdfdelta-bench --locked",
   "cd blood && blood check",
   "cd blood && blood test",
+  "cd blood && blood build",
+  "blood/check-oracle.sh",
 ]
 
 [tasks.fmt]
