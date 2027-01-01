@@ -55,3 +55,14 @@ pub fn oracle_hypot(x: f64, y: f64) -> f64 {
     }
     hypot_kernel(ax, ay)
 }
+
+test "oracle hypot matches correction rounding" {
+    assert std.f64.to_bits(oracle_hypot(2.9997, 9.0)) == 0x4022f935bd07b0edu64
+}
+
+test "oracle hypot handles zero infinity and tiny operands" {
+    assert oracle_hypot(0.0, 0.0) == 0.0
+    assert oracle_hypot(3.0, 4.0) == 5.0
+    assert oracle_hypot(std.f64.INFINITY, 1.0) == std.f64.INFINITY
+    assert oracle_hypot(5e-324, 0.0) == 5e-324
+}

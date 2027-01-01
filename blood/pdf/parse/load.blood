@@ -1049,7 +1049,6 @@ fn validate_object_stream_index(
     count: u64,
     max_decoded_stream_bytes: u64,
 ) -> (Vec<u32>, u64) fails { PdfError } {
-    validate_stream_flate_stages(dict, content)?
     let first = match dict_get(dict, [70, 105, 114, 115, 116]) {
         .Some(PdfObj.Integer(v)) => v,
         _ => fail PdfError.InvalidObjectStream,
@@ -1057,7 +1056,7 @@ fn validate_object_stream_index(
     if first < 0 {
         fail PdfError.InvalidObjectStream
     }
-    let decoded = decode_stream_bytes(dict, content, max_decoded_stream_bytes)?
+    let decoded = decode_validated_stream_bytes(dict, content, max_decoded_stream_bytes)?
     if first.to_u64() > decoded.len() {
         fail PdfError.InvalidObjectStream
     }
@@ -1575,6 +1574,276 @@ test "compressed object stream length reference decodes container" {
     let obj = loader_get_object(data, ctx, 1, 0, mut seen)?
     match obj {
         PdfObj.Stream(_dict, content, _start) => assert content.is_empty(),
+        _ => assert false,
+    }
+}
+
+fn prop_build_pdf(bodies: [Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
+    let doc: Vec<u8> = b"%PDF-1.4\n".to_vec()
+    let offsets: Vec<u64> = []
+    let i: u64 = 0
+    while i < bodies.len() {
+        offsets.push(doc.len())
+        doc.push_bytes(prop_u64_bytes(i + 1))
+        doc.push_bytes(b" 0 obj\n")
+        doc.push_bytes(bodies[i].clone())
+        doc.push_bytes(b"\nendobj\n")
+        i += 1
+    }
+    let xref_off = doc.len()
+    let count = bodies.len() + 1
+    doc.push_bytes(b"xref\n0 ")
+    doc.push_bytes(prop_u64_bytes(count))
+    doc.push(10)
+    doc.push_bytes(b"0000000000 65535 f \n")
+    i = 0
+    while i < bodies.len() {
+        doc.push_bytes(prop_u64_bytes_pad10(offsets[i]))
+        doc.push_bytes(b" 00000 n \n")
+        i += 1
+    }
+    doc.push_bytes(b"trailer\n<< /Size ")
+    doc.push_bytes(prop_u64_bytes(count))
+    doc.push_bytes(b" /Root 1 0 R >>\n")
+    doc.push_bytes(b"startxref\n")
+    doc.push_bytes(prop_u64_bytes(xref_off))
+    doc.push_bytes(b"\n%%EOF\n")
+    (doc, offsets)
+}
+
+test "props xref table agrees with recorded offsets" (seed: u64) {
+    let rng = prop_rng_new(seed, 47)
+    let n = 2 + prop_rng_below(mut rng, 4)
+    let bodies: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        let obj = prop_gen_object(mut rng, 0)
+        let tokens: Vec<Vec<u8>> = []
+        prop_print_tokens(obj, mut tokens)
+        bodies.push(prop_join_tokens(tokens, b" "))
+        i += 1
+    }
+    let built = prop_build_pdf(bodies)
+    let doc = load_document(built.0) ?? assert false
+    i = 0
+    while i < n {
+        let key = (i + 1) * 65536
+        let loaded = doc.objects.get(key) ?? assert false
+        let expected = parse_direct_object_full(bodies[i].clone()) ?? assert false
+        assert prop_obj_eq(loaded, expected)
+        match xref_lookup(doc.xref, (i + 1).to_u32()) {
+            .Some(XrefEntry.Normal(off, gen)) => {
+                assert off.to_u64() == built.1[i]
+                assert gen == 0
+            },
+            _ => assert false,
+        }
+        i += 1
+    }
+    assert i == n
+}
+
+test "props xref reconstruction agrees with xref table" (seed: u64) {
+    let rng = prop_rng_new(seed, 53)
+    let n = 2 + prop_rng_below(mut rng, 4)
+    let bodies: Vec<Vec<u8>> = []
+    let i: u64 = 0
+    while i < n {
+        let obj = prop_gen_object(mut rng, 0)
+        let tokens: Vec<Vec<u8>> = []
+        prop_print_tokens(obj, mut tokens)
+        bodies.push(prop_join_tokens(tokens, b" "))
+        i += 1
+    }
+    let built = prop_build_pdf(bodies)
+    let clean = load_document(built.0) ?? assert false
+    // Corrupt startxref: point it at a bogus in-document offset so the
+    // loader must fall back to scanning-based xref reconstruction.
+    let corrupt: Vec<u8> = []
+    corrupt.push_bytes(built.0.clone())
+    let marker = b"startxref\n"
+    let mpos: u64 = 0
+    i = 0
+    while i + marker.len() <= corrupt.len() {
+        let matched = true
+        let j: u64 = 0
+        while j < marker.len() {
+            if corrupt[i + j] != marker[j] {
+                matched = false
+            }
+            j += 1
+        }
+        if matched {
+            mpos = i
+        }
+        i += 1
+    }
+    assert mpos != 0
+    let digits_start = mpos + marker.len()
+    let digits_end = digits_start
+    while digits_end < corrupt.len() && corrupt[digits_end] >= 48 && corrupt[digits_end] <= 57 {
+        digits_end += 1
+    }
+    assert digits_end > digits_start
+    // Overwrite the digits with a same-or-shorter bogus offset padded by a
+    // newline-terminating digit run: reuse as many digits as exist.
+    i = digits_start
+    while i < digits_end {
+        corrupt[i] = 48
+        i += 1
+    }
+    corrupt[digits_start] = 49
+    let rebuilt = load_document(corrupt) ?? assert false
+    assert rebuilt.objects.len() == clean.objects.len()
+    let keys = std.Map.keys(clean.objects)
+    std.slice.sort_u64(mut keys)
+    for key in keys {
+        let a = clean.objects.get(key) ?? assert false
+        let b = rebuilt.objects.get(key) ?? assert false
+        assert prop_obj_eq(a, b)
+    }
+}
+
+test "props mutated minimal pdfs fail without trapping" (seed: u64) {
+    let rng = prop_rng_new(seed, 103)
+    let bodies: Vec<Vec<u8>> = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+    ]
+    let base = prop_build_pdf(bodies).0
+    for iter in 0..80 {
+        let mutated = base.clone()
+        let index = prop_rng_below(mut rng, mutated.len())
+        let delta = (1 + prop_rng_below(mut rng, 255)).to_u8()
+        mutated[index] = mutated[index] ^ delta
+        let result: std.Option<LoadedPdf> = try {
+            .Some(load_document(mutated)?)
+        } catch {
+            _ => .None,
+        }
+        let _kept = result
+    }
+}
+
+fn lp_load(data: Vec<u8>) -> Option<LoadedPdf> {
+    try {
+        .Some(load_document(data)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+test "lopdf headers accept binary bytes and CR LF variants" {
+    let inputs: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec(), b"1.7".to_vec()),
+        (b"%PDF-1.3 \xb0\x9f\x92\x9c\x9f\xd4\xe0\xce\xd0\xd0\xd0\r1 0 obj\r".to_vec(), b"1.3".to_vec()),
+        (b"%PDF-1.3\r%\xe2\xe3\xcf\xd3\r".to_vec(), b"1.3".to_vec()),
+        (b"%PDF-1.7\r\n%\xe2\xe3\xcf\xd3\r\n".to_vec(), b"1.7".to_vec()),
+        (b"%PDF-2.0\n%\xe2\xe3\xcf\xd3\n".to_vec(), b"2.0".to_vec()),
+    ]
+    for input in inputs {
+        let got = try { parse_header(input.0)? } catch { _ => [] }
+        lp_assert_bytes(got, input.1)
+    }
+}
+
+fn lp_two_page_tree_pdf() -> Vec<u8> {
+    let bodies: Vec<Vec<u8>> = [
+        b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+        b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
+    ]
+    prop_build_pdf(bodies).0
+}
+
+test "lopdf reader loads documents with preceding bytes" {
+    let doc = lp_two_page_tree_pdf()
+    let prefixed: Vec<u8> = b"garbage".to_vec()
+    prefixed.push_bytes(doc)
+    let loaded = lp_load(prefixed) ?? assert false
+    assert loaded.version_major == 1 && loaded.version_minor == 4
+    assert loaded.base_offset == 7
+}
+
+test "lopdf reader rejects a short document" {
+    assert lp_load(b"%PDF-1.5\n%%EOF\n".to_vec()).is_none()
+}
+
+fn lp_replace_startxref(mut doc: Vec<u8>, value: u64) {
+    let marker = b"startxref\n"
+    let pos: u64 = 0
+    let i: u64 = 0
+    while i + marker.len() <= doc.len() {
+        let matched = true
+        for j in 0..marker.len() {
+            if doc[i + j] != marker[j] {
+                matched = false
+            }
+        }
+        if matched {
+            pos = i
+        }
+        i += 1
+    }
+    assert pos != 0
+    let start = pos + marker.len()
+    let end = start
+    while end < doc.len() && doc[end] >= 48 && doc[end] <= 57 {
+        end += 1
+    }
+    let digits = prop_u64_bytes(value)
+    assert digits.len() <= end - start
+    for j in 0..digits.len() {
+        doc[start + j] = digits[j]
+    }
+}
+
+test "lopdf reader recovers when startxref points after xref keyword" {
+    let doc = lp_two_page_tree_pdf()
+    let xref_pos: u64 = 0
+    let i: u64 = 0
+    while i + 4 <= doc.len() {
+        if doc[i] == 120 && doc[i + 1] == 114 && doc[i + 2] == 101 && doc[i + 3] == 102 {
+            xref_pos = i
+            break
+        }
+        i += 1
+    }
+    assert xref_pos != 0
+    lp_replace_startxref(mut doc, xref_pos + 4)
+    let loaded = lp_load(doc) ?? assert false
+    assert loaded.xref_start == xref_pos
+    assert loaded.objects.len() == 2
+}
+
+fn lp_add_object(mut doc: Vec<u8>, number: u64, body: [u8]) -> u64 {
+    let offset = doc.len()
+    doc.push_bytes(prop_u64_bytes(number))
+    doc.push_bytes(b" 0 obj\n")
+    doc.push_bytes(body)
+    doc.push_bytes(b"\nendobj\n")
+    offset
+}
+
+test "lopdf reader resolves stream length written as real" {
+    let stream_body = b"BT /F1 12 Tf 20 100 Td (Hello World) Tj ET"
+    let doc = b"%PDF-1.7\n".to_vec()
+    let offsets: Vec<u64> = []
+    offsets.push(lp_add_object(mut doc, 1, b"<< /Type /Catalog /Pages 2 0 R >>"))
+    offsets.push(lp_add_object(mut doc, 2, b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>"))
+    offsets.push(lp_add_object(mut doc, 3, b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 4 0 R >>"))
+    offsets.push(lp_add_object(mut doc, 4, b"<< /Length 42. >>\nstream\nBT /F1 12 Tf 20 100 Td (Hello World) Tj ET\nendstream"))
+    let xref_pos = doc.len()
+    doc.push_bytes(b"xref\n0 5\n0000000000 65535 f \n")
+    for offset in offsets {
+        doc.push_bytes(prop_u64_bytes_pad10(offset))
+        doc.push_bytes(b" 00000 n \n")
+    }
+    doc.push_bytes(b"trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n")
+    doc.push_bytes(prop_u64_bytes(xref_pos))
+    doc.push_bytes(b"\n%%EOF\n")
+    let loaded = lp_load(doc) ?? assert false
+    match loaded.objects.get(4 * 65536) ?? PdfObj.Null {
+        PdfObj.Stream(_, content, _) => lp_assert_bytes(content, stream_body),
         _ => assert false,
     }
 }

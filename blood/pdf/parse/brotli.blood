@@ -2977,3 +2977,137 @@ test "brotli flip 132 reject" {
     }
     assert outcome == 1
 }
+
+// ── brotli properties ──────────────────────────────────────────────────────
+
+const PROP_BROTLI_IN1: [u8; 539] = [
+    84, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32,
+    102, 111, 120, 32, 106, 117, 109, 112, 115, 32, 111, 118, 101, 114, 32, 116,
+    104, 101, 32, 108, 97, 122, 121, 32, 100, 111, 103, 46, 32, 84, 104, 101,
+    32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120,
+    32, 106, 117, 109, 112, 115, 32, 111, 118, 101, 114, 32, 116, 104, 101, 32,
+    108, 97, 122, 121, 32, 100, 111, 103, 46, 32, 84, 104, 101, 32, 113, 117,
+    105, 99, 107, 32, 98, 114, 111, 119, 110, 32, 102, 111, 120, 32, 106, 117,
+    109, 112, 115, 32, 111, 118, 101, 114, 32, 116, 104, 101, 32, 108, 97, 122,
+    121, 32, 100, 111, 103, 46, 32, 84, 104, 101, 32, 113, 117, 105, 99, 107,
+    32, 98, 114, 111, 119, 110, 32, 102, 111, 120, 32, 106, 117, 109, 112, 115,
+    32, 111, 118, 101, 114, 32, 116, 104, 101, 32, 108, 97, 122, 121, 32, 100,
+    111, 103, 46, 32, 84, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114,
+    111, 119, 110, 32, 102, 111, 120, 32, 106, 117, 109, 112, 115, 32, 111, 118,
+    101, 114, 32, 116, 104, 101, 32, 108, 97, 122, 121, 32, 100, 111, 103, 46,
+    32, 84, 104, 101, 32, 113, 117, 105, 99, 107, 32, 98, 114, 111, 119, 110,
+    32, 102, 111, 120, 32, 106, 117, 109, 112, 115, 32, 111, 118, 101, 114, 32,
+    116, 104, 101, 32, 108, 97, 122, 121, 32, 100, 111, 103, 46, 32, 105, 110,
+    102, 111, 114, 109, 97, 116, 105, 111, 110, 32, 99, 111, 109, 112, 114, 101,
+    115, 115, 105, 111, 110, 32, 100, 105, 99, 116, 105, 111, 110, 97, 114, 121,
+    32, 114, 101, 102, 101, 114, 101, 110, 99, 101, 32, 115, 116, 114, 101, 97,
+    109, 32, 105, 110, 102, 111, 114, 109, 97, 116, 105, 111, 110, 32, 99, 111,
+    109, 112, 114, 101, 115, 115, 105, 111, 110, 32, 100, 105, 99, 116, 105, 111,
+    110, 97, 114, 121, 32, 114, 101, 102, 101, 114, 101, 110, 99, 101, 32, 115,
+    116, 114, 101, 97, 109, 32, 105, 110, 102, 111, 114, 109, 97, 116, 105, 111,
+    110, 32, 99, 111, 109, 112, 114, 101, 115, 115, 105, 111, 110, 32, 100, 105,
+    99, 116, 105, 111, 110, 97, 114, 121, 32, 114, 101, 102, 101, 114, 101, 110,
+    99, 101, 32, 115, 116, 114, 101, 97, 109, 32, 105, 110, 102, 111, 114, 109,
+    97, 116, 105, 111, 110, 32, 99, 111, 109, 112, 114, 101, 115, 115, 105, 111,
+    110, 32, 100, 105, 99, 116, 105, 111, 110, 97, 114, 121, 32, 114, 101, 102,
+    101, 114, 101, 110, 99, 101, 32, 115, 116, 114, 101, 97, 109, 32, 97, 110,
+    100, 32, 116, 104, 101, 32, 108, 97, 116, 116, 101, 114, 32, 112, 97, 114,
+    116, 32, 111, 102, 32, 116, 104, 101, 32, 100, 111, 99, 117, 109, 101, 110,
+    116, 32, 99, 111, 110, 116, 97, 105, 110, 115, 32, 109, 111, 114, 101, 32,
+    105, 110, 102, 111, 114, 109, 97, 116, 105, 111, 110,
+]
+const PROP_BROTLI_C1: [u8; 85] = [
+    27, 26, 2, 0, 140, 148, 171, 237, 104, 65, 5, 207, 252, 35, 210, 7,
+    20, 122, 219, 9, 173, 224, 203, 161, 147, 3, 135, 183, 7, 152, 23, 201,
+    75, 40, 49, 14, 88, 3, 231, 88, 137, 34, 191, 11, 171, 114, 58, 161,
+    69, 25, 123, 185, 35, 14, 45, 207, 166, 245, 63, 108, 83, 8, 232, 95,
+    212, 57, 101, 119, 23, 60, 27, 238, 174, 220, 210, 49, 241, 109, 212, 144,
+    74, 90, 245, 8, 14,
+]
+const PROP_BROTLI_C3: [u8; 15] = [
+    11, 5, 128, 104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100, 3,
+]
+const PROP_BROTLI_IN3: [u8; 11] = [
+    104, 101, 108, 108, 111, 32, 119, 111, 114, 108, 100,
+]
+
+test "props brotli vectors round trip" {
+    let out1 = brotli_decompress(PROP_BROTLI_C1, 1 << 20) ?? assert false
+    assert std.slice.eq(out1, PROP_BROTLI_IN1)
+    let out3 = brotli_decompress(PROP_BROTLI_C3, 1 << 20) ?? assert false
+    assert std.slice.eq(out3, PROP_BROTLI_IN3)
+}
+
+test "props brotli single byte corruption never crashes" (seed: u64) {
+    let rng = prop_rng_new(seed, 61)
+    let src = PROP_BROTLI_C1.to_vec()
+    let pos: u64 = 0
+    while pos < src.len() {
+        let corrupted = src.clone()
+        corrupted[pos] = corrupted[pos] ^ (128 >> prop_rng_below(mut rng, 8)).to_u8()
+        let outcome: std.Option<PdfError> = try {
+            let _o = brotli_decompress(corrupted, 1 << 22)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        // Both outcomes are legal; only a trap (crash) fails this test.
+        let _use = outcome
+        pos += 1
+    }
+    assert pos == 85
+    let pos3: u64 = 0
+    let src3 = PROP_BROTLI_C3.to_vec()
+    while pos3 < src3.len() {
+        let corrupted3 = src3.clone()
+        corrupted3[pos3] = corrupted3[pos3] ^ 255
+        let outcome3: std.Option<PdfError> = try {
+            let _o3 = brotli_decompress(corrupted3, 1 << 22)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        let _use3 = outcome3
+        pos3 += 1
+    }
+    assert pos3 == 15
+}
+
+test "props brotli random garbage never crashes" (seed: u64) {
+    let rng = prop_rng_new(seed, 67)
+    let iter: u64 = 0
+    while iter < 120 {
+        let len = prop_rng_below(mut rng, 256)
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            data.push(prop_rng_byte(mut rng))
+            i += 1
+        }
+        let outcome: std.Option<PdfError> = try {
+            let _o = brotli_decompress(data, 1 << 20)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        let _use = outcome
+        iter += 1
+    }
+    assert iter == 120
+}
+
+test "props brotli output cap enforced" {
+    let outcome: u64 = try {
+        let _o = brotli_decompress(PROP_BROTLI_C1, 100)?
+        0
+    } catch {
+        PdfError.LimitTotalDecodedBytes {} => 1,
+        _ => ?,
+    }
+    assert outcome == 1
+}
+
+// Independent oracle for the quadratic-reference formulation of
+// norm_normalization_masks. The production implementation is a monotonic
+// sweep; this brute-force checker is intentionally written without that
+// invariant so the optimized scan is compared, not trusted.

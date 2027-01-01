@@ -180,7 +180,7 @@ pub fn aes_encrypt_block(key: [u8], plaintext: [u8]) -> Vec<u8> fails { PdfError
     }
     let rk: [u8; 240] = [0; 240]
     let rounds = aes_expand_key(key, mut rk)?
-    let state: [u8; 16] = [0; 16]
+    let state: [u8; 16] = [0u8; 16]
     for i in 0..16 {
         state[i] = plaintext[i]
     }
@@ -201,7 +201,7 @@ fn aes_decrypt_block_expanded(rk: [u8; 240], rounds: u64, ciphertext: [u8]) -> [
     if ciphertext.len() != 16 {
         fail PdfError.Syntax
     }
-    let state: [u8; 16] = [0; 16]
+    let state: [u8; 16] = [0u8; 16]
     for i in 0..16 {
         state[i] = ciphertext[i]
     }
@@ -372,4 +372,70 @@ test "rc4 known answers" {
     let out2 = rc4_crypt([87, 105, 107, 105], [112, 101, 100, 105, 97]) ?? []
     let expected2: Vec<u8> = [0x10, 0x21, 0xbf, 0x04, 0x20]
     assert out2 == expected2
+}
+
+test "props aes cbc round trip random blocks" (seed: u64) {
+    let rng = prop_rng_new(seed, 103)
+    let iter: u64 = 0
+    while iter < 32 {
+        let key: Vec<u8> = []
+        let iv: Vec<u8> = []
+        let plain: Vec<u8> = []
+        for _ in 0..16 {
+            key.push(prop_rng_byte(mut rng))
+            iv.push(prop_rng_byte(mut rng))
+        }
+        for _ in 0..48 {
+            plain.push(prop_rng_byte(mut rng))
+        }
+        let encrypted = aes_cbc_encrypt_no_padding(key, plain, iv) ?? assert false
+        assert encrypted.len() == plain.len()
+        assert encrypted != plain
+        let decrypted = aes_cbc_decrypt_no_padding(key, encrypted, iv) ?? assert false
+        assert decrypted == plain
+        iter += 1
+    }
+    assert iter == 32
+}
+
+test "props rc4 twice restores random input" (seed: u64) {
+    let rng = prop_rng_new(seed, 107)
+    let iter: u64 = 0
+    while iter < 96 {
+        let key_len = 1 + prop_rng_below(mut rng, 32)
+        let input_len = prop_rng_below(mut rng, 256)
+        let key: Vec<u8> = []
+        let input: Vec<u8> = []
+        for _ in 0..key_len {
+            key.push(prop_rng_byte(mut rng))
+        }
+        for _ in 0..input_len {
+            input.push(prop_rng_byte(mut rng))
+        }
+        let encrypted = rc4_crypt(key, input) ?? assert false
+        let decrypted = rc4_crypt(key, encrypted) ?? assert false
+        assert decrypted == input
+        iter += 1
+    }
+    assert iter == 96
+}
+
+test "mutation aes key and ciphertext flips are detectable" {
+    let key: Vec<u8> = []
+    let iv: Vec<u8> = []
+    let plain: Vec<u8> = []
+    for _ in 0..16 {
+        key.push(0)
+        iv.push(0)
+    }
+    for _ in 0..32 {
+        plain.push(0)
+    }
+    let encrypted = aes_cbc_encrypt_no_padding(key, plain, iv) ?? assert false
+    let bad_key = key.clone()
+    bad_key[0] = bad_key[0] ^ 1
+    assert (aes_cbc_decrypt_no_padding(bad_key, encrypted, iv) ?? []) != plain
+    let bad_cipher = encrypted.clone()
+    bad_cipher[0] = bad_cipher[0] ^ 1
+    assert (aes_cbc_decrypt_no_padding(key, bad_cipher, iv) ?? []) != plain
 }

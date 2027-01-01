@@ -1143,14 +1143,14 @@ pub fn reconstruct_lines(document: GlyphDocument, options: LineOptions) -> Vec<L
     if sorted_indices.len() > 0 {
         for index in 1..sorted_indices.len() {
             if items[sorted_indices[index]].page != items[sorted_indices[run_start]].page {
-                let run_lines = build_page_lines(items, sorted_indices.slice(run_start, index), options)
+                let run_lines = build_page_lines(items, sorted_indices.view_of()[run_start..index], options)
                 for line in move run_lines {
                     working_lines.push(move line)
                 }
                 run_start = index
             }
         }
-        let run_lines = build_page_lines(items, sorted_indices.slice(run_start, sorted_indices.len()), options)
+        let run_lines = build_page_lines(items, sorted_indices.view_of()[run_start..sorted_indices.len()], options)
         for line in move run_lines {
             working_lines.push(move line)
         }

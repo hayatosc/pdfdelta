@@ -262,3 +262,28 @@ pub fn dump_tokens(stream: TokenStream) -> str {
     }
     out
 }
+
+test "dump object serialization is canonical and depth capped" {
+    let obj = PdfObj.Array([PdfObj.Integer(1), PdfObj.Boolean(true), PdfObj.Null])
+    assert serialize(obj, 0) == "[i1,true,null]"
+    let nested = PdfObj.Array([PdfObj.Array([PdfObj.Integer(2)])])
+    assert serialize(nested, 16) == "[deep]"
+}
+
+test "dump tokens golden output" {
+    let token = Token {
+        text: "abc",
+        page: 2,
+        bounds: .None,
+        block: 7,
+        line_break_after: true,
+        page_break_after: false,
+    }
+    let stream = TokenStream {
+        tokens: [token],
+        source_glyphs: [[1, 2]],
+        furniture: [],
+        conservation: Conservation { used: 2, visible: 2 },
+    }
+    assert dump_tokens(stream) == "#pdfdelta-tokens-v1\nabc\t2\t7\t1\t0\t\t\t\t\n"
+}

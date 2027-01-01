@@ -159,6 +159,44 @@ fn decode_single_stage(dict: PdfDictPairs, filter: [u8], input: [u8]) -> Vec<u8>
     fail PdfError.Syntax
 }
 
+/// Strict validation plus decoding for stream consumers. A single Flate
+/// stage is inflated once: strict success already determines the same bytes
+/// that the lenient decoder would return.
+pub fn decode_validated_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
+    let filters = stream_filters(dict)?
+    refuse_unapplied_parameters(dict, filters)?
+    if filters.len() == 1 && is_flate(filters[0]) {
+        if content.is_empty() {
+            fail PdfError.StreamLength
+        }
+        if content.len() < 2 {
+            fail PdfError.Syntax
+        }
+        let cmf = content[0].to_u32()
+        let flg = content[1].to_u32()
+        if cmf & 15 != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 {
+            fail PdfError.Syntax
+        }
+        let inflated = inflate_zlib(content, MAX_DECODED_STREAM_BYTES) catch {
+            _ => fail PdfError.Syntax,
+        }
+        if inflated.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        let params: std.Option<PdfDictPairs> = match dict_get(dict, [68, 101, 99, 111, 100, 101, 80, 97, 114, 109, 115]) {
+            .Some(PdfObj.Dictionary(d)) => .Some(d),
+            _ => .None,
+        }
+        let output = apply_predictor(inflated, params)?
+        if output.len() > limit {
+            fail PdfError.LimitDecodedStreamBytes
+        }
+        return output
+    }
+    validate_stream_flate_stages(dict, content)?
+    decode_stream_bytes(dict, content, limit)?
+}
+
 /// Full filter-chain decode with per-stage output limits (lopdf
 /// `decode_filters` + `get_plain_content_with_limit` parity).
 pub fn decode_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u64) -> Vec<u8> fails { PdfError } {
@@ -693,4 +731,63 @@ test "runlength decodes literals repeats and stop" {
     let out = runlength_decode(input, 1 << 20) ?? []
     let want: Vec<u8> = [97, 98, 99, 120, 120, 120]
     assert std.slice.eq(out, want)
+}
+
+test "lopdf ascii85 valid vectors and overflow boundary" {
+    let valid: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"88/~>".to_vec(), b"Hi".to_vec()),
+        (b"87cURD_*#4DfTZ)+T~>".to_vec(), b"Hello, World!".to_vec()),
+        (b"z~>".to_vec(), b"\x00\x00\x00\x00".to_vec()),
+        (b":ddb~>".to_vec(), b"PDF".to_vec()),
+        (b"s8W-!~>".to_vec(), b"\xff\xff\xff\xff".to_vec()),
+    ]
+    for case in valid {
+        let got = (try ascii85_decode(case.0, 1 << 20)).ok() ?? assert false
+        lp_assert_bytes(got, case.1)
+    }
+    for input in [b"s8W-\"~>".to_vec(), b"s8W-~>".to_vec(), b"uuuuu~>".to_vec()] {
+        assert (try ascii85_decode(input, 1 << 20)).err().is_some()
+    }
+}
+
+test "lopdf asciihex spec vectors and invalid byte" {
+    let valid: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"48 65 6C\n6C6F>".to_vec(), b"Hello".to_vec()),
+        (b"901FA3>".to_vec(), b"\x90\x1f\xa3".to_vec()),
+        (b"4A5>".to_vec(), b"\x4a\x50".to_vec()),
+        (b"4>".to_vec(), b"\x40".to_vec()),
+        (b">".to_vec(), Vec.with_capacity<u8>(0)),
+        (b"4865>ffff".to_vec(), b"He".to_vec()),
+    ]
+    for case in valid {
+        let got = (try asciihex_decode(case.0, 1 << 20)).ok() ?? assert false
+        lp_assert_bytes(got, case.1)
+    }
+    assert (try asciihex_decode(b"48XY>".to_vec(), 1 << 20)).err().is_some()
+}
+
+test "lopdf runlength spec vectors and truncation" {
+    let z128: Vec<u8> = []
+    for _i in 0..128 {
+        z128.push(90)
+    }
+    let got_z = (try runlength_decode([129, 90, 128], 1 << 20)).ok() ?? assert false
+    lp_assert_bytes(got_z, z128)
+    let valid: Vec<(Vec<u8>, Vec<u8>)> = [
+        ([255, 81, 0, 33, 128], b"QQ!".to_vec()),
+        ([2, 97, 98, 99, 128, 120, 121], b"abc".to_vec()),
+        ([1, 72, 105], b"Hi".to_vec()),
+    ]
+    for case in valid {
+        let got = (try runlength_decode(case.0, 1 << 20)).ok() ?? assert false
+        lp_assert_bytes(got, case.1)
+    }
+}
+
+test "validated single flate stream decodes once exactly" {
+    let dict = dict_new()
+    dict_set(mut dict, b"Filter".to_vec(), PdfObj.Name(b"FlateDecode".to_vec()))
+    let compressed = b"\x78\x9c\x2b\x4b\xcc\xc9\x4c\x49\x2c\x49\x4d\x51\x48\xcb\x01\x52\x0a\xc5\x25\x45\xa9\x89\xb9\x0a\x05\x89\x95\x39\xf9\x89\x29\x00\xb3\xa2\x0b\x91".to_vec()
+    let assert .Some(got) = (try decode_validated_stream_bytes(dict, compressed, 1 << 20)).ok()
+    lp_assert_bytes(got, b"validated flate stream payload".to_vec())
 }

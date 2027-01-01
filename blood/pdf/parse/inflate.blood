@@ -28,12 +28,24 @@ pub enum InflateError {
 }
 
 const MAX_BITS: u64 = 15
+const HUFFMAN_FAST_BITS: u64 = 11
 
 /// One canonical Huffman decoding table: per-length symbol counts plus the
 /// symbols ordered by (length, code).
 struct Huffman {
     count: Vec<u32>,
     symbol: Vec<u32>,
+    fast: Vec<u32>,
+}
+
+fn reverse_bits(code: u32, len: u64) -> u32 {
+    let out: u32 = 0
+    for i in 0..len {
+        if code & (1u32 << (len - 1 - i).to_u32()) != 0 {
+            out |= 1u32 << i.to_u32()
+        }
+    }
+    out
 }
 
 /// Builds a canonical Huffman table from per-symbol code lengths.
@@ -79,39 +91,107 @@ fn huffman_build(lengths: [u32], allow_single: bool) -> Huffman fails { InflateE
             offs[l.to_u64()] += 1
         }
     }
-    Huffman { count, symbol }
+    let fast: Vec<u32> = Vec.filled(1u64 << HUFFMAN_FAST_BITS.to_u32(), 0)
+    let next_code: Vec<u32> = Vec.filled(MAX_BITS + 1, 0)
+    for len in 2..(MAX_BITS + 1) {
+        next_code[len] = (next_code[len - 1] + count[len - 1]) << 1
+    }
+    for i in 0..lengths.len() {
+        let l = lengths[i].to_u64()
+        if l != 0 {
+            let code = next_code[l]
+            next_code[l] += 1
+            if l <= HUFFMAN_FAST_BITS {
+                let first = reverse_bits(code, l).to_u64()
+                let step = 1u64 << l.to_u32()
+                let index = first
+                while index < fast.len() {
+                    fast[index] = (l.to_u32() << 16) | i.to_u32()
+                    index += step
+                }
+            }
+        }
+    }
+    Huffman { count, symbol, fast }
 }
 
 /// Bit-level reader over the deflate payload; bits are packed LSB-first.
 struct BitReader {
     data: [u8],
     byte_pos: u64,
-    bit_pos: u32,
+    bit_index: u64,
+    bitbuf: u64,
+    bitcount: u32,
 }
 
-fn read_bit(mut r: BitReader) -> u32 fails { InflateError } {
-    if r.byte_pos >= r.data.len() {
-        fail InflateError.Truncated
-    }
-    let bit = (r.data[r.byte_pos].to_u32() >> r.bit_pos) & 1
-    r.bit_pos += 1
-    if r.bit_pos == 8 {
-        r.bit_pos = 0
+@inline(always)
+fn bitreader_refill(mut r: BitReader) {
+    while r.bitcount <= 56 && r.byte_pos < r.data.len() {
+        r.bitbuf |= r.data[r.byte_pos].to_u64() << r.bitcount
         r.byte_pos += 1
+        r.bitcount += 8
     }
+}
+
+@inline(always)
+fn read_bit(mut r: BitReader) -> u32 fails { InflateError } {
+    if r.bitcount == 0 {
+        bitreader_refill(mut r)
+        if r.bitcount == 0 {
+            fail InflateError.Truncated
+        }
+    }
+    let bit = (r.bitbuf & 1).to_u32()
+    r.bitbuf >>= 1
+    r.bitcount -= 1
+    r.bit_index += 1
     bit
 }
 
+@inline(always)
 fn read_bits(mut r: BitReader, count: u32) -> u32 fails { InflateError } {
-    let v: u32 = 0
-    for i in 0..count {
-        v |= read_bit(mut r)? << i
+    if count == 0 {
+        return 0
     }
+    while r.bitcount < count {
+        bitreader_refill(mut r)
+        if r.bitcount < count && r.byte_pos >= r.data.len() {
+            fail InflateError.Truncated
+        }
+    }
+    let mask = (1u64 << count) - 1
+    let v = (r.bitbuf & mask).to_u32()
+    r.bitbuf >>= count
+    r.bitcount -= count
+    r.bit_index += count.to_u64()
     v
+}
+
+fn bitreader_align_byte(mut r: BitReader) {
+    let rem = r.bit_index % 8
+    if rem != 0 {
+        r.bit_index += 8 - rem
+    }
+    r.byte_pos = r.bit_index / 8
+    r.bitbuf = 0
+    r.bitcount = 0
 }
 
 /// Decodes one Huffman symbol, canonical MSB-first accumulation.
 fn huffman_decode(mut r: BitReader, h: Huffman) -> u32 fails { InflateError } {
+    bitreader_refill(mut r)
+    if r.bitcount == 0 {
+        fail InflateError.Truncated
+    }
+    let fast_index = (r.bitbuf & ((1u64 << HUFFMAN_FAST_BITS.to_u32()) - 1) )
+    let fast_entry = h.fast[fast_index]
+    let fast_len = (fast_entry >> 16).to_u64()
+    if fast_len != 0 && fast_len <= r.bitcount.to_u64() {
+        r.bitbuf >>= fast_len.to_u32()
+        r.bitcount -= fast_len.to_u32()
+        r.bit_index += fast_len
+        return fast_entry & 0xffff
+    }
     let code: u32 = 0
     let first: u32 = 0
     let index: u64 = 0
@@ -188,10 +268,7 @@ fn inflate_blocks(mut r: BitReader, mut out: Vec<u8>, max_out: u64) fails { Infl
 }
 
 fn inflate_stored(mut r: BitReader, mut out: Vec<u8>, max_out: u64) fails { InflateError } {
-    if r.bit_pos != 0 {
-        r.bit_pos = 0
-        r.byte_pos += 1
-    }
+    bitreader_align_byte(mut r)
     if r.byte_pos + 4 > r.data.len() {
         fail InflateError.Truncated
     }
@@ -201,16 +278,16 @@ fn inflate_stored(mut r: BitReader, mut out: Vec<u8>, max_out: u64) fails { Infl
         fail InflateError.BadStoredLength
     }
     r.byte_pos += 4
+    r.bit_index += 32
     if r.byte_pos + len > r.data.len() {
         fail InflateError.Truncated
     }
     if out.len() + len > max_out {
         fail InflateError.OutputLimit
     }
-    for i in 0..len {
-        out.push(r.data[r.byte_pos + i])
-    }
+    out.push_bytes(r.data[r.byte_pos..r.byte_pos + len])
     r.byte_pos += len
+    r.bit_index += len * 8
 }
 
 /// Reads the dynamic Huffman table header of one block.
@@ -263,8 +340,8 @@ fn read_dynamic_tables(mut r: BitReader) -> (Huffman, Huffman) fails { InflateEr
     if lengths[256] == 0 {
         fail InflateError.IncompleteCode
     }
-    let litlen = huffman_build(std.Vec.slice(lengths, 0, hlit), false)?
-    let dist = huffman_build(std.Vec.slice(lengths, hlit, hlit + hdist), true)?
+    let litlen = huffman_build(lengths.view_of()[0..hlit], false)?
+    let dist = huffman_build(lengths.view_of()[hlit..hlit + hdist], true)?
     (litlen, dist)
 }
 
@@ -309,11 +386,20 @@ fn inflate_huffman(
             // deflate distances never exceed 32768, `out.len() < distance`
             // implies `out.len() < 32768`, hence the ring slot was never written
             // in this stream and reads as zero.
-            for i in 0..length {
-                if out.len() >= distance {
-                    out.push(out[out.len() - distance])
-                } else {
+            if out.len() >= distance {
+                let _ = out.write_spare_u8(length) { mut w =>
+                    w.copy_within(distance, length)
+                }
+            } else {
+                let zeros = if distance - out.len() < length { distance - out.len() } else { length }
+                for _i in 0..zeros {
                     out.push(0u8)
+                }
+                if zeros < length {
+                    let remainder = length - zeros
+                    let _ = out.write_spare_u8(remainder) { mut w =>
+                        w.copy_within(distance, remainder)
+                    }
                 }
             }
         }
@@ -330,18 +416,22 @@ pub fn inflate_raw(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } {
 /// Raw-deflate worker writing into the caller's buffer: on failure the bytes
 /// inflated so far stay in `out` (flate2 partial-output leniency hook).
 pub fn inflate_raw_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { InflateError } {
-    let r = BitReader { data, byte_pos: 0, bit_pos: 0 }
+    let fast_failed = try {
+        let options = std.compress.deflate.Options { max_out, max_blocks: 18446744073709551615, size_hint: 0 }
+        let _ = std.compress.deflate.inflate_consumed_into(data, options, 32768, mut out)?
+        false
+    } catch {
+        _ => true,
+    }
+    if !fast_failed {
+        return
+    }
+    let r = BitReader { data, byte_pos: 0, bit_index: 0, bitbuf: 0, bitcount: 0 }
     inflate_blocks(mut r, mut out, max_out)?
 }
 
 fn adler32(data: [u8]) -> u32 {
-    let a: u32 = 1
-    let b: u32 = 0
-    for byte in data {
-        a = (a + byte.to_u32()) % 65521
-        b = (b + a) % 65521
-    }
-    (b << 16) | a
+    std.compress.deflate.adler32(data)
 }
 
 /// Strictly inflates one zlib stream: exact header, complete deflate body,
@@ -357,6 +447,16 @@ pub fn inflate_zlib_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { Inf
     if data.is_empty() {
         fail InflateError.EmptyPayload
     }
+    let fast_failed = try {
+        let options = std.compress.deflate.Options { max_out, max_blocks: 18446744073709551615, size_hint: 0 }
+        let _ = std.compress.deflate.inflate_zlib_consumed_into(data, options, mut out)?
+        false
+    } catch {
+        _ => true,
+    }
+    if !fast_failed {
+        return
+    }
     if data.len() < 2 {
         fail InflateError.BadHeader
     }
@@ -368,12 +468,9 @@ pub fn inflate_zlib_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { Inf
     if flg & 0x20 != 0 {
         fail InflateError.UnsupportedPresetDictionary
     }
-    let r = BitReader { data, byte_pos: 2, bit_pos: 0 }
+    let r = BitReader { data, byte_pos: 2, bit_index: 16, bitbuf: 0, bitcount: 0 }
     inflate_blocks(mut r, mut out, max_out)?
-    if r.bit_pos != 0 {
-        r.bit_pos = 0
-        r.byte_pos += 1
-    }
+    bitreader_align_byte(mut r)
     if r.byte_pos + 4 > data.len() {
         fail InflateError.TruncatedAdler
     }
@@ -497,4 +594,298 @@ test "truncated deflate body is rejected" {
         _ => false,
     }
     assert outcome
+}
+
+// ── inflate properties ─────────────────────────────────────────────────────
+
+test "props inflate random garbage never crashes" (seed: u64) {
+    let rng = prop_rng_new(seed, 11)
+    let iter: u64 = 0
+    while iter < 150 {
+        let len = prop_rng_below(mut rng, 384)
+        let data: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            data.push(prop_rng_byte(mut rng))
+            i += 1
+        }
+        // Any failure must be an InflateError variant (enforced by the
+        // signatures); a trap here crashes the test, which is the violation
+        // being watched for.
+        let err1: std.Option<InflateError> = try {
+            let _o = inflate_zlib_lenient(data, 1 << 20)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        let _use1 = err1
+        let err2: std.Option<InflateError> = try {
+            let scratch: Vec<u8> = []
+            inflate_raw_into(data, 1 << 20, mut scratch)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        let _use2 = err2
+        iter += 1
+    }
+    assert iter == 150
+}
+
+/// Builds a valid zlib stream carrying `payload` in stored (uncompressed)
+/// deflate blocks of at most 65535 bytes.
+fn prop_zlib_stored(payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [120, 1]
+    let pos: u64 = 0
+    loop {
+        let remaining = payload.len() - pos
+        let chunk = if remaining > 65535 { 65535 } else { remaining }
+        let is_last = pos + chunk == payload.len()
+        out.push(if is_last { 1 } else { 0 })
+        let len16 = chunk.to_u32()
+        out.push((len16 & 255).to_u8())
+        out.push((len16 >> 8).to_u8())
+        let nlen = 65535 - len16
+        out.push((nlen & 255).to_u8())
+        out.push((nlen >> 8).to_u8())
+        let i: u64 = 0
+        while i < chunk {
+            out.push(payload[pos + i])
+            i += 1
+        }
+        pos += chunk
+        if is_last {
+            break
+        }
+    }
+    let adler = prop_adler32(payload)
+    out.push((adler >> 24).to_u8())
+    out.push((adler >> 16).to_u8())
+    out.push((adler >> 8).to_u8())
+    out.push((adler & 255).to_u8())
+    out
+}
+
+test "props inflate stored round trip random payloads" (seed: u64) {
+    let rng = prop_rng_new(seed, 23)
+    let iter: u64 = 0
+    while iter < 24 {
+        let len = prop_rng_below(mut rng, 3000)
+        let payload: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            payload.push(prop_rng_byte(mut rng))
+            i += 1
+        }
+        let stream = prop_zlib_stored(payload)
+        let out = inflate_zlib(stream, 1 << 20) ?? assert false
+        assert std.slice.eq(out, payload)
+        iter += 1
+    }
+}
+
+test "props inflate stored round trip multi chunk" {
+    // >65535 bytes forces several stored blocks.
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < 150000 {
+        payload.push((i % 251).to_u8())
+        i += 1
+    }
+    let stream = prop_zlib_stored(payload)
+    let out = inflate_zlib(stream, 1 << 20) ?? assert false
+    assert std.slice.eq(out, payload)
+}
+
+/// LSB-first deflate bit writer.
+struct PropBitWriter {
+    out: Vec<u8>,
+    cur: u64,
+    nbits: u64,
+}
+
+fn prop_bw_bit(mut w: PropBitWriter, bit: u64) {
+    w.cur = w.cur | (bit << w.nbits)
+    w.nbits += 1
+    if w.nbits == 8 {
+        w.out.push(w.cur.to_u8())
+        w.cur = 0
+        w.nbits = 0
+    }
+}
+
+/// Huffman codes go MSB-first.
+fn prop_bw_code(mut w: PropBitWriter, code: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        prop_bw_bit(mut w, (code >> (len - 1 - i)) & 1)
+        i += 1
+    }
+}
+
+/// Extra-bits fields go LSB-first.
+fn prop_bw_value(mut w: PropBitWriter, value: u64, len: u64) {
+    let i: u64 = 0
+    while i < len {
+        prop_bw_bit(mut w, (value >> i) & 1)
+        i += 1
+    }
+}
+
+fn prop_bw_finish(move w: PropBitWriter) -> Vec<u8> {
+    if w.nbits > 0 {
+        w.out.push(w.cur.to_u8())
+        w.nbits = 0
+        w.cur = 0
+    }
+    w.out
+}
+
+/// Fixed-huffman literal byte emission (symbols 0..143 use 8-bit codes).
+fn prop_bw_fixed_literal(mut w: PropBitWriter, byte: u8) {
+    prop_bw_code(mut w, 48 + byte.to_u64(), 8)
+}
+
+/// Wraps a finished deflate body in the zlib wrapper with a correct trailer.
+fn prop_zlib_wrap(body: [u8], payload: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = [120, 1]
+    out.push_bytes(body)
+    let adler = prop_adler32(payload)
+    out.push((adler >> 24).to_u8())
+    out.push((adler >> 16).to_u8())
+    out.push((adler >> 8).to_u8())
+    out.push((adler & 255).to_u8())
+    out
+}
+
+test "props inflate fixed huffman literal round trip" (seed: u64) {
+    let rng = prop_rng_new(seed, 29)
+    let iter: u64 = 0
+    while iter < 16 {
+        let len = prop_rng_below(mut rng, 120)
+        let payload: Vec<u8> = []
+        let w = PropBitWriter { out: [], cur: 0, nbits: 0 }
+        prop_bw_value(mut w, 1, 1)
+        prop_bw_value(mut w, 1, 2)
+        let i: u64 = 0
+        while i < len {
+            let b = prop_rng_byte(mut rng) % 144
+            payload.push(b)
+            prop_bw_fixed_literal(mut w, b)
+            i += 1
+        }
+        prop_bw_code(mut w, 0, 7)
+        let body = prop_bw_finish(move w)
+        let stream = prop_zlib_wrap(body, payload)
+        let out = inflate_zlib(stream, 1 << 20) ?? assert false
+        assert std.slice.eq(out, payload)
+        iter += 1
+    }
+}
+
+test "props inflate miniz zero fill invariant" {
+    // One literal 'A', then a length-3 copy at distance 100: the distance
+    // exceeds the output length, and the miniz-compatible decoder must
+    // zero-fill rather than fail BadDistance.
+    let w = PropBitWriter { out: [], cur: 0, nbits: 0 }
+    prop_bw_value(mut w, 1, 1)
+    prop_bw_value(mut w, 1, 2)
+    prop_bw_fixed_literal(mut w, 65)
+    // length 3 -> symbol 257 -> fixed code 1 in 7 bits.
+    prop_bw_code(mut w, 1, 7)
+    // distance 100 -> symbol 13 (base 97, 4 extra bits), extra value 3.
+    prop_bw_code(mut w, 13, 5)
+    prop_bw_value(mut w, 3, 4)
+    prop_bw_code(mut w, 0, 7)
+    let body = prop_bw_finish(move w)
+    let expected: Vec<u8> = [65, 0, 0, 0]
+    let stream = prop_zlib_wrap(body, expected)
+    let outcome: u64 = try {
+        let out = inflate_zlib(stream, 1 << 20)?
+        assert std.slice.eq(out, expected)
+        0
+    } catch {
+        InflateError.BadDistance {} => 1,
+        _ => ?,
+    }
+    assert outcome == 0
+    // The raw path agrees.
+    let outcome2: u64 = try {
+        let out2 = inflate_raw(body, 1 << 20)?
+        assert std.slice.eq(out2, expected)
+        0
+    } catch {
+        InflateError.BadDistance {} => 1,
+        _ => ?,
+    }
+    assert outcome2 == 0
+}
+
+test "props inflate zero fill transitions into real history" {
+    let w = PropBitWriter { out: [], cur: 0, nbits: 0 }
+    prop_bw_value(mut w, 1, 1)
+    prop_bw_value(mut w, 1, 2)
+    prop_bw_fixed_literal(mut w, 65)
+    prop_bw_code(mut w, 8, 7)
+    prop_bw_code(mut w, 6, 5)
+    prop_bw_value(mut w, 1, 1)
+    prop_bw_code(mut w, 0, 7)
+    let body = prop_bw_finish(move w)
+    let expected: Vec<u8> = [65, 0, 0, 0, 0, 0, 0, 0, 0, 0, 65]
+    let stream = prop_zlib_wrap(body, expected)
+    let out = inflate_zlib(stream, 1 << 20) ?? assert false
+    assert std.slice.eq(out, expected)
+}
+
+test "props inflate overlapping copies repeat the distance pattern" {
+    let w = PropBitWriter { out: [], cur: 0, nbits: 0 }
+    prop_bw_value(mut w, 1, 1)
+    prop_bw_value(mut w, 1, 2)
+    prop_bw_fixed_literal(mut w, 97)
+    prop_bw_fixed_literal(mut w, 98)
+    prop_bw_fixed_literal(mut w, 99)
+    prop_bw_code(mut w, 8, 7)
+    prop_bw_code(mut w, 2, 5)
+    prop_bw_code(mut w, 0, 7)
+    let body = prop_bw_finish(move w)
+    let expected: Vec<u8> = [97, 98, 99, 97, 98, 99, 97, 98, 99, 97, 98, 99, 97]
+    let stream = prop_zlib_wrap(body, expected)
+    let out = inflate_zlib(stream, 1 << 20) ?? assert false
+    assert std.slice.eq(out, expected)
+}
+
+test "inflate overlapping distance sixteen copies use bulk path" {
+    let input: Vec<u8> = [
+        120, 218, 75, 76, 74, 78, 73, 77, 75, 207, 200, 204, 202, 206, 201, 205,
+        203, 47, 72, 28, 229, 147, 196, 7, 0, 208, 191, 130, 161,
+    ]
+    let expected: Vec<u8> = []
+    for _ in 0..20 {
+        for b in 97..113 {
+            expected.push(b.to_u8())
+        }
+    }
+    let out = inflate_zlib(input, 1 << 20) ?? assert false
+    assert std.slice.eq(out, expected)
+}
+
+test "props inflate output cap enforced" (seed: u64) {
+    let rng = prop_rng_new(seed, 31)
+    let len = 2000 + prop_rng_below(mut rng, 4000)
+    let payload: Vec<u8> = []
+    let i: u64 = 0
+    while i < len {
+        payload.push((i % 256).to_u8())
+        i += 1
+    }
+    let stream = prop_zlib_stored(payload)
+    let cap = len / 2
+    let outcome: u64 = try {
+        let _o = inflate_zlib(stream, cap)?
+        0
+    } catch {
+        InflateError.OutputLimit {} => 1,
+        _ => ?,
+    }
+    assert outcome == 1
 }

@@ -467,3 +467,27 @@ test "encryption v4 defaults missing length to 128 bits" {
 test "encryption v4 rejects nonstandard explicit length" {
     assert (try encryption_test_state(4, 40, true)).err().is_some()
 }
+test "encryption recursive decryption enforces depth cap" {
+    let state = encryption_test_state(4, 128, true) ?? assert false
+    let s = state ?? assert false
+    let obj = PdfObj.Integer(1)
+    for _ in 0..140 {
+        obj = PdfObj.Array([obj])
+    }
+    let r = try decrypt_pdf_object(s, 1, 0, obj, 0)
+    assert r is .Err(PdfError.LimitReferenceDepth)
+}
+
+test "encryption rc4 plaintext mutation is visible" {
+    let state = encryption_test_state(4, 128, true) ?? assert false
+    let s = state ?? assert false
+    let ciphertext: Vec<u8> = []
+    for i in 0..16 {
+        ciphertext.push(i.to_u8())
+    }
+    let decrypted = decrypt_pdf_object(s, 7, 0, PdfObj.String(ciphertext.clone()), 0) ?? assert false
+    match decrypted {
+        PdfObj.String(bytes) => assert bytes != ciphertext,
+        _ => assert false,
+    }
+}

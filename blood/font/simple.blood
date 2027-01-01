@@ -10320,3 +10320,18 @@ test "agl_table_spot_checks" {
         i += 1
     }
 }
+
+test "font decoder dispatch forwards simple decode and metrics" {
+    let limits = test_limits()
+    let loaded = simplefont_load(mock_pdf_empty(), standard_type3_font(), limits)?
+    let expected_ascent = simplefont_ascent_1000_em(loaded.decoder)
+    let expected_descent = simplefont_descent_1000_em(loaded.decoder)
+    let decoder = FontDecoder.Simple(loaded.decoder)
+    let cache = fontdecodercache_new()
+    let glyphs = fontdecoder_decode(cache, decoder, [65], 1, 18446744073709551615)?
+    assert glyphs.len() == 1
+    assert_mapped_text(glyphs[0].mapping, "A")
+    assert fontdecoder_writing_mode(decoder) == WritingMode.Horizontal
+    assert fontdecoder_ascent_1000_em(decoder) == expected_ascent
+    assert fontdecoder_descent_1000_em(decoder) == expected_descent
+}

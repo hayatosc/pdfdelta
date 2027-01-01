@@ -290,3 +290,18 @@ pub fn extraction_limits_default() -> ExtractionLimits {
         max_vector_lines: 5000000,
     }
 }
+
+test "font hash tags round trip identity source" {
+    let digest: Vec<u8> = [0, 1, 2, 3]
+    assert font_hash_identity_source(font_hash_tagged(FONT_NAME_TAG, digest.clone())) is GlyphIdentitySource.Name
+    assert font_hash_identity_source(font_hash_tagged(FONT_OUTLINE_TAG, digest.clone())) is GlyphIdentitySource.Outline
+    assert font_hash_identity_source(font_hash_tagged(FONT_PROGRAM_TAG, digest)) is GlyphIdentitySource.Program
+    assert font_hash_identity_source([]) is GlyphIdentitySource.Program
+}
+
+test "render and crop status ordering is stable" {
+    assert render_mode_ord(TextRenderMode.Fill) == 0
+    assert render_mode_ord(TextRenderMode.Clip) == 7
+    assert crop_status_ord(GlyphCropStatus.Inside) < crop_status_ord(GlyphCropStatus.Outside)
+    assert path_clip_status_ord(GlyphPathClipStatus.Unclipped) < path_clip_status_ord(GlyphPathClipStatus.Outside)
+}

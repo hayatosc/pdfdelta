@@ -1158,3 +1158,518 @@ test "arrays and dicts parse nested with last-wins keys" {
         _ => assert false,
     }
 }
+
+
+// ── deterministic randomness ───────────────────────────────────────────────
+
+@derive(Copy)
+struct PropRng {
+    state: u64,
+}
+
+fn prop_rng_new(seed: u64, stream: u64) -> PropRng {
+    // xor/shift-only mixing: u64 multiply overflow traps in blood.
+    let mixed = prop_xs_step(seed ^ (stream << 32) ^ (stream << 1))
+    PropRng { state: mixed | 1 }
+}
+
+fn prop_xs_step(x: u64) -> u64 {
+    let y = x ^ (x << 13)
+    y = y ^ (y >> 7)
+    y = y ^ (y << 17)
+    y
+}
+
+fn prop_rng_next(mut r: PropRng) -> u64 {
+    r.state = prop_xs_step(r.state)
+    r.state
+}
+
+fn prop_rng_byte(mut r: PropRng) -> u8 {
+    (prop_rng_next(mut r) & 255).to_u8()
+}
+
+fn prop_rng_below(mut r: PropRng, limit: u64) -> u64 {
+    prop_rng_next(mut r) % limit
+}
+
+// ── shared small helpers ───────────────────────────────────────────────────
+
+fn prop_u64_bytes(v0: u64) -> Vec<u8> {
+    if v0 == 0 {
+        return b"0".to_vec()
+    }
+    let tmp: Vec<u8> = []
+    let v = v0
+    while v > 0 {
+        tmp.push((48 + v % 10).to_u8())
+        v /= 10
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < tmp.len() {
+        out.push(tmp[tmp.len() - 1 - i])
+        i += 1
+    }
+    out
+}
+
+fn prop_u64_bytes_pad10(v: u64) -> Vec<u8> {
+    let digits = prop_u64_bytes(v)
+    let out: Vec<u8> = []
+    let i: u64 = digits.len()
+    while i < 10 {
+        out.push(48)
+        i += 1
+    }
+    out.push_bytes(digits)
+    out
+}
+
+fn prop_i64_bytes(v: i64) -> Vec<u8> {
+    if v < 0 {
+        let out: Vec<u8> = b"-".to_vec()
+        out.push_bytes(prop_u64_bytes((0 - v).to_u64()))
+        out
+    } else {
+        prop_u64_bytes(v.to_u64())
+    }
+}
+
+fn prop_hex_byte(b: u8) -> (u8, u8) {
+    let digits = b"0123456789ABCDEF"
+    (digits[b.to_u64() / 16], digits[b.to_u64() % 16])
+}
+
+fn prop_adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+// ── object-parser metamorphic properties ───────────────────────────────────
+
+const PROP_NAME_ALPHABET: [u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+fn prop_gen_object(mut rng: PropRng, depth: u64) -> PdfObj {
+    let kinds = if depth >= 4 { 5 } else { 7 }
+    let kind = prop_rng_below(mut rng, kinds)
+    if kind == 0 {
+        PdfObj.Null
+    } else if kind == 1 {
+        PdfObj.Boolean(prop_rng_below(mut rng, 2) == 1)
+    } else if kind == 2 {
+        let v = prop_rng_below(mut rng, 2000000).to_i64() - 1000000
+        PdfObj.Integer(v)
+    } else if kind == 3 {
+        let len = 1 + prop_rng_below(mut rng, 8)
+        let name: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            name.push(PROP_NAME_ALPHABET[prop_rng_below(mut rng, 62)])
+            i += 1
+        }
+        PdfObj.Name(name)
+    } else if kind == 4 {
+        let len = prop_rng_below(mut rng, 24)
+        let bytes: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            bytes.push(prop_rng_byte(mut rng))
+            i += 1
+        }
+        PdfObj.String(bytes)
+    } else if kind == 5 {
+        let len = prop_rng_below(mut rng, 4)
+        let items: Vec<PdfObj> = []
+        let i: u64 = 0
+        while i < len {
+            items.push(prop_gen_object(mut rng, depth + 1))
+            i += 1
+        }
+        PdfObj.Array(items)
+    } else {
+        let len = prop_rng_below(mut rng, 4)
+        let dict = dict_new()
+        let i: u64 = 0
+        while i < len {
+            let klen = 1 + prop_rng_below(mut rng, 6)
+            let key: Vec<u8> = []
+            let j: u64 = 0
+            while j < klen {
+                key.push(PROP_NAME_ALPHABET[prop_rng_below(mut rng, 62)])
+                j += 1
+            }
+            dict_set(mut dict, move key, prop_gen_object(mut rng, depth + 1))
+            i += 1
+        }
+        PdfObj.Dictionary(dict)
+    }
+}
+
+/// Prints an object as space-joined tokens; separators are re-souped per
+/// test. Real and Stream never appear (never generated).
+fn prop_print_tokens(obj: PdfObj, mut tokens: Vec<Vec<u8>>) {
+    match obj {
+        PdfObj.Null => tokens.push(b"null".to_vec()),
+        PdfObj.Boolean(b) => tokens.push(if b { b"true".to_vec() } else { b"false".to_vec() }),
+        PdfObj.Integer(v) => tokens.push(prop_i64_bytes(v)),
+        PdfObj.Real(_v) => assert false,
+        PdfObj.Name(name) => {
+            let tok: Vec<u8> = b"/".to_vec()
+            tok.push_bytes(name)
+            tokens.push(tok)
+        },
+        PdfObj.String(bytes) => {
+            let tok: Vec<u8> = b"<".to_vec()
+            for b in bytes {
+                let pair = prop_hex_byte(b)
+                tok.push(pair.0)
+                tok.push(pair.1)
+            }
+            tok.push(62)
+            tokens.push(tok)
+        },
+        PdfObj.Array(items) => {
+            tokens.push(b"[".to_vec())
+            for item in items {
+                prop_print_tokens(item, mut tokens)
+            }
+            tokens.push(b"]".to_vec())
+        },
+        PdfObj.Dictionary(dict) => {
+            tokens.push(b"<<".to_vec())
+            let i: u64 = 0
+            while i < dict.pairs.len() {
+                let keytok: Vec<u8> = b"/".to_vec()
+                keytok.push_bytes(dict.pairs[i].0.clone())
+                tokens.push(keytok)
+                prop_print_tokens(dict.pairs[i].1.clone(), mut tokens)
+                i += 1
+            }
+            tokens.push(b">>".to_vec())
+        },
+        PdfObj.Stream(_d, _c, _s) => assert false,
+        PdfObj.Reference(num, gen) => {
+            let tok = prop_u64_bytes(num.to_u64())
+            tok.push(32)
+            tok.push_bytes(prop_u64_bytes(gen.to_u64()))
+            tok.push(32)
+            tok.push(82)
+            tokens.push(tok)
+        },
+    }
+}
+
+fn prop_join_tokens(tokens: [Vec<u8>], sep: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        if i > 0 {
+            out.push_bytes(sep)
+        }
+        out.push_bytes(tokens[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Random PDF whitespace plus occasional `%` comments.
+fn prop_sep_soup(mut rng: PropRng) -> Vec<u8> {
+    let whites: Vec<u8> = [32, 9, 10, 13, 0, 12]
+    let out: Vec<u8> = []
+    let n = 1 + prop_rng_below(mut rng, 4)
+    let i: u64 = 0
+    while i < n {
+        out.push(whites[prop_rng_below(mut rng, 6)])
+        i += 1
+    }
+    if prop_rng_below(mut rng, 3) == 0 {
+        out.push(37)
+        let clen = prop_rng_below(mut rng, 12)
+        let j: u64 = 0
+        while j < clen {
+            let c = prop_rng_byte(mut rng)
+            if c != 10 && c != 13 {
+                out.push(c)
+            }
+            j += 1
+        }
+        out.push(10)
+    }
+    out
+}
+
+fn prop_obj_eq(a: PdfObj, b: PdfObj) -> bool {
+    match a {
+        PdfObj.Null => match b {
+            PdfObj.Null => true,
+            _ => false,
+        },
+        PdfObj.Boolean(x) => match b {
+            PdfObj.Boolean(y) => x == y,
+            _ => false,
+        },
+        PdfObj.Integer(x) => match b {
+            PdfObj.Integer(y) => x == y,
+            _ => false,
+        },
+        PdfObj.Real(x) => match b {
+            PdfObj.Real(y) => x == y,
+            _ => false,
+        },
+        PdfObj.Name(x) => match b {
+            PdfObj.Name(y) => std.slice.eq(x, y),
+            _ => false,
+        },
+        PdfObj.String(x) => match b {
+            PdfObj.String(y) => std.slice.eq(x, y),
+            _ => false,
+        },
+        PdfObj.Array(x) => match b {
+            PdfObj.Array(y) => {
+                if x.len() != y.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < x.len() {
+                    if !prop_obj_eq(x[i].clone(), y[i].clone()) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+        PdfObj.Dictionary(x) => match b {
+            PdfObj.Dictionary(y) => {
+                if x.pairs.len() != y.pairs.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < x.pairs.len() {
+                    if !std.slice.eq(x.pairs[i].0.clone(), y.pairs[i].0.clone()) {
+                        return false
+                    }
+                    if !prop_obj_eq(x.pairs[i].1.clone(), y.pairs[i].1.clone()) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+        PdfObj.Stream(_xd, xc, _xs) => match b {
+            PdfObj.Stream(_yd, yc, _ys) => std.slice.eq(xc, yc),
+            _ => false,
+        },
+        PdfObj.Reference(xn, xg) => match b {
+            PdfObj.Reference(yn, yg) => xn == yn && xg == yg,
+            _ => false,
+        },
+    }
+}
+
+test "props object parse print parse identity" (seed: u64) {
+    let rng = prop_rng_new(seed, 41)
+    let iter: u64 = 0
+    while iter < 30 {
+        let obj = prop_gen_object(mut rng, 0)
+        let tokens: Vec<Vec<u8>> = []
+        prop_print_tokens(obj, mut tokens)
+        let text = prop_join_tokens(tokens, b" ")
+        let parsed = parse_direct_object_full(text) ?? assert false
+        assert prop_obj_eq(parsed, obj)
+        // printing the re-parse reproduces the identical token stream.
+        let tokens2: Vec<Vec<u8>> = []
+        prop_print_tokens(parsed, mut tokens2)
+        assert tokens.len() == tokens2.len()
+        let i: u64 = 0
+        while i < tokens.len() {
+            assert std.slice.eq(tokens[i].clone(), tokens2[i].clone())
+            i += 1
+        }
+        iter += 1
+    }
+}
+
+test "props object whitespace comment insertion invariance" (seed: u64) {
+    let rng = prop_rng_new(seed, 43)
+    let iter: u64 = 0
+    while iter < 24 {
+        let obj = prop_gen_object(mut rng, 0)
+        let tokens: Vec<Vec<u8>> = []
+        prop_print_tokens(obj, mut tokens)
+        let text: Vec<u8> = []
+        let i: u64 = 0
+        while i < tokens.len() {
+            if i > 0 {
+                text.push_bytes(prop_sep_soup(mut rng))
+            }
+            text.push_bytes(tokens[i].clone())
+            i += 1
+        }
+        let parsed = parse_direct_object_full(text) ?? assert false
+        assert prop_obj_eq(parsed, obj)
+        iter += 1
+    }
+}
+
+
+fn lp_obj(data: [u8]) -> Option<PdfObj> {
+    parse_direct_object_full(data)
+}
+
+fn lp_xref(data: [u8]) -> Option<Xref> {
+    let c = cursor_at(data, 0)
+    try {
+        .Some(parse_xref_table(mut c)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+fn lp_assert_bytes(got: [u8], want: [u8]) {
+    assert std.slice.eq(got, want)
+}
+
+test "lopdf parser real number forms" {
+    let c = cursor_at(b"0.12".to_vec(), 0)
+    let z: f64 = 0.0
+    assert (parse_real(mut c) ?? z) == 0.11999999731779099
+    c = cursor_at(b"-.12".to_vec(), 0)
+    assert (parse_real(mut c) ?? z) == -0.11999999731779099
+    c = cursor_at(b"10.".to_vec(), 0)
+    assert (parse_real(mut c) ?? z) == 10.0
+}
+
+test "lopdf parser literal string cases" {
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"()".to_vec(), Vec.with_capacity<u8>(0)),
+        (b"(text())".to_vec(), b"text()".to_vec()),
+        (b"(text\r\n\\\\(nested\\t\\b\\f))".to_vec(), b"text\r\n\\(nested\t\x08\x0c)".to_vec()),
+        (b"(text\\0\\53\\053\\0053)".to_vec(), b"text\x00++\x053".to_vec()),
+        (b"(text line\\\n())".to_vec(), b"text line()".to_vec()),
+    ]
+    for case in cases {
+        let c = cursor_at(case.0, 0)
+        let got = try { parse_literal_string(mut c)? } catch { _ => .None } ?? assert false
+        lp_assert_bytes(got, case.1)
+    }
+}
+
+test "lopdf parser names decode hex bytes" {
+    let c = cursor_at(b"/ABC#5f".to_vec(), 0)
+    lp_assert_bytes(parse_name(mut c) ?? [], b"ABC\x5f")
+    c = cursor_at(b"/#cb#ce#cc#e5".to_vec(), 0)
+    lp_assert_bytes(parse_name(mut c) ?? [], b"\xcb\xce\xcc\xe5")
+}
+
+test "lopdf parser hexadecimal strings ignore whitespace and pad" {
+    for input in [b"<901FA>".to_vec(), b"<9 01F A>".to_vec()] {
+        let c = cursor_at(input, 0)
+        let got = try { parse_hex_string(mut c)? } catch { _ => .None } ?? assert false
+        lp_assert_bytes(got, b"\x90\x1f\xa0")
+    }
+}
+
+test "lopdf xref accepts trailing space after keyword" {
+    let input = b"xref \n0 3\n0000000000 65535 f \n0000000017 00000 n \n0000000081 00000 n \ntrailer\n<</Size 3/Root 1 0 R>>\nstartxref\n175\n%%EOF\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 2
+}
+
+test "lopdf xref accepts bare LF and CR entry terminators" {
+    let lf = b"xref\n0 3\n0000000000 65535 f\n0000000017 00000 n\n0000000081 00000 n\ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec()
+    let xlf = lp_xref(lf) ?? assert false
+    assert xref_len(xlf) == 2
+    let cr = b"xref\n0 3\n0000000000 65535 f\r0000000017 00000 n\r0000000081 00000 n\rtrailer\n<</Size 3/Root 1 0 R>>\n".to_vec()
+    let xcr = lp_xref(cr) ?? assert false
+    assert xref_len(xcr) == 2
+}
+
+test "lopdf xref accepts all conforming terminators" {
+    let inputs: Vec<Vec<u8>> = [
+        b"xref\n0 3\n0000000000 65535 f \n0000000017 00000 n \n0000000081 00000 n \ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec(),
+        b"xref\n0 3\n0000000000 65535 f \r0000000017 00000 n \r0000000081 00000 n \rtrailer\n<</Size 3/Root 1 0 R>>\n".to_vec(),
+        b"xref\n0 3\n0000000000 65535 f\r\n0000000017 00000 n\r\n0000000081 00000 n\r\ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec(),
+    ]
+    for input in inputs {
+        let x = lp_xref(input) ?? assert false
+        assert xref_len(x) == 2
+    }
+}
+
+test "lopdf xref skips unrepresentable subsection starts" {
+    let input = b"xref\n18446744073709551615 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<</Size 2/Root 1 0 R>>\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 0
+}
+
+test "lopdf xref beyond u32 start does not displace entries" {
+    let input = b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n4294967297 1\n0000000999 00000 n \ntrailer\n<</Size 2/Root 1 0 R>>\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 1
+    match xref_lookup(x, 1) {
+        .Some(XrefEntry.Normal(offset, generation)) => {
+            assert offset == 9
+            assert generation == 0
+        },
+        _ => assert false,
+    }
+}
+
+test "lopdf xref skips generation above u16" {
+    let input = b"xref\n0 1\n0000000000 65536 f \n0 2\n0000000009 00000 n \n0000000019 00000 n \ntrailer\n<</Size 2/Root 1 0 R>>\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 2
+    assert xref_lookup(x, 0).is_some()
+    assert xref_lookup(x, 1).is_some()
+}
+
+test "lopdf startxref allows spaces around number and keyword" {
+    assert (parse_startxref_offset(b"startxref \n135738\n%%EOF\n".to_vec(), 0) ?? 0u64) == 135738
+    assert (parse_startxref_offset(b"startxref\n 153804 \n%%EOF\n".to_vec(), 0) ?? 0u64) == 153804
+}
+
+test "lopdf direct object nesting depth is enforced" {
+    let input: Vec<u8> = []
+    for _ in 0..200000 {
+        input.push(91)
+    }
+    for _ in 0..200000 {
+        input.push(93)
+    }
+    assert lp_obj(input).is_none()
+    assert lp_obj(b"[[[[[1]]]]]".to_vec()).is_some()
+}
+
+test "lopdf object headers accept only real headers" {
+    let good: Vec<(Vec<u8>, u32, u16)> = [
+        (b"12 0 obj<<".to_vec(), 12, 0),
+        (b"007 0 obj\n".to_vec(), 7, 0),
+        (b"5 2 obj>>".to_vec(), 5, 2),
+        (b"12\t3\r\nobj[".to_vec(), 12, 3),
+    ]
+    for case in good {
+        let got = parse_object_header(case.0, 0) ?? assert false
+        assert got.0 == case.1 && got.1 == case.2
+    }
+    for bad in [
+        b"2 0 objects".to_vec(),
+        b"99 88 objx".to_vec(),
+        b"12345678901 0 obj".to_vec(),
+        b"1 70000 obj".to_vec(),
+        b"1 0obj".to_vec(),
+        b"1  obj".to_vec(),
+        b"x 0 obj".to_vec(),
+    ] {
+        assert parse_object_header(bad, 0).is_none()
+    }
+}

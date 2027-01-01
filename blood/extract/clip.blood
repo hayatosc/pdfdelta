@@ -3759,9 +3759,35 @@ fn paintinterval_add(a: PaintInterval, b: PaintInterval) -> PaintInterval {
     }
 }
 
+fn paintinterval_same_point(x: PaintInterval) -> bool {
+    std.f64.to_bits(x.low) == std.f64.to_bits(x.high)
+}
+
 fn paintinterval_mul(a: PaintInterval, b: PaintInterval) -> PaintInterval {
     if !paintinterval_finite(a) || !paintinterval_finite(b) {
         return paintinterval_unknown()
+    }
+    if paintinterval_same_point(b) {
+        let first = a.low * b.low
+        let second = a.high * b.low
+        if !std.f64.is_finite(first) || !std.f64.is_finite(second) {
+            return paintinterval_unknown()
+        }
+        return PaintInterval {
+            low: std.f64.next_down(std.f64.min(first, second)),
+            high: std.f64.next_up(std.f64.max(first, second)),
+        }
+    }
+    if paintinterval_same_point(a) {
+        let first = a.low * b.low
+        let second = a.low * b.high
+        if !std.f64.is_finite(first) || !std.f64.is_finite(second) {
+            return paintinterval_unknown()
+        }
+        return PaintInterval {
+            low: std.f64.next_down(std.f64.min(first, second)),
+            high: std.f64.next_up(std.f64.max(first, second)),
+        }
     }
     let values = [a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high]
     for value in values {
@@ -3897,6 +3923,18 @@ pub fn paint_point_bounds(
     )
 }
 
+pub fn paint_point_bounds_with_combined(
+    combined: MatrixBounds,
+    x: f64,
+    y: f64,
+) -> std.Option<Rect> {
+    matrixbounds_transform(
+        combined,
+        paintinterval_point(x),
+        paintinterval_point(y),
+    )
+}
+
 /// Rust rectangle_bounds.
 pub fn paint_rectangle_bounds(
     frame_transform: pdfdelta.Matrix,
@@ -3921,9 +3959,35 @@ pub fn paint_rectangle_bounds(
     )
 }
 
+pub fn paint_rectangle_bounds_with_combined(
+    combined: MatrixBounds,
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+) -> std.Option<Rect> {
+    let x_interval = paintinterval_hull(
+        paintinterval_point(x),
+        paintinterval_add(paintinterval_point(x), paintinterval_point(width)),
+    )
+    let y_interval = paintinterval_hull(
+        paintinterval_point(y),
+        paintinterval_add(paintinterval_point(y), paintinterval_point(height)),
+    )
+    matrixbounds_transform(
+        combined,
+        x_interval,
+        y_interval,
+    )
+}
+
 /// Rust image_paint_bounds.
 pub fn paint_image_paint_bounds(frame_transform: pdfdelta.Matrix, paint_ctm: MatrixBounds) -> std.Option<Rect> {
     paint_rectangle_bounds(frame_transform, paint_ctm, 0.0, 0.0, 1.0, 1.0)
+}
+
+pub fn paint_image_paint_bounds_with_combined(combined: MatrixBounds) -> std.Option<Rect> {
+    paint_rectangle_bounds_with_combined(combined, 0.0, 0.0, 1.0, 1.0)
 }
 
 /// Rust form_paint_bounds. Direct endpoint intervals avoid a rounded width
@@ -3948,11 +4012,29 @@ pub fn paint_form_paint_bounds(
     )
 }
 
+pub fn paint_form_paint_bounds_with_combined(
+    combined: MatrixBounds,
+    x0: f64,
+    y0: f64,
+    x1: f64,
+    y1: f64,
+) -> std.Option<Rect> {
+    if !std.f64.is_finite(x0) || !std.f64.is_finite(y0) || !std.f64.is_finite(x1)
+        || !std.f64.is_finite(y1) || x0 >= x1 || y0 >= y1
+    {
+        return std.Option.None
+    }
+    matrixbounds_transform(
+        combined,
+        paintinterval_hull(paintinterval_point(x0), paintinterval_point(x1)),
+        paintinterval_hull(paintinterval_point(y0), paintinterval_point(y1)),
+    )
+}
+
 /// Rust path_paint_bounds, with the interpreter-state fields passed
 /// explicitly.
-pub fn paint_path_paint_bounds(
-    frame_transform: pdfdelta.Matrix,
-    paint_ctm: MatrixBounds,
+pub fn paint_path_paint_bounds_with_combined(
+    combined: MatrixBounds,
     line_width: f64,
     stroke_adjustment: bool,
     miter_limit: f64,
@@ -3978,7 +4060,6 @@ pub fn paint_path_paint_bounds(
     if line_width <= 0.0 || stroke_adjustment {
         return std.Option.None
     }
-    let combined = matrixbounds_then(matrixbounds_from(frame_transform), paint_ctm)
     let x = paintinterval_add(
         paintinterval_point(paintinterval_absolute_upper(combined.a)),
         paintinterval_point(paintinterval_absolute_upper(combined.c)),
@@ -4017,6 +4098,33 @@ pub fn paint_path_paint_bounds(
     } else {
         std.Option.None
     }
+}
+
+pub fn paint_path_paint_bounds(
+    frame_transform: pdfdelta.Matrix,
+    paint_ctm: MatrixBounds,
+    line_width: f64,
+    stroke_adjustment: bool,
+    miter_limit: f64,
+    form_paint_bounds_present: bool,
+    paint_bounds: PaintBounds,
+    drawn_subpaths: u64,
+    has_unsupported_segments: bool,
+    segments_len: u64,
+    stroke: bool,
+) -> std.Option<Rect> {
+    paint_path_paint_bounds_with_combined(
+        matrixbounds_then(matrixbounds_from(frame_transform), paint_ctm),
+        line_width,
+        stroke_adjustment,
+        miter_limit,
+        form_paint_bounds_present,
+        paint_bounds,
+        drawn_subpaths,
+        has_unsupported_segments,
+        segments_len,
+        stroke,
+    )
 }
 
 // ================================================================
@@ -4356,10 +4464,10 @@ pub fn pathclipinput_clipping_rectangle_pair(input: PathClipInput) -> std.Option
     if input.has_unsupported_segments || input.drawn_subpaths != 2 || input.segments.len() != 8 {
         return std.Option.None
     }
-    let std.Option.Some(first) = clip_strict_rectangle(std.Vec.slice(input.segments, 0, 4)) else {
+    let std.Option.Some(first) = clip_strict_rectangle(input.segments.view_of()[0..4]) else {
         return std.Option.None
     }
-    let std.Option.Some(second) = clip_strict_rectangle(std.Vec.slice(input.segments, 4, 8)) else {
+    let std.Option.Some(second) = clip_strict_rectangle(input.segments.view_of()[4..8]) else {
         return std.Option.None
     }
     if first.max.x < second.min.x || second.max.x < first.min.x || first.max.y < second.min.y
@@ -4405,17 +4513,17 @@ pub fn pathclipinput_clipping_separated_cutout(input: PathClipInput) -> std.Opti
     if input.has_unsupported_segments || input.drawn_subpaths != 2 || input.segments.len() != 10 {
         return std.Option.None
     }
-    let first_rectangle = clip_strict_rectangle(std.Vec.slice(input.segments, 0, 4))
+    let first_rectangle = clip_strict_rectangle(input.segments.view_of()[0..4])
     if first_rectangle is std.Option.Some(rectangle) {
-        let std.Option.Some(corner) = clip_corner_from_segments(std.Vec.slice(input.segments, 4, 10)) else {
+        let std.Option.Some(corner) = clip_corner_from_segments(input.segments.view_of()[4..10]) else {
             return std.Option.None
         }
         return separatedcutout_new(rectangle, corner)
     }
-    let std.Option.Some(rectangle) = clip_strict_rectangle(std.Vec.slice(input.segments, 6, 10)) else {
+    let std.Option.Some(rectangle) = clip_strict_rectangle(input.segments.view_of()[6..10]) else {
         return std.Option.None
     }
-    let std.Option.Some(corner) = clip_corner_from_segments(std.Vec.slice(input.segments, 0, 6)) else {
+    let std.Option.Some(corner) = clip_corner_from_segments(input.segments.view_of()[0..6]) else {
         return std.Option.None
     }
     separatedcutout_new(rectangle, corner)
@@ -5315,7 +5423,7 @@ test "clip orthogonal cells match independent union oracle with overlapping boun
 
 test "clip orthogonal cells reject invalid edges and bound proof metadata" {
     assert orthogonalgrid_preparation_work(18446744073709551615) is std.Option.None
-    let open = std.Vec.slice(orthtest_square(), 0, 3)
+    let open = orthtest_square().view_of()[0..3]
     assert orthogonalgrid_from_segments(open, false) is std.Option.None
     let skew = orthtest_square()
     let s0 = skew[0]
@@ -6280,4 +6388,51 @@ test "clip split start rectangle prepaid work never publishes partial certificat
         18446744073709551615,
     ) is std.Option.None
     assert meter3.used == 18446744073709551615
+}
+
+fn paintinterval_mul_reference(a: PaintInterval, b: PaintInterval) -> PaintInterval {
+    if !paintinterval_finite(a) || !paintinterval_finite(b) {
+        return paintinterval_unknown()
+    }
+    let values = [a.low * b.low, a.low * b.high, a.high * b.low, a.high * b.high]
+    for value in values {
+        if !std.f64.is_finite(value) {
+            return paintinterval_unknown()
+        }
+    }
+    PaintInterval {
+        low: std.f64.next_down(std.f64.min(
+            std.f64.min(std.f64.min(values[0], values[1]), values[2]),
+            values[3],
+        )),
+        high: std.f64.next_up(std.f64.max(
+            std.f64.max(std.f64.max(values[0], values[1]), values[2]),
+            values[3],
+        )),
+    }
+}
+
+test "paint interval point fast path matches reference multiplication" {
+    let intervals: Vec<PaintInterval> = [
+        PaintInterval { low: 0.0, high: 0.0 },
+        PaintInterval { low: -0.0, high: -0.0 },
+        PaintInterval { low: 1.0, high: 1.0 },
+        PaintInterval { low: -2.0, high: -2.0 },
+        PaintInterval { low: 0.5, high: 0.5 },
+        PaintInterval { low: 1e-300, high: 1e-300 },
+        PaintInterval { low: 1e300, high: 1e300 },
+        PaintInterval { low: -2.0, high: 3.0 },
+        PaintInterval { low: 0.0, high: 1.0 },
+        PaintInterval { low: -0.0, high: 0.0 },
+        PaintInterval { low: 1e-300, high: 1e300 },
+        PaintInterval { low: -1e300, high: -1e-300 },
+    ]
+    for a in intervals {
+        for b in intervals {
+            let fast = paintinterval_mul(a, b)
+            let reference = paintinterval_mul_reference(a, b)
+            assert std.f64.to_bits(fast.low) == std.f64.to_bits(reference.low)
+            assert std.f64.to_bits(fast.high) == std.f64.to_bits(reference.high)
+        }
+    }
 }

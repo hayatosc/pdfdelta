@@ -34,7 +34,7 @@ pub fn fontdecodercache_new() -> FontDecoderCache {
 fn subtype_is_type0(dictionary: PdfDictPairs) -> bool {
     let value: Option<PdfObj> = dict_get(dictionary, [83u8, 117, 98, 116, 121, 112, 101].to_vec())
     match value {
-        .Some(PdfObj.Name(name)) => name == [84u8, 121, 112, 101, 48].to_vec(),
+        .Some(PdfObj.Name(name)) => std.slice.eq(name, [84u8, 121, 112, 101, 48]),
         _ => false,
     }
 }

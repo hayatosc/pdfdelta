@@ -203,3 +203,129 @@ test "verify rejects a bogus move" {
     }]
     assert verify(old, new, script).is_err()
 }
+
+fn prop_diff_token(id: u64, index: u64) -> Token {
+    let text = match id {
+        0 => "a",
+        1 => "b",
+        2 => "c",
+        _ => "d",
+    }
+    Token {
+        text,
+        page: 0,
+        bounds: .None,
+        block: index / 4,
+        line_break_after: index % 4 == 3,
+        page_break_after: false,
+    }
+}
+
+fn prop_diff_stream(mut t: std.Tape) -> Vec<Token> {
+    let len = t.pick(9)
+    let out: Vec<Token> = []
+    for i in 0..len {
+        out.push(prop_diff_token(t.pick(4), i))
+    }
+    out
+}
+
+test "verify diff replay holds on generated token streams" {
+    provide { std.tasks.Tasks.Deterministic } {
+        verify.property(
+            name: "pdf_diff_generated_replays",
+            seed: 0x6469_6666_0002u64,
+            trials: 96u64,
+            shrink_replays: 96u64,
+        ) { mut t =>
+            let old = prop_diff_stream(mut t)
+            let new = prop_diff_stream(mut t)
+            diff(old, new).is_ok()
+        }
+    }
+}
+
+
+@derive(Eq, Hash, Copy)
+pub enum ScriptMaskAct {
+    ToggleOld { index: u8 },
+    ToggleNew { index: u8 },
+}
+
+pub struct ScriptMaskModel {}
+
+fn script_mask_popcount(x: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..3 {
+        if x & (1u64 << i.to_u32()) != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+fn script_mask_changes(state: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let old_mask = state & 7u64
+    let new_mask = (state >> 3) & 7u64
+    for i in 0..3 {
+        if old_mask & (1u64 << i.to_u32()) != 0 {
+            changes.push(Change.Delete { old: Span { start: i, end: i + 1 } })
+        }
+    }
+    for i in 0..3 {
+        if new_mask & (1u64 << i.to_u32()) != 0 {
+            changes.push(Change.Insert { new: Span { start: i, end: i + 1 } })
+        }
+    }
+    changes
+}
+
+fn script_mask_tokens() -> Vec<Token> {
+    [tok("x"), tok("x"), tok("x")]
+}
+
+impl verify.Model<u64, ScriptMaskAct> for ScriptMaskModel {
+    fn init(_m: Self, mut out: Vec<u64>) {
+        out.push(0)
+    }
+
+    fn actions(_m: Self, _s: u64, mut out: Vec<ScriptMaskAct>) {
+        for i in 0..3u8 {
+            out.push(ScriptMaskAct.ToggleOld { index: i })
+            out.push(ScriptMaskAct.ToggleNew { index: i })
+        }
+    }
+
+    fn step(_m: Self, s: u64, a: ScriptMaskAct) -> Option<u64> {
+        match a {
+            ScriptMaskAct.ToggleOld { index } => .Some(s ^ (1u64 << index.to_u32())),
+            ScriptMaskAct.ToggleNew { index } => .Some(s ^ (1u64 << (index + 3).to_u32())),
+        }
+    }
+
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        let old = script_mask_tokens()
+        let new = script_mask_tokens()
+        let changes = script_mask_changes(s)
+        let accepted = verify(old, new, changes).is_ok()
+        let expected = script_mask_popcount(s & 7u64) == script_mask_popcount((s >> 3) & 7u64)
+        if accepted != expected {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("script mask mismatch")))
+        }
+    }
+}
+
+impl verify.Named<ScriptMaskAct> for ScriptMaskModel {
+    fn action_name(_m: Self, a: ScriptMaskAct) -> str {
+        match a {
+            ScriptMaskAct.ToggleOld { index } => "old${index}",
+            ScriptMaskAct.ToggleNew { index } => "new${index}",
+        }
+    }
+}
+
+test "formal verification proves replay coverage invariant over all masks" {
+    let explored = verify.spec<ScriptMaskModel, u64, ScriptMaskAct>(ScriptMaskModel {}).try_explore(.{ name: "script-mask-replay" })
+    explored.verdict.assert_proved()
+}

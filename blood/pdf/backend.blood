@@ -90,30 +90,54 @@ fn resolve_chain(store: std.Map<u64, PdfObj>, start: u32, start_gen: u16, max_de
     fail PdfError.LimitReferenceDepth
 }
 
+fn resolve_chain_view(store: std.Map<u64, PdfObj>, start: u32, start_gen: u16, max_depth: u64) -> view PdfObj from { store } fails { PdfError } {
+    let cur_num = start
+    let cur_gen = start_gen
+    let seen: Vec<u64> = []
+    let i: u64 = 0
+    while i <= max_depth {
+        let key = bk_obj_key(cur_num, cur_gen)
+        if seen.contains(key) {
+            fail PdfError.ReferenceCycle
+        }
+        seen.push(key)
+        let obj = store.get_view(key) ?? fail PdfError.ObjectNotFound
+        match obj {
+            PdfObj.Reference(num, gen) => {
+                cur_num = num
+                cur_gen = gen
+                i = i + 1
+            },
+            _ => return obj,
+        }
+    }
+    fail PdfError.LimitReferenceDepth
+}
+
 /// `convert_object` at the given depth (lopdf.rs), converting the object graph
 /// into the facade `PdfObject` form. Here the facade form IS `PdfObj`; streams
 /// keep their dictionaries. Depth accounting: arrays and dictionaries charge
 /// one level per nesting step.
 fn convert_object(move obj: PdfObj, depth: u64, max_depth: u64) -> PdfObj fails { PdfError } {
-    match obj.clone() {
+    match move obj {
         PdfObj.Array(values) => {
             let next = child_depth(depth, max_depth)?
-            let out: Vec<PdfObj> = []
-            for v in values {
-                out.push(convert_object(move v.clone(), next, max_depth)?)
+            let out: Vec<PdfObj> = Vec.with_capacity(values.len())
+            for v in move values {
+                out.push(convert_object(move v, next, max_depth)?)
             }
             PdfObj.Array(out)
         },
         PdfObj.Dictionary(d) => PdfObj.Dictionary(convert_dictionary(d, depth, max_depth)?),
         PdfObj.Stream(d, content, raw_len) => PdfObj.Stream(convert_dictionary(d, depth, max_depth)?, content, raw_len),
-        _ => obj.clone(),
+        other => other,
     }
 }
 
-fn convert_dictionary(d: PdfDictPairs, depth: u64, max_depth: u64) -> PdfDictPairs fails { PdfError } {
-    let out = dict_new()
-    for pair in d.pairs {
-        let (k, v) = pair.clone()
+fn convert_dictionary(move d: PdfDictPairs, depth: u64, max_depth: u64) -> PdfDictPairs fails { PdfError } {
+    let out = PdfDictPairs { pairs: Vec.with_capacity(d.pairs.len()) }
+    for pair in move d.pairs {
+        let (k, v) = move pair
         let next = child_depth(depth, max_depth)?
         dict_set(mut out, k, convert_object(move v, next, max_depth)?)
     }
@@ -160,13 +184,12 @@ pub fn backend_raw_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPa
 
 /// `decoded_stream`: strict flate validation then decode with limit.
 pub fn backend_decoded_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPairs, Vec<u8>) fails { PdfError } {
-    let (_, _, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
+    let obj = resolve_chain_view(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
     match obj {
         PdfObj.Stream(d, content, raw_len) => {
             let _ = raw_len
-            validate_stream_flate_stages(d, content)?
-            let bytes = decode_stream_bytes(d, content, pdf.limits.max_decoded_stream_bytes)?
-            (convert_dictionary(d, 0, pdf.limits.max_recursion_depth)?, bytes)
+            let bytes = decode_validated_stream_bytes(d, content, pdf.limits.max_decoded_stream_bytes)?
+            (convert_dictionary(d.clone(), 0, pdf.limits.max_recursion_depth)?, bytes)
         },
         _ => fail PdfError.UnresolvedContent,
     }

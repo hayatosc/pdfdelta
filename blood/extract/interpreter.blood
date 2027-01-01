@@ -1202,6 +1202,7 @@ pub fn extgstateselection_apply(selection: ExtGStateSelection, mut state: Interp
 pub struct GraphicsState {
     pub ctm: Matrix,
     pub paint_ctm: MatrixBounds,
+    pub combined_paint_ctm: MatrixBounds,
     pub line_width: f64,
     pub miter_limit: f64,
     pub stroke_adjustment: bool,
@@ -1223,6 +1224,7 @@ pub fn graphicsstate_default() -> GraphicsState {
     GraphicsState {
         ctm: matrix_identity(),
         paint_ctm: matrixbounds_from(matrix_identity()),
+        combined_paint_ctm: matrixbounds_from(matrix_identity()),
         line_width: 1.0,
         miter_limit: 10.0,
         stroke_adjustment: false,
@@ -1901,7 +1903,7 @@ fn op_eq(op: [u8], text: str) -> bool {
     true
 }
 
-fn op_in(op: [u8], names: Vec<str>) -> bool {
+fn op_in(op: [u8], names: [str]) -> bool {
     for name in names {
         if op_eq(op, name) {
             return true
@@ -1935,7 +1937,7 @@ fn extraction_interpret_stream(
     let invocation = ext.stream_invocations
     let index: u64 = 0
     while index < operations.len() {
-        let operator = operations[index].operator.clone()
+        let operator = operations[index].operator.view_of()
         let terminates = op_in(operator, ["n", "S", "s", "B", "B*", "b", "b*", "f", "F", "f*"])
         let run_empty = run.len() == 0
         if op_in(operator, ["m", "re"]) && run_empty
@@ -1984,7 +1986,7 @@ fn extraction_interpret_stream(
                         .None => {},
                     }
                     if affordable {
-                        let tail: Vec<Operation> = operations.slice(index + 1, operations.len())
+                        let tail = operations.view_of()[index + 1..operations.len()]
                         let demand_result = glue_near_text_demand(tail, ext.page_convex_clip_work, ext.limits.max_operators)
                         // The demand scan charges the page work counter even
                         // when it returns false; persist it unconditionally.
@@ -2020,9 +2022,14 @@ fn extraction_interpret_stream(
             ri = ri + 1
         }
         released = keep_from
+        let operation_arg = if run.len() == 0 {
+            std.mem.replace(mut operations[index], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None })
+        } else {
+            operations[index].clone()
+        }
         extraction_apply_operation(
             mut ext,
-            operations[index].clone(),
+            operation_arg,
             stream,
             page,
             page_geometry,
@@ -2069,7 +2076,7 @@ fn extraction_freeze_path_source(
         .None => return .None,
     }
     extraction_charge_convex_clip_work(mut ext, validation)?
-    let slice = operations.slice(first, end)
+    let slice = operations.view_of()[first..end]
     let work: u64 = 0
     match frozenpath_retention_work(slice) {
         .Some(retention) => {
@@ -2094,14 +2101,7 @@ fn extraction_freeze_path_source(
     let owned: Vec<Operation> = []
     let i = first
     while i < end {
-        owned.push(Operation {
-            operator: operations[i].operator.clone(),
-            operands: operations[i].operands.clone(),
-            index: operations[i].index,
-            inline_image_digest: operations[i].inline_image_digest.clone(),
-        })
-        operations[i].operator = []
-        operations[i].operands = []
+        owned.push(std.mem.replace(mut operations[i], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None }))
         i = i + 1
     }
     frozenpath_new(owned, matrix, origin, even_odd)
@@ -2127,7 +2127,7 @@ fn txt_saturating_sub_u64(a: u64, b: u64) -> u64 {
 
 fn scoped_map_get(map: ScopedResourceMap, name: [u8]) -> Option<PdfObj> {
     for entry in map.entries {
-        if entry.0 == name.to_vec() {
+        if std.slice.eq(entry.0, name) {
             return .Some(entry.1.clone())
         }
     }
@@ -2229,7 +2229,7 @@ fn extraction_apply_operation(
     mut state: InterpreterState,
     form_depth: u64,
 ) fails { PdfError } {
-    let operator = operation.operator.clone()
+    let operator = operation.operator.view_of()
     if op_eq(operator, "BI") {
         extraction_note_unexamined_image(mut ext, page_geometry, state)?
         let bounds = paintbounds_image_paint_bounds(page_geometry, state)
@@ -2299,6 +2299,7 @@ fn extraction_apply_operation(
         let matrix = matrix_new(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5])?
         state.graphics.ctm = matrix_concatenate(state.graphics.ctm, matrix)?
         state.graphics.paint_ctm = matrixbounds_then(state.graphics.paint_ctm, matrixbounds_from(matrix))
+        state.graphics.combined_paint_ctm = matrixbounds_then(matrixbounds_from(page_geometry.transform), state.graphics.paint_ctm)
         return
     }
     if op_eq(operator, "w") {
@@ -2326,14 +2327,14 @@ fn extraction_apply_operation(
     }
     if op_eq(operator, "m") {
         let numbers = number_operands(operation, 2)?
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[0], numbers[1]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
         let point = path_point(page_geometry, state.graphics.ctm, numbers[0], numbers[1])?
         currentpath_move_to(mut state.current_path, point)
         return
     }
     if op_eq(operator, "l") {
         let numbers = number_operands(operation, 2)?
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[0], numbers[1]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
         let point = path_point(page_geometry, state.graphics.ctm, numbers[0], numbers[1])?
         extraction_ensure_path_segment_capacity(ext, state, 1)?
         currentpath_line_to(mut state.current_path, point) ?? fail PdfError.UnresolvedContent
@@ -2341,9 +2342,9 @@ fn extraction_apply_operation(
     }
     if op_eq(operator, "c") {
         let numbers = number_operands(operation, 6)?
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[0], numbers[1]))
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[2], numbers[3]))
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[4], numbers[5]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[2], numbers[3]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[4], numbers[5]))
         let control1 = path_point(page_geometry, state.graphics.ctm, numbers[0], numbers[1])?
         let control2 = path_point(page_geometry, state.graphics.ctm, numbers[2], numbers[3])?
         let point = path_point(page_geometry, state.graphics.ctm, numbers[4], numbers[5])?
@@ -2353,8 +2354,8 @@ fn extraction_apply_operation(
     }
     if op_in(operator, ["v", "y"]) {
         let numbers = number_operands(operation, 4)?
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[0], numbers[1]))
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds(page_geometry, state.graphics.paint_ctm, numbers[2], numbers[3]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[2], numbers[3]))
         let point = path_point(page_geometry, state.graphics.ctm, numbers[2], numbers[3])?
         let control = path_point(page_geometry, state.graphics.ctm, numbers[0], numbers[1])?
         let from = match state.current_path.current_point {
@@ -2377,7 +2378,7 @@ fn extraction_apply_operation(
     }
     if op_eq(operator, "re") {
         let numbers = number_operands(operation, 4)?
-        bounds_include(mut state.current_path.paint_bounds, paintbounds_rectangle_bounds(page_geometry, state.graphics.paint_ctm, numbers[0], numbers[1], numbers[2], numbers[3]))
+        bounds_include(mut state.current_path.paint_bounds, paintbounds_rectangle_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1], numbers[2], numbers[3]))
         let rect_result = transformed_rectangle_path(page_geometry, state.graphics.ctm, numbers[0], numbers[1], numbers[2], numbers[3])?
         extraction_ensure_path_segment_capacity(ext, state, 4)?
         currentpath_append_rectangle(mut state.current_path, rect_result.0, rect_result.1, rect_result.2)
@@ -2569,10 +2570,10 @@ fn extraction_apply_operation(
                     fail failure.error
                 }
                 // Roll back all partial effects of the failed invocation.
-                if ext.glyphs.len() > glyph_start { ext.glyphs = ext.glyphs.slice(0, glyph_start) }
-                if ext.vector_lines.len() > vector_line_start { ext.vector_lines = ext.vector_lines.slice(0, vector_line_start) }
-                if ext.marked_content.len() > marked_start { ext.marked_content = ext.marked_content.slice(0, marked_start) }
-                if ext.displacements.len() > glyph_start { ext.displacements = ext.displacements.slice(0, glyph_start) }
+                ext.glyphs.truncate(glyph_start)
+                ext.vector_lines.truncate(vector_line_start)
+                ext.marked_content.truncate(marked_start)
+                ext.displacements.truncate(glyph_start)
                 for entry in state.marked_stack {
                     if entry is .Some(index) {
                         ext.marked_content[index].complete = false
@@ -2591,9 +2592,9 @@ fn extraction_apply_operation(
                     }
                     ii = ii + 1
                 }
-                if ext.issues.len() > issue_start { ext.issues = ext.issues.slice(0, issue_start) }
+                ext.issues.truncate(issue_start)
                 ext.render_order = saved_render_order
-                if ext.non_text_paint_bounds.len() > paint_start { ext.non_text_paint_bounds = ext.non_text_paint_bounds.slice(0, paint_start) }
+                ext.non_text_paint_bounds.truncate(paint_start)
                 extraction_start_text_run(mut ext, mut state)
                 extraction_record_non_text_paint(mut ext, page, stream, operation, failure.bounds, NonTextPaintKind.Opaque, .None, .None)
                 let paint_index: Option<u64> = .None
@@ -4137,9 +4138,8 @@ fn extraction_invoke_xobject(
 
     let bounds: Option<Rect> = .None
     if bbox.len() == 1 {
-        bounds = paintbounds_form_paint_bounds(
-            page_geometry,
-            matrixbounds_then(state.graphics.paint_ctm, matrixbounds_from(form_matrix)),
+        bounds = paintbounds_form_paint_bounds_combined(
+            matrixbounds_then(matrixbounds_from(page_geometry.transform), matrixbounds_then(state.graphics.paint_ctm, matrixbounds_from(form_matrix))),
             bbox[0],
         )
     }
@@ -4171,6 +4171,7 @@ fn extraction_invoke_xobject(
     }
     if proceed {
         form_state.graphics.paint_ctm = matrixbounds_then(form_state.graphics.paint_ctm, matrixbounds_from(form_matrix))
+        form_state.graphics.combined_paint_ctm = matrixbounds_then(matrixbounds_from(page_geometry.transform), form_state.graphics.paint_ctm)
         if bbox.len() == 0 {
             closure_error.push(PdfError.UnresolvedContent)
             proceed = false
@@ -4427,7 +4428,9 @@ fn extraction_decoded_stream_bytes(mut ext: Extraction, reference: ObjectRef) ->
     let bytes = pair.1
     extraction_account_decoded_bytes(mut ext, bytes.len())?
     let _ = ext.decoded_stream_cache.insert(terminal_key, bytes.clone())
-    let _ = ext.decoded_stream_cache.insert(key, bytes.clone())
+    if key != terminal_key {
+        let _ = ext.decoded_stream_cache.insert(key, bytes.clone())
+    }
     bytes
 }
 
@@ -5058,6 +5061,7 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
     let contents = dict_get(dictionary, std.bytes.of_str("Contents"))
     let streams = extraction_content_streams(mut ext, contents)?
     let state = interpreterstate_default()
+    state.graphics.combined_paint_ctm = matrixbounds_then(matrixbounds_from(page_geometry.transform), state.graphics.paint_ctm)
     let parser = extraction_new_parser(ext)
     for stream in streams {
         let interpret_result = try {
@@ -5172,11 +5176,11 @@ pub fn extraction_extract_outcome_inner(
             .Err(error) => {
                 // from_error propagates non-Unsupported/Unresolved errors.
                 let issue = extraction_issue_from_error(IssueScope.Page(page_id), error)?
-                if ext.glyphs.len() > glyph_start { ext.glyphs = ext.glyphs.slice(0, glyph_start) }
-                if ext.vector_lines.len() > vector_line_start { ext.vector_lines = ext.vector_lines.slice(0, vector_line_start) }
-                if ext.marked_content.len() > marked_start { ext.marked_content = ext.marked_content.slice(0, marked_start) }
-                if ext.displacements.len() > glyph_start { ext.displacements = ext.displacements.slice(0, glyph_start) }
-                if ext.issues.len() > issue_start { ext.issues = ext.issues.slice(0, issue_start) }
+                ext.glyphs.truncate(glyph_start)
+                ext.vector_lines.truncate(vector_line_start)
+                ext.marked_content.truncate(marked_start)
+                ext.displacements.truncate(glyph_start)
+                ext.issues.truncate(issue_start)
                 ext.active_forms = []
                 issues.push(issue)
             },
@@ -6052,8 +6056,4 @@ test "extraction_issue kinds map from error categories" {
     // Blank descriptions are rejected.
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "")? } is .Err(_)
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "   ")? } is .Err(_)
-}
-
-test "oracle hypot matches correction rounding" {
-    assert std.f64.to_bits(oracle_hypot(2.9997, 9.0)) == 0x4022f935bd07b0edu64
 }

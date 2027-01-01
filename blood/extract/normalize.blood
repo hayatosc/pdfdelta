@@ -4872,8 +4872,8 @@ fn norm_raw_builder_push_glyph(mut b: NormRawBuilder, glyph: Glyph) -> u64 fails
 
 // merge_source_map — merge adjacent entries with equal sources
 fn norm_merge_source_map(move entries: Vec<SourceMapEntry>) -> Vec<SourceMapEntry> {
-    let merged: Vec<SourceMapEntry> = []
-    for entry in entries {
+    let merged: Vec<SourceMapEntry> = Vec.with_capacity(entries.len())
+    for entry in move entries {
         if merged.len() > 0 {
             let last = merged[merged.len() - 1]
             if last.output_range.end == entry.output_range.start && last.source == entry.source {
@@ -4881,7 +4881,7 @@ fn norm_merge_source_map(move entries: Vec<SourceMapEntry>) -> Vec<SourceMapEntr
                 continue
             }
         }
-        merged.push(entry.clone())
+        merged.push(move entry)
     }
     merged
 }
@@ -6048,23 +6048,23 @@ fn norm_assemble_canonical(move pieces: Vec<NormFinalPiece>, collect_events: boo
     let events: Vec<NormalizationEvent> = []
     let scalar_index: u64 = 0
 
-    for piece_view in pieces {
-        let piece = piece_view.clone()
+    for piece in move pieces {
+        let NormFinalPiece { value, raw_range, source, kinds } = move piece
         let start = scalar_index
-        match piece.value.clone() {
+        match move value {
             NormFinalValue.FText(value) => {
                 scalar_index += norm_push_piece_text(value, mut text)
                 source_map.push(SourceMapEntry {
                     output_range: ScalarRange { start, end: scalar_index },
-                    source: piece.source.clone(),
+                    source: source.clone(),
                 })
                 if collect_events {
-                    for kind in norm_kinds_list(piece.kinds) {
+                    for kind in norm_kinds_list(kinds) {
                         events.push(NormalizationEvent {
                             kind,
-                            raw_range: piece.raw_range,
+                            raw_range: raw_range,
                             canonical_range: ScalarRange { start, end: scalar_index },
-                            source: piece.source.clone(),
+                            source: source.clone(),
                         })
                     }
                 }
@@ -6074,27 +6074,27 @@ fn norm_assemble_canonical(move pieces: Vec<NormFinalPiece>, collect_events: boo
                     scalar_index,
                     font_hash,
                     glyph_id,
-                    source: piece.source.clone(),
+                    source: source.clone(),
                 })
                 if collect_events {
-                    for kind in norm_kinds_list(piece.kinds) {
+                    for kind in norm_kinds_list(kinds) {
                         events.push(NormalizationEvent {
                             kind,
-                            raw_range: piece.raw_range,
+                            raw_range: raw_range,
                             canonical_range: ScalarRange { start, end: scalar_index },
-                            source: piece.source.clone(),
+                            source: source.clone(),
                         })
                     }
                 }
             },
             NormFinalValue.FDeleted => {
                 if collect_events {
-                    for kind in norm_kinds_list(piece.kinds) {
+                    for kind in norm_kinds_list(kinds) {
                         events.push(NormalizationEvent {
                             kind,
-                            raw_range: piece.raw_range,
+                            raw_range: raw_range,
                             canonical_range: ScalarRange { start, end: scalar_index },
-                            source: piece.source.clone(),
+                            source: source.clone(),
                         })
                     }
                 }
@@ -6733,4 +6733,182 @@ test "bound overflow is a limit" {
         e => fail e,
     }
     assert result == 0
+}
+
+fn prop_normalization_masks_bruteforce(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
+    let masks: Vec<u8> = []
+    for _ in 0..tokens.len() {
+        masks.push(0)
+    }
+    let ranges: Vec<(u64, u64)> = []
+    let scalar: u64 = 0
+    for pair in tokens {
+        let start = scalar
+        if comparable_token_is_scalar(pair.0) {
+            scalar += 1
+        }
+        ranges.push((start, scalar))
+    }
+    for event in events {
+        let bit = norm_kind_bit(event.kind)
+        for index in 0..ranges.len() {
+            let (start, end) = ranges[index]
+            let touches = if start == end {
+                event.canonical_range.start <= start && start <= event.canonical_range.end
+            } else {
+                start < event.canonical_range.end && end > event.canonical_range.start
+            }
+            if touches {
+                masks[index] = masks[index] | bit
+            }
+        }
+    }
+    masks
+}
+
+test "props normalization mask sweep equals brute force" (seed: u64) {
+    let rng = prop_rng_new(seed, 101)
+    for round in 0..40 {
+        let token_count = 1 + prop_rng_below(mut rng, 20)
+        let tokens: Vec<(ComparableToken, TextSource)> = []
+        let scalar_count: u64 = 0
+        for i in 0..token_count {
+            if prop_rng_below(mut rng, 4) == 0 {
+                tokens.push((ComparableToken.Unmapped(Vec.with_capacity<u8>(0), i.to_u16()), text_source_empty()))
+            } else {
+                tokens.push((ComparableToken.Scalar(97 + (i % 20).to_u32()), text_source_empty()))
+                scalar_count += 1
+            }
+        }
+        let event_count = prop_rng_below(mut rng, 12)
+        let events: Vec<NormalizationEvent> = []
+        let start: u64 = 0
+        for i in 0..event_count {
+            start += prop_rng_below(mut rng, 3)
+            if start > scalar_count + 2 {
+                start = scalar_count + 2
+            }
+            let end = start + prop_rng_below(mut rng, 4)
+            let kind = match i % 5 {
+                0 => NormalizationKind.Nfc,
+                1 => NormalizationKind.SoftLineBreak,
+                2 => NormalizationKind.WhitespaceCollapse,
+                3 => NormalizationKind.HyphenationJoin,
+                _ => NormalizationKind.LigatureExpansion,
+            }
+            events.push(NormalizationEvent {
+                kind,
+                raw_range: ScalarRange { start: 0, end: 0 },
+                canonical_range: ScalarRange { start, end },
+                source: text_source_empty(),
+            })
+        }
+        let got = norm_normalization_masks(std.Vec.view_of(tokens), std.Vec.view_of(events))
+        let want = prop_normalization_masks_bruteforce(std.Vec.view_of(tokens), std.Vec.view_of(events))
+        assert got.len() == want.len()
+        for i in 0..got.len() {
+            assert got[i] == want[i]
+        }
+    }
+}
+
+fn prop_masks_ignore_zero_width(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
+    let out = norm_normalization_masks(tokens, events)
+    for i in 0..tokens.len() {
+        match tokens[i].0 {
+            ComparableToken.Unmapped(_, _) => out[i] = 0,
+            _ => {},
+        }
+    }
+    out
+}
+
+fn prop_norm_mask_tape_case(mut t: std.Tape, mutant: bool) -> bool {
+    let token_count = 3 + t.pick(14)
+    let tokens: Vec<(ComparableToken, TextSource)> = []
+    let scalar_count: u64 = 0
+    for i in 0..token_count {
+        if i == 0 || t.pick(4) == 0 {
+            tokens.push((ComparableToken.Unmapped(Vec.with_capacity<u8>(0), i.to_u16()), text_source_empty()))
+        } else {
+            tokens.push((ComparableToken.Scalar(97 + (i % 20).to_u32()), text_source_empty()))
+            scalar_count += 1
+        }
+    }
+    let event_count = 1 + t.pick(8)
+    let events: Vec<NormalizationEvent> = []
+    let start: u64 = 0
+    for i in 0..event_count {
+        if i > 0 {
+            start += t.pick(3)
+            if start > scalar_count + 2 {
+                start = scalar_count + 2
+            }
+        }
+        let end = start + if i == 0 { t.pick(2) } else { t.pick(4) }
+        let kind = match t.pick(5) {
+            0 => NormalizationKind.Nfc,
+            1 => NormalizationKind.SoftLineBreak,
+            2 => NormalizationKind.WhitespaceCollapse,
+            3 => NormalizationKind.HyphenationJoin,
+            _ => NormalizationKind.LigatureExpansion,
+        }
+        events.push(NormalizationEvent {
+            kind,
+            raw_range: ScalarRange { start: 0, end: 0 },
+            canonical_range: ScalarRange { start, end },
+            source: text_source_empty(),
+        })
+    }
+    let got = if mutant {
+        prop_masks_ignore_zero_width(std.Vec.view_of(tokens), std.Vec.view_of(events))
+    } else {
+        norm_normalization_masks(std.Vec.view_of(tokens), std.Vec.view_of(events))
+    }
+    let want = prop_normalization_masks_bruteforce(std.Vec.view_of(tokens), std.Vec.view_of(events))
+    let same = got.len() == want.len()
+    let first_bad: u64 = 0
+    if same {
+        for i in 0..got.len() {
+            if got[i] != want[i] {
+                same = false
+                first_bad = i
+                break
+            }
+        }
+    }
+    if !same {
+        t.show("first_bad", first_bad)
+        t.show("token_count", token_count)
+        t.show("event_count", event_count)
+    }
+    same
+}
+
+test "verify normalization masks match brute force and catch zero-width mutation" {
+    let proof = verify.check(
+        name: "pdf_norm_masks_match_bruteforce",
+        seed: 0x7070_6466_0001u64,
+        trials: 192u64,
+        shrink_replays: 128u64,
+    ) { mut t =>
+        prop_norm_mask_tape_case(mut t, false)
+    }
+    proof.assert_ok()
+    let mutant = verify.check(
+        name: "pdf_norm_masks_ignore_zero_width",
+        seed: 0x7070_6466_0001u64,
+        trials: 192u64,
+        shrink_replays: 32u64,
+    ) { mut t =>
+        prop_norm_mask_tape_case(mut t, true)
+    }
+    verify.assert_all_break([
+        verify.breaks(
+            "ignore_zero_width",
+            mutant,
+            op: .Some("property"),
+            kind: .Some(.Custom("falsified")),
+        ),
+    ])
 }

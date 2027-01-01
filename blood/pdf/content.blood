@@ -168,7 +168,7 @@ fn looks_numeric(token: [u8]) -> bool {
     (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
 }
 
-fn read_regular_token(mut lx: Lexer) -> Vec<u8> fails { PdfError } {
+fn scan_regular_token(mut lx: Lexer) -> (u64, u64) fails { PdfError } {
     let start = lx.position
     loop {
         match lx_peek(lx) {
@@ -184,7 +184,17 @@ fn read_regular_token(mut lx: Lexer) -> Vec<u8> fails { PdfError } {
     if start == lx.position {
         fail PdfError.UnresolvedContent
     }
-    std.slice.to_vec(lx.input[start..lx.position])
+    (start, lx.position)
+}
+
+fn read_regular_token(mut lx: Lexer) -> Vec<u8> fails { PdfError } {
+    let (start, end) = scan_regular_token(mut lx)?
+    std.slice.to_vec(lx.input[start..end])
+}
+
+fn read_regular_token_view(mut lx: Lexer) -> [u8] fails { PdfError } {
+    let (start, end) = scan_regular_token(mut lx)?
+    lx.input[start..end]
 }
 
 fn keyword_operand(token: [u8]) -> std.Option<Operand> {
@@ -369,7 +379,7 @@ fn parse_operand(
         },
         .Some(91) => parse_array(limits, mut lx, depth, mut operand_budget)?,
         .Some(_) => {
-            let token = read_regular_token(mut lx)?
+            let token = read_regular_token_view(mut lx)?
             match keyword_operand(token) {
                 .Some(op) => op,
                 .None => fail PdfError.UnresolvedContent,
@@ -485,7 +495,7 @@ fn skip_inline_image(limits: ContentLimits, mut lx: Lexer, mut operand_budget: B
         } else if byte == 93 || byte == 41 || byte == 62 {
             fail PdfError.UnresolvedContent
         } else {
-            let token = read_regular_token(mut lx)?
+            let token = read_regular_token_view(mut lx)?
             if std.slice.eq(token, [73, 68]) {
                 break
             }
@@ -650,12 +660,11 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                     continue
                 }
                 operations.push(Operation {
-                    operands: cp.pending_operands.clone(),
+                    operands: std.mem.replace(mut cp.pending_operands, []),
                     operator: token,
                     index,
                     inline_image_digest: .None,
                 })
-                cp.pending_operands = []
             },
         }
     }
