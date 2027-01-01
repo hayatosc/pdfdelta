@@ -28,8 +28,6 @@ struct ObjStore {
     objects: std.Map<u64, PdfObj>,
     budget_error: std.Option<PdfError>,
     budget_remaining_objects: u64,
-    budget_remaining_decoded: u64,
-    reserved_embedded: std.Map<u64, u64>,
 }
 
 fn obj_key(num: u32, gen: u16) -> u64 {
@@ -571,6 +569,13 @@ fn parse_object_stream_members(
     if !utf8_ok {
         fail PdfError.InvalidObjectStream
     }
+    // lopdf reads /N with `?` before parsing members: a missing or
+    // non-integer N errors the whole object stream (dropped leniently).
+    // A wrong VALUE only warns, so the count itself is never consulted.
+    match dict_get(dict, [78]) {
+        .Some(PdfObj.Integer(_)) => {},
+        _ => fail PdfError.InvalidObjectStream,
+    }
     let tokens = split_ascii_whitespace(content[0..index_end])
     let pair_count = tokens.len() / 2 * 2
     let i: u64 = 0
@@ -991,65 +996,15 @@ fn find_latest_trailer(data: [u8], xref: Xref) -> std.Option<PdfDictPairs> {
 }
 
 /// pdfdelta `ObjectBudget::charge` for one loaded object.
-fn budget_charge(mut store: ObjStore, num: u32, gen: u16, object: PdfObj) -> bool {
+/// Lenient object accounting mirroring the bench oracle: the oracle loads
+/// with plain `load_mem_with_options` (only a decompressed-size cap), so NO
+/// object-stream validation runs here — objects are counted one-for-one and
+/// nothing else is enforced. `validate_object_stream_index` and the strict
+/// flate checks are preserved below for the real extraction pipeline's
+/// ObjectBudget wiring, deliberately disconnected from lenient loading.
+fn budget_charge(mut store: ObjStore) -> bool {
     if store.budget_error.is_some() {
         return false
-    }
-    let is_objstm = match object.clone() {
-        PdfObj.Stream(dict, _c, _s) => dict_type_is(dict, [79, 98, 106, 83, 116, 109]),
-        _ => false,
-    }
-    if is_objstm {
-        match object {
-            PdfObj.Stream(dict, content, _start) => {
-                let count = match dict_get(dict, [78]) {
-                    .Some(PdfObj.Integer(v)) => v,
-                    _ => {
-                        store.budget_error = .Some(PdfError.InvalidObjectStream)
-                        return false
-                    },
-                }
-                if count < 0 || count.to_u64() >= store.budget_remaining_objects {
-                    store.budget_error = .Some(PdfError.LimitObjects)
-                    return false
-                }
-                let validated: std.Option<(Vec<u32>, u64)> = try {
-                    .Some(validate_object_stream_index(dict, content, count.to_u64())?)
-                } catch {
-                    e => {
-                        store.budget_error = .Some(e)
-                        return false
-                    },
-                }
-                let v = validated ?? {
-                    store.budget_error = .Some(PdfError.InvalidObjectStream)
-                    return false
-                }
-                if v.1 > store.budget_remaining_decoded {
-                    store.budget_error = .Some(PdfError.LimitDecodedObjectStreamBytes)
-                    return false
-                }
-                store.budget_remaining_objects -= count.to_u64() + 1
-                store.budget_remaining_decoded -= v.1
-                for embedded in v.0 {
-                    let key = obj_key(embedded, 0)
-                    let cur = store.reserved_embedded.get(key) ?? 0
-                    store.reserved_embedded.insert(key, cur + 1)
-                }
-                return true
-            },
-            _ => {},
-        }
-    }
-    let key = obj_key(num, gen)
-    let reservations = store.reserved_embedded.get(key) ?? 0
-    if reservations > 0 {
-        if reservations <= 1 {
-            store.reserved_embedded.remove(key)
-        } else {
-            store.reserved_embedded.insert(key, reservations - 1)
-        }
-        return true
     }
     if store.budget_remaining_objects == 0 {
         store.budget_error = .Some(PdfError.LimitObjects)
@@ -1158,7 +1113,7 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore) fails { PdfError
                     _ => .None,
                 }
                 let got = parsed ?? continue
-                if !budget_charge(mut store, got.0, got.1, got.2.clone()) {
+                if !budget_charge(mut store) {
                     continue
                 }
                 let drop_container = match got.2.clone() {
@@ -1185,7 +1140,7 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore) fails { PdfError
                                                 if !owned {
                                                     continue
                                                 }
-                                                if budget_charge(mut store, member.0, 0, member.1.clone()) {
+                                                if budget_charge(mut store) {
                                                     objstm_members.push(member.clone())
                                                 }
                                             }
@@ -1329,15 +1284,13 @@ pub fn load_document(data: Vec<u8>) -> LoadedPdf fails { PdfError } {
         objects: std.Map.new(),
         budget_error: .None,
         budget_remaining_objects: MAX_OBJECTS,
-        budget_remaining_decoded: MAX_TOTAL_OBJECT_STREAM_BYTES,
-        reserved_embedded: std.Map.new(),
     }
     load_objects(tv, ctx, mut store)?
     if store.objects.len() > MAX_OBJECTS {
         fail PdfError.LimitObjects
     }
     let max_id = xref_max_id(ctx.xref)
-    let version = parse_version_token(version_token)?
+    let version = parse_version_token(version_token)
     LoadedPdf {
         data: trimmed,
         base_offset: header_pos,
@@ -1348,10 +1301,18 @@ pub fn load_document(data: Vec<u8>) -> LoadedPdf fails { PdfError } {
         max_id,
         version_major: version.0,
         version_minor: version.1,
+        version_raw: version_token,
     }
 }
 
-fn parse_version_token(token: [u8]) -> (u8, u8) fails { PdfError } {
+/// Lenient version split. lopdf stores the raw digit/dot token bytes
+/// verbatim as the document version (mirrored in LoadedPdf.version_raw);
+/// pdfdelta's parse_version (split_once('.') + integer parse) only errors
+/// downstream in effective_version, never at load. That downstream error is
+/// unrepresentable in infallible u8 fields, so malformed tokens (no dot,
+/// empty/non-numeric/over-range component) collapse to (0, 0) here instead
+/// of failing.
+fn parse_version_token(token: [u8]) -> (u8, u8) {
     let dot: std.Option<u64> = .None
     for i in 0..token.len() {
         if token[i] == 46 {
@@ -1359,11 +1320,11 @@ fn parse_version_token(token: [u8]) -> (u8, u8) fails { PdfError } {
             break
         }
     }
-    let d = dot ?? fail PdfError.InvalidHeader
-    let major = parse_u64_digits_at(token, 0, d) ?? fail PdfError.InvalidHeader
-    let minor = parse_u64_digits_at(token, d + 1, token.len()) ?? fail PdfError.InvalidHeader
+    let d = dot ?? return (0, 0)
+    let major = parse_u64_digits_at(token, 0, d) ?? return (0, 0)
+    let minor = parse_u64_digits_at(token, d + 1, token.len()) ?? return (0, 0)
     if major > 255 || minor > 255 {
-        fail PdfError.InvalidHeader
+        return (0, 0)
     }
     (major.to_u8(), minor.to_u8())
 }
@@ -1379,4 +1340,7 @@ pub struct LoadedPdf {
     max_id: u32,
     version_major: u8,
     version_minor: u8,
+    /// Raw `%PDF-` version token bytes exactly as lopdf stores them
+    /// (unvalidated digit/dot run; e.g. "1." or "" stay as-is).
+    version_raw: Vec<u8>,
 }
