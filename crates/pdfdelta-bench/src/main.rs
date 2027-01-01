@@ -567,8 +567,8 @@ fn main() -> ExitCode {
             Ok(0)
         })(),
         Some(Command::FlowObjDump { input }) => (|| {
-            let dump =
-                pdfdelta_bench::obj_dump::dump_objects(&input).map_err(|error| error.to_string())?;
+            let dump = pdfdelta_bench::obj_dump::dump_objects(&input)
+                .map_err(|error| error.to_string())?;
             stdout
                 .write_all(dump.as_bytes())
                 .map_err(|error| format!("cannot write object dump: {error}"))?;

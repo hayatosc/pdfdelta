@@ -66,8 +66,13 @@ fn serialize(object: &Object, depth: usize) -> String {
         Object::Stream(stream) => {
             let mut out = "t".to_owned();
             out.push_str(&serialize_dict(&stream.dict, depth + 1));
-            write!(out, "raw{}:{}", stream.content.len(), sha256_hex(&stream.content))
-                .expect("stream write");
+            write!(
+                out,
+                "raw{}:{}",
+                stream.content.len(),
+                sha256_hex(&stream.content)
+            )
+            .expect("stream write");
             match stream.decompressed_content() {
                 Ok(decoded) => {
                     write!(out, "dec{}:{}", decoded.len(), sha256_hex(&decoded))
@@ -103,7 +108,9 @@ pub fn dump_objects(input: &Path) -> Result<String> {
     })?;
     let limits = ParseLimits::default();
     if bytes.len() > limits.max_input_bytes {
-        return Err(BenchError::InvalidInput("input exceeds parse limits".to_owned()));
+        return Err(BenchError::InvalidInput(
+            "input exceeds parse limits".to_owned(),
+        ));
     }
     let options = LoadOptions::with_max_decompressed_size(limits.max_decoded_stream_bytes);
     let document = Document::load_mem_with_options(&bytes, options)
