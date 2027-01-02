@@ -416,6 +416,199 @@ fn append_extraction_issues(base: [ExtractionIssue], extra: [ExtractionIssue]) -
     out
 }
 
+
+fn flow_issue_page(issue: ExtractionIssue) -> Option<u32> {
+    match issue.scope {
+        IssueScope.Page(page) => .Some(page),
+        IssueScope.PageGlyphGap(page, _, _) => .Some(page),
+        _ => .None,
+    }
+}
+
+fn flow_is_image_only_issue(issue: ExtractionIssue) -> bool {
+    issue.description.starts_with("page has a potentially visible image and no comparison-visible native glyphs")
+}
+
+fn flow_insert_sorted_u32(mut pages: Vec<u32>, page: u32) {
+    if pages.contains(page) {
+        return
+    }
+    let position = pages.len()
+    for i in 0..pages.len() {
+        if pages[i] > page {
+            position = i
+            break
+        }
+    }
+    pages.insert(position, page) ?? ()
+}
+
+fn flow_u32_slice_contains(values: [u32], needle: u32) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn flow_image_issue_pages(issues: [ExtractionIssue]) -> Vec<u32> {
+    let pages: Vec<u32> = []
+    for issue in issues {
+        if flow_is_image_only_issue(issue) {
+            if flow_issue_page(issue) is .Some(page) {
+                flow_insert_sorted_u32(mut pages, page)
+            }
+        }
+    }
+    pages
+}
+
+fn flow_encoded_image_lookup(encoded: [(u32, str)], page: u32) -> Option<str> {
+    for entry in encoded {
+        if entry.0 == page {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+fn flow_insert_image_token_entry(mut entries: Vec<(u32, str)>, page: u32, text: str) {
+    let position = entries.len()
+    for i in 0..entries.len() {
+        if entries[i].0 > page {
+            position = i
+            break
+        }
+    }
+    entries.insert(position, (page, text.clone())) ?? ()
+}
+
+fn flow_insert_image_rule(mut entries: Vec<(u64, u8)>, page: u32, rule: u8) {
+    let page_number = page.to_u64() + 1
+    let position = entries.len()
+    for i in 0..entries.len() {
+        if entries[i].0 > page_number {
+            position = i
+            break
+        }
+    }
+    entries.insert(position, (page_number, rule)) ?? ()
+}
+
+struct FlowImageResolution {
+    old_tokens: Vec<(u32, str)>,
+    new_tokens: Vec<(u32, str)>,
+    old_resolved: Vec<u32>,
+    new_resolved: Vec<u32>,
+    old_rules: Vec<(u64, u8)>,
+    new_rules: Vec<(u64, u8)>,
+}
+
+fn flow_resolve_encoded_image_pages(
+    old_issue_pages: [u32],
+    old_encoded: [(u32, str)],
+    new_issue_pages: [u32],
+    new_encoded: [(u32, str)],
+) -> FlowImageResolution {
+    let result = FlowImageResolution {
+        old_tokens: [],
+        new_tokens: [],
+        old_resolved: [],
+        new_resolved: [],
+        old_rules: [],
+        new_rules: [],
+    }
+    for page in old_issue_pages {
+        if flow_u32_slice_contains(new_issue_pages, page) {
+            let old_hash = flow_encoded_image_lookup(old_encoded, page)
+            let new_hash = flow_encoded_image_lookup(new_encoded, page)
+            if old_hash is .Some(old_value) {
+                if new_hash is .Some(new_value) {
+                    if old_value == new_value {
+                        let token = "⟦image-encoded:${old_value}⟧"
+                        flow_insert_image_token_entry(mut result.old_tokens, page, token)
+                        flow_insert_image_token_entry(mut result.new_tokens, page, token)
+                        flow_insert_sorted_u32(mut result.old_resolved, page)
+                        flow_insert_sorted_u32(mut result.new_resolved, page)
+                        flow_insert_image_rule(mut result.old_rules, page, 1)
+                        flow_insert_image_rule(mut result.new_rules, page, 1)
+                    }
+                }
+            }
+        } else if flow_encoded_image_lookup(old_encoded, page) is .Some(hash) {
+            flow_insert_image_token_entry(mut result.old_tokens, page, "⟦image-encoded:${hash}⟧")
+            flow_insert_sorted_u32(mut result.old_resolved, page)
+            flow_insert_image_rule(mut result.old_rules, page, 1)
+        }
+    }
+    for page in new_issue_pages {
+        if !flow_u32_slice_contains(old_issue_pages, page) {
+            if flow_encoded_image_lookup(new_encoded, page) is .Some(hash) {
+                flow_insert_image_token_entry(mut result.new_tokens, page, "⟦image-encoded:${hash}⟧")
+                flow_insert_sorted_u32(mut result.new_resolved, page)
+                flow_insert_image_rule(mut result.new_rules, page, 1)
+            }
+        }
+    }
+    result
+}
+
+fn flow_insert_image_tokens(mut stream: TokenStream, image_tokens: [(u32, str)]) {
+    for entry in image_tokens {
+        let page = entry.0
+        let already_present = false
+        for token in stream.tokens {
+            if token.page == page {
+                already_present = true
+                break
+            }
+        }
+        if already_present {
+            continue
+        }
+        let position = stream.tokens.len()
+        for i in 0..stream.tokens.len() {
+            if stream.tokens[i].page >= page {
+                position = i
+                break
+            }
+        }
+        if stream.source_glyphs.len() > 0 {
+            stream.source_glyphs.insert(position, []) ?? ()
+        }
+        stream.tokens.insert(position, Token {
+            text: entry.1.clone(),
+            page,
+            bounds: .None,
+            block: 0,
+            uncertain: false,
+            line_break_after: false,
+            font_size: .None,
+            raw: .None,
+            position: .None,
+            page_break_after: false,
+            normalization: 0,
+        }) ?? ()
+    }
+}
+
+fn flow_retained_image_issues(move issues: Vec<ExtractionIssue>, resolved: [u32]) -> Vec<ExtractionIssue> {
+    let retained: Vec<ExtractionIssue> = []
+    for issue in move issues {
+        let remove = false
+        if flow_is_image_only_issue(issue) {
+            if flow_issue_page(issue) is .Some(page) {
+                remove = flow_u32_slice_contains(resolved, page)
+            }
+        }
+        if !remove {
+            retained.push(move issue)
+        }
+    }
+    retained
+}
+
 struct FlowPairResult {
     pair: OrderPair,
     old_issues: Vec<ExtractionIssue>,
@@ -424,6 +617,10 @@ struct FlowPairResult {
     new_paint_issues: u64,
     old_glyph_name_pages: Vec<u32>,
     new_glyph_name_pages: Vec<u32>,
+    old_image_identity_pages: Vec<u64>,
+    new_image_identity_pages: Vec<u64>,
+    old_image_identity_rules: Vec<(u64, u8)>,
+    new_image_identity_rules: Vec<(u64, u8)>,
 }
 
 fn flow_extract_outcome_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TextExtractionOutcome fails { PdfError } {
@@ -450,6 +647,8 @@ struct FlowExtractedSide {
     side: SideCandidates,
     issues: Vec<ExtractionIssue>,
     glyph_name_identity_pages: Vec<u32>,
+    image_issue_pages: Vec<u32>,
+    encoded_image_pages: Vec<(u32, str)>,
 }
 
 fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> FlowExtractedSide needs { std.tasks.Tasks } fails { PdfError } {
@@ -457,6 +656,8 @@ fn flow_extract_side_password(data: [u8], password: Option<str>, move identities
     let side = order_candidates_for_document(move outcome.document)?
     FlowExtractedSide {
         side,
+        image_issue_pages: flow_image_issue_pages(outcome.issues),
+        encoded_image_pages: outcome.encoded_image_pages.clone(),
         issues: outcome.issues,
         glyph_name_identity_pages: outcome.glyph_name_identity_pages,
     }
@@ -491,23 +692,45 @@ fn flow_extract_order_pair(
     let old_result = pop_extraction_outcome_result(mut extraction_results)?
     let old_extracted = old_result?
     let new_extracted = new_result?
+    let images = flow_resolve_encoded_image_pages(
+        old_extracted.image_issue_pages,
+        old_extracted.encoded_image_pages,
+        new_extracted.image_issue_pages,
+        new_extracted.encoded_image_pages,
+    )
     let paint = paint_comparison_issues(old_extracted.side.paint_inventory, new_extracted.side.paint_inventory)
     let old_paint_count = if paint.0.len() > 0 { 1 } else { 0 }
     let new_paint_count = if paint.1.len() > 0 { 1 } else { 0 }
     let pair = order_pair_from_sides(move old_extracted.side, move new_extracted.side)?
+    flow_insert_image_tokens(mut pair.old, images.old_tokens)
+    flow_insert_image_tokens(mut pair.new, images.new_tokens)
+    let old_base_issues = flow_retained_image_issues(move old_extracted.issues, images.old_resolved)
+    let new_base_issues = flow_retained_image_issues(move new_extracted.issues, images.new_resolved)
+    let old_image_pages: Vec<u64> = []
+    for rule in images.old_rules {
+        old_image_pages.push(rule.0)
+    }
+    let new_image_pages: Vec<u64> = []
+    for rule in images.new_rules {
+        new_image_pages.push(rule.0)
+    }
     FlowPairResult {
         pair,
-        old_issues: append_extraction_issues(old_extracted.issues, paint.0),
-        new_issues: append_extraction_issues(new_extracted.issues, paint.1),
+        old_issues: append_extraction_issues(old_base_issues, paint.0),
+        new_issues: append_extraction_issues(new_base_issues, paint.1),
         old_paint_issues: old_paint_count,
         new_paint_issues: new_paint_count,
         old_glyph_name_pages: old_extracted.glyph_name_identity_pages.clone(),
         new_glyph_name_pages: new_extracted.glyph_name_identity_pages.clone(),
+        old_image_identity_pages: old_image_pages,
+        new_image_identity_pages: new_image_pages,
+        old_image_identity_rules: images.old_rules,
+        new_image_identity_rules: images.new_rules,
     }
 }
 
 fn empty_flow_side_report() -> FlowSideReport {
-    FlowSideReport { issues: [], paint_issues: 0, glyph_name_identity_pages: [] }
+    FlowSideReport { issues: [], paint_issues: 0, glyph_name_identity_pages: [], image_identity_pages: [], image_identity_rules: [] }
 }
 
 fn order_uncertain_pages(pages: [PageOrderEvidence]) -> std.Set<u32> {
@@ -534,6 +757,7 @@ fn extraction_outcome_from_error(error: PdfError) -> TextExtractionOutcome fails
         document: GlyphDocument { items: [], vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] },
         issues: [issue],
         glyph_name_identity_pages: [],
+        encoded_image_pages: [],
     }
 }
 
@@ -852,8 +1076,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     let formatting = formatting_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d.spine)
                     let stats = d.stats()
                     let detected = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes > 0
-                    let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone() }
-                    let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone() }
+                    let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone(), image_identity_pages: result.0.old_image_identity_pages.clone(), image_identity_rules: result.0.old_image_identity_rules.clone() }
+                    let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone(), image_identity_pages: result.0.new_image_identity_pages.clone(), image_identity_rules: result.0.new_image_identity_rules.clone() }
                     if json_path is .Some(report_path) {
                         let report = flow_compact_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting)
                         std.sys.Fs.write_atomic(report_path, std.bytes.of_str(report))?

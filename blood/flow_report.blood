@@ -175,6 +175,8 @@ pub struct FlowSideReport {
     pub issues: Vec<ExtractionIssue>,
     pub paint_issues: u64,
     pub glyph_name_identity_pages: Vec<u32>,
+    pub image_identity_pages: Vec<u64>,
+    pub image_identity_rules: Vec<(u64, u8)>,
 }
 
 fn side_complete(side: FlowSideReport, stream: TokenStream) -> bool {
@@ -363,6 +365,18 @@ fn glyph_name_page_list(pages: [u32]) -> Vec<u64> {
     }
     out.sort()
     out
+}
+
+fn write_image_identity_pages_human(mut out: str, side: str, pages: [u64], rules: [(u64, u8)]) {
+    if pages.len() == 0 {
+        return
+    }
+    let encoded: u64 = 0
+    let pixels: u64 = 0
+    for rule in rules {
+        if rule.1 == 1 { encoded += 1 } else { pixels += 1 }
+    }
+    std.text.push(mut out, "  ${side} image-identity pages: ${bounded_pages_text(pages)} (encoded: ${encoded}, pixels: ${pixels})\n")
 }
 
 fn write_glyph_name_pages_human(mut out: str, side: str, pages: [u32]) {
@@ -788,6 +802,8 @@ pub fn flow_human_report(
     write_incomplete_pages_human(mut out, "new", incomplete_summary_of(new_side, new))
     write_order_summary_human(mut out, "old", old_pages)
     write_order_summary_human(mut out, "new", new_pages)
+    write_image_identity_pages_human(mut out, "old", old_side.image_identity_pages, old_side.image_identity_rules)
+    write_image_identity_pages_human(mut out, "new", new_side.image_identity_pages, new_side.image_identity_rules)
     write_glyph_name_pages_human(mut out, "old", old_side.glyph_name_identity_pages)
     write_glyph_name_pages_human(mut out, "new", new_side.glyph_name_identity_pages)
     std.text.push(mut out, "  old glyph conservation: ${old.conservation.used}/${old.conservation.visible}\n")

@@ -193,6 +193,7 @@ fn paint_shape(kind: NonTextPaintKind, operation: Operation, payload: Option<Vec
 @derive(Copy)
 pub struct PageGeometry {
     pub transform: Matrix,
+    pub encoded_transform: Matrix,
     pub crop_bounds: Rect,
     pub rotation: u16,
 }
@@ -1321,6 +1322,14 @@ pub struct Resources {
     pub shadings: ScopedResourceMap,
 }
 
+@derive(Copy)
+pub struct EncodedImageOccurrence {
+    pub page: u32,
+    pub reference: ObjectRef,
+    pub transform: Matrix,
+    pub valid_transform: bool,
+}
+
 pub enum CachedXObjectKind {
     Image,
     /// (matrix, resources, bbox)
@@ -1390,6 +1399,9 @@ pub struct Extraction {
     pub run_overflow: bool,
     pub non_text_paint_bounds: Vec<NonTextPaint>,
     pub page_has_unexamined_image: bool,
+    pub encoded_image_occurrences: Vec<EncodedImageOccurrence>,
+    pub encoded_image_unsupported_pages: Vec<u32>,
+    pub encoded_image_pages: Vec<(u32, str)>,
     pub issues: Vec<ExtractionIssue>,
     /// BTreeSet<PageId> in Rust; sorted Vec here (insertion keeps sort).
     pub glyph_name_identity_pages: Vec<u32>,
@@ -1440,6 +1452,7 @@ pub struct TextExtractionOutcome {
     pub document: GlyphDocument,
     pub issues: Vec<ExtractionIssue>,
     pub glyph_name_identity_pages: Vec<u32>,
+    pub encoded_image_pages: Vec<(u32, str)>,
 }
 
 fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extraction {
@@ -1460,6 +1473,9 @@ fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extr
         run_overflow: false,
         non_text_paint_bounds: [],
         page_has_unexamined_image: false,
+        encoded_image_occurrences: [],
+        encoded_image_unsupported_pages: [],
+        encoded_image_pages: [],
         issues: [],
         glyph_name_identity_pages: [],
         unsupported_clip_reported: [],
@@ -1657,6 +1673,7 @@ fn text_extraction_outcome_new(move document: GlyphDocument, move issues: Vec<Ex
         document: document,
         issues: issues,
         glyph_name_identity_pages: [],
+        encoded_image_pages: [],
     }
 }
 
@@ -2253,6 +2270,7 @@ fn extraction_apply_operation(
 ) fails { PdfError } {
     let operator = operation.operator.view_of()
     if op_eq(operator, "BI") {
+        extraction_mark_encoded_image_unsupported(mut ext, page)
         extraction_note_unexamined_image(mut ext, page_geometry, state)?
         let bounds = paintbounds_image_paint_bounds(page_geometry, state)
         if bounds.is_none() {
@@ -2581,6 +2599,8 @@ fn extraction_apply_operation(
         let marked_start = ext.marked_content.len()
         let issue_start = ext.issues.len()
         let paint_start = ext.non_text_paint_bounds.len()
+        let encoded_occurrence_start = ext.encoded_image_occurrences.len()
+        let encoded_unsupported_start = ext.encoded_image_unsupported_pages.len()
         let saved_render_order = ext.render_order
         let result = extraction_invoke_xobject(mut ext, name, operation, stream, page, page_geometry, resources, state, form_depth)
         match result {
@@ -2624,6 +2644,8 @@ fn extraction_apply_operation(
                 ext.issues.truncate(issue_start)
                 ext.render_order = saved_render_order
                 ext.non_text_paint_bounds.truncate(paint_start)
+                ext.encoded_image_occurrences.truncate(encoded_occurrence_start)
+                ext.encoded_image_unsupported_pages.truncate(encoded_unsupported_start)
                 extraction_start_text_run(mut ext, mut state)
                 extraction_record_non_text_paint(mut ext, page, stream, operation, failure.bounds, NonTextPaintKind.Opaque, .None, .None)
                 let paint_index: Option<u64> = .None
@@ -2911,6 +2933,428 @@ fn extraction_image_paint_data_identity(ext: Extraction, reference: ObjectRef) -
     }
     identityhasher_bytes(mut hasher, data)
     .Some(identityhasher_finish_bytes(move hasher).to_vec())
+}
+
+
+const MAX_ENCODED_DEPTH: u64 = 8
+const MAX_ENCODED_NODES: u64 = 4096
+const MAX_ENCODED_BYTES: u64 = 268435456
+
+struct EncodedHashState {
+    bytes: u64,
+    nodes: u64,
+    image_memo: std.Map<u64, str>,
+    generic_memo: std.Map<u64, str>,
+}
+
+fn encodedhashstate_new() -> EncodedHashState {
+    EncodedHashState { bytes: 0, nodes: 0, image_memo: std.Map.new(), generic_memo: std.Map.new() }
+}
+
+fn encoded_object_key(reference: ObjectRef) -> u64 {
+    reference.object_number.to_u64() * 65536 + reference.generation.to_u64()
+}
+
+fn encoded_be_u64(value: u64) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < 8 {
+        let shift = (7 - i) * 8
+        out.push(((value / pow2_u64(shift)) % 256).to_u8())
+        i += 1
+    }
+    out
+}
+
+fn encoded_hasher_u64be(mut hasher: IdentityHasher, value: u64) {
+    identityhasher_raw(mut hasher, encoded_be_u64(value))
+}
+
+fn encoded_hasher_u32be(mut hasher: IdentityHasher, value: u32) {
+    identityhasher_raw(mut hasher, encoded_be_u64(value.to_u64())[4..8])
+}
+
+fn encoded_hasher_f64be(mut hasher: IdentityHasher, value: f64) {
+    let bits = if value == 0.0 { std.f64.to_bits(0.0) } else { std.f64.to_bits(value) }
+    encoded_hasher_u64be(mut hasher, bits)
+}
+
+fn encodedhashstate_spend_node(mut state: EncodedHashState) -> bool {
+    if state.nodes >= MAX_ENCODED_NODES {
+        return false
+    }
+    state.nodes += 1
+    true
+}
+
+fn encodedhashstate_account_bytes(mut state: EncodedHashState, bytes: u64) -> bool {
+    let total = std.u64.saturating_add(state.bytes, bytes)
+    if total > MAX_ENCODED_BYTES {
+        return false
+    }
+    state.bytes = total
+    true
+}
+
+fn encoded_memo_get(memo: std.Map<u64, str>, key: u64) -> Option<str> {
+    match try { memo.get(key)? } {
+        .Ok(value) => .Some(value.clone()),
+        .Err(_) => .None,
+    }
+}
+
+fn encoded_hash_object(
+    pdf: ParsedPdfDoc,
+    object: PdfObj,
+    mut hasher: IdentityHasher,
+    depth: u64,
+    mut state: EncodedHashState,
+) -> bool {
+    if depth > MAX_ENCODED_DEPTH || !encodedhashstate_spend_node(mut state) {
+        return false
+    }
+    match object.clone() {
+        PdfObj.Null => identityhasher_raw(mut hasher, std.bytes.of_str("null")),
+        PdfObj.Boolean(value) => {
+            identityhasher_raw(mut hasher, [98, if value { 1u8 } else { 0u8 }])
+        },
+        PdfObj.Integer(value) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("number"))
+            encoded_hasher_f64be(mut hasher, value.to_f64())
+        },
+        PdfObj.Real(value) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("number"))
+            encoded_hasher_f64be(mut hasher, value)
+        },
+        PdfObj.String(value) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("string"))
+            encoded_hasher_u64be(mut hasher, value.len())
+            identityhasher_raw(mut hasher, value)
+        },
+        PdfObj.Name(value) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("name"))
+            encoded_hasher_u64be(mut hasher, value.len())
+            identityhasher_raw(mut hasher, value)
+        },
+        PdfObj.Array(values) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("array"))
+            encoded_hasher_u64be(mut hasher, values.len())
+            for value in values {
+                if !encoded_hash_object(pdf, value, mut hasher, depth + 1, mut state) {
+                    return false
+                }
+            }
+        },
+        PdfObj.Dictionary(dictionary) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("dict"))
+            encoded_hasher_u64be(mut hasher, dictionary.pairs.len())
+            for pair in dictionary.pairs {
+                identityhasher_raw(mut hasher, pair.0)
+                identityhasher_raw(mut hasher, [1u8])
+                if !encoded_hash_object(pdf, pair.1, mut hasher, depth + 1, mut state) {
+                    return false
+                }
+            }
+        },
+        PdfObj.Stream(dictionary, data, _) => {
+            identityhasher_raw(mut hasher, std.bytes.of_str("stream"))
+            let identity = encoded_generic_stream_identity(pdf, .None, dictionary, data, depth + 1, mut state) ?? return false
+            identityhasher_raw(mut hasher, std.bytes.of_str(identity))
+        },
+        PdfObj.Reference(object_number, generation) => {
+            let reference = ObjectRef { object_number, generation }
+            let resolved = try { backend_resolve(pdf, reference)? }
+            match resolved {
+                .Ok(value) => return encoded_hash_object(pdf, value, mut hasher, depth + 1, mut state),
+                .Err(_) => return false,
+            }
+        },
+    }
+    true
+}
+
+fn encoded_generic_stream_identity(
+    pdf: ParsedPdfDoc,
+    memo_key: Option<u64>,
+    dictionary: PdfDictPairs,
+    data: [u8],
+    depth: u64,
+    mut state: EncodedHashState,
+) -> Option<str> {
+    if depth > MAX_ENCODED_DEPTH {
+        return .None
+    }
+    if memo_key is .Some(key) {
+        if encoded_memo_get(state.generic_memo, key) is .Some(hash) {
+            return .Some(hash)
+        }
+    }
+    let hasher = identityhasher_new()
+    identityhasher_raw(mut hasher, [103, 101, 110, 101, 114, 105, 99, 45, 115, 116, 114, 101, 97, 109, 0])
+    encoded_hasher_u64be(mut hasher, dictionary.pairs.len())
+    for pair in dictionary.pairs {
+        identityhasher_raw(mut hasher, pair.0)
+        identityhasher_raw(mut hasher, [1u8])
+        if !encoded_hash_object(pdf, pair.1, mut hasher, depth + 1, mut state) {
+            return .None
+        }
+    }
+    if !encodedhashstate_account_bytes(mut state, data.len()) {
+        return .None
+    }
+    identityhasher_raw(mut hasher, [114, 97, 119, 0])
+    identityhasher_raw(mut hasher, data)
+    let hash = identityhasher_finish_hex(move hasher)
+    if memo_key is .Some(key) {
+        let _ = state.generic_memo.insert(key, hash.clone())
+    }
+    .Some(hash)
+}
+
+fn encoded_hash_image_dict(
+    pdf: ParsedPdfDoc,
+    dictionary: PdfDictPairs,
+    mut hasher: IdentityHasher,
+    depth: u64,
+    mut state: EncodedHashState,
+) -> bool {
+    if depth > MAX_ENCODED_DEPTH || !encodedhashstate_spend_node(mut state) {
+        return false
+    }
+    let keys: Vec<Vec<u8>> = [
+        std.bytes.of_str("Width"),
+        std.bytes.of_str("Height"),
+        std.bytes.of_str("ColorSpace"),
+        std.bytes.of_str("CS"),
+        std.bytes.of_str("BitsPerComponent"),
+        std.bytes.of_str("BPC"),
+        std.bytes.of_str("Filter"),
+        std.bytes.of_str("F"),
+        std.bytes.of_str("DecodeParms"),
+        std.bytes.of_str("DP"),
+        std.bytes.of_str("Decode"),
+        std.bytes.of_str("ImageMask"),
+    ]
+    for key in keys {
+        identityhasher_raw(mut hasher, key)
+        identityhasher_raw(mut hasher, [0u8])
+        match dict_get(dictionary, key) {
+            .Some(value) => {
+                identityhasher_raw(mut hasher, [1u8])
+                if !encoded_hash_object(pdf, value, mut hasher, depth + 1, mut state) {
+                    return false
+                }
+            },
+            .None => identityhasher_raw(mut hasher, [0u8]),
+        }
+    }
+    let mask_keys: Vec<Vec<u8>> = [std.bytes.of_str("SMask"), std.bytes.of_str("Mask")]
+    for key in mask_keys {
+        identityhasher_raw(mut hasher, key)
+        identityhasher_raw(mut hasher, [0u8])
+        match dict_get(dictionary, key) {
+            .Some(value) => {
+                let stream_hash: Option<str> = .None
+                let stream_reference: Option<ObjectRef> = .None
+                match value.clone() {
+                    PdfObj.Reference(object_number, generation) => {
+                        stream_reference = .Some(ObjectRef { object_number, generation })
+                    },
+                    _ => {},
+                }
+                if stream_reference is .Some(reference) {
+                    let resolved = try { backend_resolve(pdf, reference)? }
+                    match resolved {
+                        .Ok(PdfObj.Stream(mask_dict, mask_data, _)) => {
+                            let key = encoded_object_key(reference)
+                            stream_hash = encoded_image_stream_identity(pdf, .Some(key), mask_dict, mask_data, depth + 1, mut state)
+                        },
+                        _ => {},
+                    }
+                } else {
+                    match value.clone() {
+                        PdfObj.Stream(mask_dict, mask_data, _) => {
+                            stream_hash = encoded_image_stream_identity(pdf, .None, mask_dict, mask_data, depth + 1, mut state)
+                        },
+                        _ => {},
+                    }
+                }
+                if stream_hash is .Some(hash) {
+                    identityhasher_raw(mut hasher, [2u8])
+                    identityhasher_raw(mut hasher, std.bytes.of_str(hash))
+                } else {
+                    identityhasher_raw(mut hasher, [1u8])
+                    if !encoded_hash_object(pdf, value, mut hasher, depth + 1, mut state) {
+                        return false
+                    }
+                }
+            },
+            .None => identityhasher_raw(mut hasher, [0u8]),
+        }
+    }
+    true
+}
+
+fn encoded_image_stream_identity(
+    pdf: ParsedPdfDoc,
+    memo_key: Option<u64>,
+    dictionary: PdfDictPairs,
+    data: [u8],
+    depth: u64,
+    mut state: EncodedHashState,
+) -> Option<str> {
+    if depth > MAX_ENCODED_DEPTH {
+        return .None
+    }
+    if memo_key is .Some(key) {
+        if encoded_memo_get(state.image_memo, key) is .Some(hash) {
+            return .Some(hash)
+        }
+    }
+    let hasher = identityhasher_new()
+    identityhasher_raw(mut hasher, [105, 109, 97, 103, 101, 45, 115, 116, 114, 101, 97, 109, 0])
+    if !encoded_hash_image_dict(pdf, dictionary, mut hasher, depth + 1, mut state) {
+        return .None
+    }
+    if !encodedhashstate_account_bytes(mut state, data.len()) {
+        return .None
+    }
+    identityhasher_raw(mut hasher, [114, 97, 119, 0])
+    identityhasher_raw(mut hasher, data)
+    let hash = identityhasher_finish_hex(move hasher)
+    if memo_key is .Some(key) {
+        let _ = state.image_memo.insert(key, hash.clone())
+    }
+    .Some(hash)
+}
+
+fn extraction_encoded_base_transform(page_geometry: PageGeometry, state: InterpreterState) -> Option<Matrix> {
+    let result = try { matrix_concatenate(page_geometry.encoded_transform, state.graphics.ctm)? }
+    match result {
+        .Ok(matrix) => {
+            if matrix_is_finite(matrix) { .Some(matrix) } else { .None }
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn extraction_record_encoded_image(mut ext: Extraction, page: u32, reference: ObjectRef, page_geometry: PageGeometry, state: InterpreterState) {
+    let transform = extraction_encoded_base_transform(page_geometry, state)
+    ext.encoded_image_occurrences.push(EncodedImageOccurrence {
+        page,
+        reference,
+        transform: if transform is .Some(matrix) { matrix } else { matrix_identity() },
+        valid_transform: transform.is_some(),
+    })
+}
+
+fn extraction_mark_encoded_image_unsupported(mut ext: Extraction, page: u32) {
+    if !ext.encoded_image_unsupported_pages.contains(page) {
+        ext.encoded_image_unsupported_pages.push(page)
+    }
+}
+
+fn extraction_encoded_dimension(ext: Extraction, dictionary: PdfDictPairs, key: [u8]) -> Option<u32> {
+    let value = dict_get(dictionary, key) ?? return .None
+    let result = try { extraction_integer_value(ext, value)? }
+    match result {
+        .Ok(number) => {
+            if number <= 0 || number > 4294967295 {
+                .None
+            } else {
+                .Some(number.to_u32())
+            }
+        },
+        .Err(_) => .None,
+    }
+}
+
+fn extraction_encoded_image_mask(ext: Extraction, dictionary: PdfDictPairs) -> bool {
+    match dict_get(dictionary, std.bytes.of_str("ImageMask")) {
+        .Some(value) => {
+            let result = try { extraction_resolve_value(ext, value)? }
+            match result {
+                .Ok(PdfObj.Boolean(flag)) => flag,
+                _ => false,
+            }
+        },
+        .None => false,
+    }
+}
+
+fn extraction_finish_encoded_image_page(ext: Extraction, page: u32) -> Option<str> {
+    if ext.encoded_image_unsupported_pages.contains(page) {
+        return .None
+    }
+    let occurrences: Vec<EncodedImageOccurrence> = []
+    for occurrence in ext.encoded_image_occurrences {
+        if occurrence.page == page {
+            occurrences.push(occurrence)
+        }
+    }
+    if occurrences.len() == 0 {
+        return .None
+    }
+    let state = encodedhashstate_new()
+    let hasher = identityhasher_new()
+    identityhasher_raw(mut hasher, [102, 108, 111, 119, 45, 105, 109, 97, 103, 101, 45, 101, 110, 99, 111, 100, 101, 100, 45, 112, 97, 103, 101, 45, 118, 49, 0])
+    let occurrence_index: u32 = 0
+    for occurrence in occurrences {
+        if !occurrence.valid_transform {
+            return .None
+        }
+        let raw_result = try { backend_raw_stream(ext.pdf, occurrence.reference)? }
+        if raw_result is .Err(_) {
+            return .None
+        }
+        let raw = match raw_result {
+            .Ok(pair) => pair,
+            .Err(_) => return .None,
+        }
+        let dictionary = raw.0
+        let data = raw.1
+        let width = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Width")) ?? return .None
+        let height = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Height")) ?? return .None
+        if extraction_encoded_image_mask(ext, dictionary) {
+            return .None
+        }
+        let normalizer_result = try {
+            matrix_new(1.0 / width.to_f64(), 0.0, 0.0, 0.0 - (1.0 / height.to_f64()), 0.0, 1.0)?
+        }
+        if normalizer_result is .Err(_) {
+            return .None
+        }
+        let normalizer = match normalizer_result {
+            .Ok(matrix) => matrix,
+            .Err(_) => return .None,
+        }
+        let transform_result = try { matrix_concatenate(occurrence.transform, normalizer)? }
+        if transform_result is .Err(_) {
+            return .None
+        }
+        let transform = match transform_result {
+            .Ok(matrix) => matrix,
+            .Err(_) => return .None,
+        }
+        if !matrix_is_finite(transform) {
+            return .None
+        }
+        let memo_key = encoded_object_key(occurrence.reference)
+        let identity = encoded_image_stream_identity(ext.pdf, .Some(memo_key), dictionary, data, 0, mut state) ?? return .None
+        identityhasher_raw(mut hasher, [105, 109, 97, 103, 101, 0])
+        encoded_hasher_u32be(mut hasher, occurrence_index)
+        encoded_hasher_f64be(mut hasher, transform.a)
+        encoded_hasher_f64be(mut hasher, transform.b)
+        encoded_hasher_f64be(mut hasher, transform.c)
+        encoded_hasher_f64be(mut hasher, transform.d)
+        encoded_hasher_f64be(mut hasher, transform.e)
+        encoded_hasher_f64be(mut hasher, transform.f)
+        encoded_hasher_u32be(mut hasher, width)
+        encoded_hasher_u32be(mut hasher, height)
+        identityhasher_raw(mut hasher, std.bytes.of_str(identity))
+        occurrence_index += 1
+    }
+    .Some(identityhasher_finish_hex(move hasher))
 }
 
 /// shading_paint_data_identity (lines 2017-2030).
@@ -4115,6 +4559,7 @@ fn extraction_invoke_xobject(
     }
     match xobject.kind {
         CachedXObjectKind.Image => {
+            extraction_record_encoded_image(mut ext, page, xobject.reference, page_geometry, state)
             // note_unexamined_image propagates errors into the failure channel.
             let note_result = try {
                 extraction_note_unexamined_image(mut ext, page_geometry, state)?
@@ -4851,8 +5296,31 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
         canonical_width = height
         canonical_height = width
     }
+    let render_width = width
+    let render_height = height
+    if normalized == 90 || normalized == 270 {
+        render_width = height
+        render_height = width
+    }
+    let rotate_cw = matrix_new(0.0, 1.0, 0.0 - 1.0, 0.0, 0.0, 0.0)?
+    let rotate_ccw = matrix_new(0.0, 0.0 - 1.0, 1.0, 0.0, 0.0, 0.0)?
+    let horizontal_t = matrix_concatenate(rotate_cw, matrix_new(1.0, 0.0, 0.0, 1.0, 0.0, 0.0 - render_width)?)?
+    let flipped_horizontal_t = matrix_concatenate(matrix_new(1.0, 0.0, 0.0, 1.0, 0.0, render_height)?, rotate_ccw)?
+    let encoded_rotation = if normalized == 90 {
+        horizontal_t
+    } else if normalized == 180 {
+        matrix_concatenate(matrix_new(0.0 - 1.0, 0.0, 0.0, 0.0 - 1.0, 0.0, 0.0)?, matrix_new(1.0, 0.0, 0.0, 1.0, 0.0 - render_width, 0.0 - render_height)?)?
+    } else if normalized == 270 {
+        flipped_horizontal_t
+    } else {
+        matrix_identity()
+    }
+    let encoded_inversion = matrix_new(1.0, 0.0, 0.0, 0.0 - 1.0, 0.0, height)?
+    let encoded_crop = matrix_new(1.0, 0.0, 0.0, 1.0, 0.0 - min_x, 0.0 - min_y)?
+    let encoded_transform = matrix_concatenate(matrix_concatenate(encoded_rotation, encoded_inversion)?, encoded_crop)?
     PageGeometry {
         transform: transform,
+        encoded_transform: encoded_transform,
         crop_bounds: Rect {
             min: Vec2 { x: 0.0, y: 0.0 },
             max: Vec2 { x: canonical_width, y: canonical_height },
@@ -5087,6 +5555,9 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
     let snapshot = backend_page_snapshot(mut ext.pdf, page)?
     let dictionary = snapshot.0
     let page_geometry = extraction_page_geometry(ext, dictionary)?
+    if dict_get(dictionary, std.bytes.of_str("Annots")).is_some() {
+        extraction_mark_encoded_image_unsupported(mut ext, page_id)
+    }
     let resources = extraction_page_resources(mut ext, snapshot.1, page)?
     let contents = dict_get(dictionary, std.bytes.of_str("Contents"))
     let streams = extraction_content_streams(mut ext, contents)?
@@ -5125,6 +5596,9 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
             gi = gi + 1
         }
         if !any_visible {
+            if extraction_finish_encoded_image_page(ext, page_id) is .Some(hash) {
+                ext.encoded_image_pages.push((page_id, hash))
+            }
             let scope = IssueScope.Page(page_id)
             if ext.glyphs.len() != glyph_start {
                 scope = IssueScope.PageGlyphGap(page_id, glyph_start, .None)
@@ -5201,6 +5675,9 @@ pub fn extraction_extract_outcome_inner(
         let vector_line_start = ext.vector_lines.len()
         let marked_start = ext.marked_content.len()
         let issue_start = ext.issues.len()
+        let encoded_occurrence_start = ext.encoded_image_occurrences.len()
+        let encoded_unsupported_start = ext.encoded_image_unsupported_pages.len()
+        let encoded_page_start = ext.encoded_image_pages.len()
         let page_result = try { extraction_extract_page(mut ext, page, page_id)? }
         match page_result {
             .Err(error) => {
@@ -5212,6 +5689,9 @@ pub fn extraction_extract_outcome_inner(
                 ext.displacements.truncate(glyph_start)
                 ext.issues.truncate(issue_start)
                 ext.active_forms = []
+                ext.encoded_image_occurrences.truncate(encoded_occurrence_start)
+                ext.encoded_image_unsupported_pages.truncate(encoded_unsupported_start)
+                ext.encoded_image_pages.truncate(encoded_page_start)
                 issues.push(issue)
             },
             .Ok(()) => {},
@@ -5233,6 +5713,7 @@ pub fn extraction_extract_outcome_inner(
     }
     let outcome = text_extraction_outcome_new(move document, move issues)?
     outcome.glyph_name_identity_pages = ext.glyph_name_identity_pages
+    outcome.encoded_image_pages = ext.encoded_image_pages
     outcome
 }
 
@@ -5312,6 +5793,7 @@ const TEST_F64_EPSILON: f64 = 0.000000000000000222044604925031308084726333618164
 priv fn test_geometry() -> PageGeometry {
     PageGeometry {
         transform: matrix_identity(),
+        encoded_transform: matrix_identity(),
         crop_bounds: Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 500.0, y: 500.0 } },
         rotation: 0,
     }
@@ -5587,7 +6069,7 @@ test "paint_identity is stable, kind-sensitive, and payload-gated" {
         .None => assert false,
     }
     // Rotation participates in the page identity.
-    let rotated_geometry = PageGeometry { transform: geometry.transform, crop_bounds: geometry.crop_bounds, rotation: 90 }
+    let rotated_geometry = PageGeometry { transform: geometry.transform, encoded_transform: geometry.encoded_transform, crop_bounds: geometry.crop_bounds, rotation: 90 }
     let d = paint_identity(NonTextPaintKind.Path, rotated_geometry, op, .None, .Some(payload.clone()))
     match a {
         .Some(av) => {
@@ -6089,4 +6571,24 @@ test "extraction_issue kinds map from error categories" {
     // Blank descriptions are rejected.
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "")? } is .Err(_)
     assert try { extraction_issue_new(IssueKind.Unresolved, IssueScope.Document, "   ")? } is .Err(_)
+}
+
+test "encoded image transform uses render coordinate inversion" {
+    let geometry = PageGeometry {
+        transform: matrix_identity(),
+        encoded_transform: matrix_new(1.0, 0.0, 0.0, 0.0 - 1.0, 0.0, 792.0) ?? matrix_identity(),
+        crop_bounds: Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 612.0, y: 792.0 } },
+        rotation: 0,
+    }
+    let state = interpreterstate_default()
+    state.graphics.ctm = matrix_new(612.0, 0.0, 0.0, 792.0, 0.0 - 0.000012, 0.000067) ?? matrix_identity()
+    let base = extraction_encoded_base_transform(geometry, state) ?? matrix_identity()
+    let normalizer = matrix_new(1.0 / 1275.0, 0.0, 0.0, 0.0 - (1.0 / 1650.0), 0.0, 1.0) ?? matrix_identity()
+    let transform = matrix_concatenate(base, normalizer) ?? matrix_identity()
+    assert std.f64.to_bits(transform.a) == 4602318531202457272
+    assert std.f64.to_bits(transform.b) == 0
+    assert std.f64.to_bits(transform.c) == 0
+    assert std.f64.to_bits(transform.d) == 4602318531202457272
+    assert std.f64.to_bits(transform.e) == 13756573212086428756
+    assert std.f64.to_bits(transform.f) == 13767944188651896832
 }
