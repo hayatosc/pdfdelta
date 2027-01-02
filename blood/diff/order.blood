@@ -2171,7 +2171,7 @@ fn assemble_stream_owned(move candidates: OrderCandidates, pages: [PageOrderEvid
         let source_buckets: Vec<Vec<Vec<u64>>> = []
         for band_index in 0..evidence.bands.len() {
             token_buckets.push(Vec.with_capacity(band_counts[band_index]))
-            source_buckets.push(Vec.with_capacity(band_counts[band_index]))
+            source_buckets.push(if has_sources { Vec.with_capacity(band_counts[band_index]) } else { [] })
         }
         if stream_is_layout {
             if any_band_order(evidence.bands, OrderKind.Layout) || any_band_order(evidence.bands, OrderKind.Stream) {
@@ -2191,13 +2191,9 @@ fn assemble_stream_owned(move candidates: OrderCandidates, pages: [PageOrderEvid
         finish_band_buckets(mut token_buckets)
         for band_index in 0..evidence.bands.len() {
             let band_tokens = std.mem.take(mut token_buckets[band_index])
-            for token in move band_tokens {
-                chosen.push(token)
-            }
+            chosen.append_move(move band_tokens)
             let band_sources = std.mem.take(mut source_buckets[band_index])
-            for source in move band_sources {
-                chosen_sources.push(source)
-            }
+            chosen_sources.append_move(move band_sources)
         }
     }
     TokenStream {

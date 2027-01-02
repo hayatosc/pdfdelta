@@ -1325,6 +1325,170 @@ priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str,
     ))
 }
 
+
+@derive(Copy)
+struct CanonicalScanCursor {
+    byte_pos: u64,
+    scalar_index: u64,
+    unmapped_index: u64,
+    source_index: u64,
+    token_index: u64,
+}
+
+@derive(Copy)
+struct CanonicalScanEvent {
+    unmapped: bool,
+    scalar: u32,
+    unmapped_ordinal: u64,
+    index: u64,
+}
+
+fn canonical_scan_cursor_new() -> CanonicalScanCursor {
+    CanonicalScanCursor {
+        byte_pos: 0,
+        scalar_index: 0,
+        unmapped_index: 0,
+        source_index: 0,
+        token_index: 0,
+    }
+}
+
+fn utf8_scalar_at(text: str, at: u64) -> (u32, u64) {
+    let b0 = std.text.byte(text, at).to_u32()
+    if b0 < 0x80 {
+        return (b0, 1)
+    }
+    let b1 = std.text.byte(text, at + 1).to_u32()
+    if b0 < 0xe0 {
+        return (((b0 & 0x1f) << 6) | (b1 & 0x3f), 2)
+    }
+    let b2 = std.text.byte(text, at + 2).to_u32()
+    if b0 < 0xf0 {
+        return (((b0 & 0x0f) << 12) | ((b1 & 0x3f) << 6) | (b2 & 0x3f), 3)
+    }
+    let b3 = std.text.byte(text, at + 3).to_u32()
+    (((b0 & 0x07) << 18) | ((b1 & 0x3f) << 12) | ((b2 & 0x3f) << 6) | (b3 & 0x3f), 4)
+}
+
+fn canonical_scan_next(m: pdfdelta.MappedText, mut cursor: CanonicalScanCursor) -> Option<CanonicalScanEvent> {
+    if cursor.unmapped_index < m.unmapped.len() && m.unmapped[cursor.unmapped_index].scalar_index == cursor.scalar_index {
+        let event = CanonicalScanEvent {
+            unmapped: true,
+            scalar: 0,
+            unmapped_ordinal: cursor.unmapped_index,
+            index: cursor.token_index,
+        }
+        cursor.unmapped_index += 1
+        cursor.token_index += 1
+        return .Some(event)
+    }
+    if cursor.byte_pos < m.text.len() {
+        let scalar_index = cursor.scalar_index
+        while cursor.source_index < m.source_map.len() && m.source_map[cursor.source_index].output_range.end <= scalar_index {
+            cursor.source_index += 1
+        }
+        let decoded = utf8_scalar_at(m.text, cursor.byte_pos)
+        let event = CanonicalScanEvent {
+            unmapped: false,
+            scalar: decoded.0,
+            unmapped_ordinal: 0,
+            index: cursor.token_index,
+        }
+        cursor.byte_pos += decoded.1
+        cursor.scalar_index += 1
+        cursor.token_index += 1
+        return .Some(event)
+    }
+    if cursor.unmapped_index < m.unmapped.len() {
+        let event = CanonicalScanEvent {
+            unmapped: true,
+            scalar: 0,
+            unmapped_ordinal: cursor.unmapped_index,
+            index: cursor.token_index,
+        }
+        cursor.unmapped_index += 1
+        cursor.token_index += 1
+        return .Some(event)
+    }
+    .None
+}
+
+fn canonical_scan_source(m: pdfdelta.MappedText, cursor: CanonicalScanCursor, scalar_index: u64) -> pdfdelta.TextSource {
+    let source = text_source_empty()
+    if cursor.source_index < m.source_map.len() {
+        let entry = m.source_map[cursor.source_index]
+        if entry.output_range.start <= scalar_index && scalar_index < entry.output_range.end {
+            source = clone_text_source(entry.source)
+        }
+    }
+    source
+}
+
+fn canonical_token_classes(m: pdfdelta.MappedText) -> Vec<u8> {
+    let cursor = canonical_scan_cursor_new()
+    let classes: Vec<u8> = []
+    loop {
+        match canonical_scan_next(m, mut cursor) {
+            .Some(event) => {
+                if event.unmapped {
+                    classes.push(3)
+                } else if scalar_is_whitespace(event.scalar) {
+                    classes.push(0)
+                } else if scalar_is_alphanumeric(event.scalar) && !is_cjk_scalar(event.scalar) {
+                    classes.push(1)
+                } else {
+                    classes.push(2)
+                }
+            },
+            .None => break,
+        }
+    }
+    classes
+}
+
+fn break_flags_classes(
+    classes: [u8],
+    offsets: Option<Vec<u64>>,
+) -> Vec<bool> {
+    let flags = Vec.filled(classes.len(), false)
+    if offsets is .Some(list) {
+        for offset in list {
+            let index = if offset < classes.len() { offset } else { classes.len() }
+            while index > 0 {
+                index -= 1
+                if classes[index] != 0 {
+                    flags[index] = true
+                    break
+                }
+            }
+        }
+    }
+    flags
+}
+
+fn count_block_output_classes(classes: [u8]) -> u64 {
+    let count: u64 = 0
+    let index: u64 = 0
+    while index < classes.len() {
+        if classes[index] == 3 {
+            count += 1
+            index += 1
+        } else if classes[index] == 0 {
+            index += 1
+        } else {
+            count += 1
+            let is_word = classes[index] == 1
+            index += 1
+            if is_word {
+                while index < classes.len() && classes[index] == 1 {
+                    index += 1
+                }
+            }
+        }
+    }
+    count
+}
+
 /// `block_tokens`: builds the tokens of one normalized block.
 priv fn block_tokens(
     block_index: u64,
@@ -1333,104 +1497,114 @@ priv fn block_tokens(
     items: [Glyph],
     retain_sources: bool,
 ) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>) fails { pdfdelta.PdfError } {
-    let tokens = comparable_tokens_with_sources(block.text.canonical)?
-    let break_after = break_flags_option(tokens, block.text.line_breaks)
-    let page_break_after = break_flags_option(tokens, block.text.page_breaks)
+    let counts = validated_token_counts(block.text.canonical)?
+    validate_source_map(block.text.canonical, counts.0)?
+    let classes = canonical_token_classes(block.text.canonical)
+    if classes.len() != counts.1 {
+        fail pdfdelta.PdfError.UnresolvedContent
+    }
+    let break_after = break_flags_classes(classes, block.text.line_breaks)
+    let page_break_after = break_flags_classes(classes, block.text.page_breaks)
     let fallback_page: u32 = if block.text.pages.len() > 0 { block.text.pages[0] } else { 0 }
-    let output_count = count_block_output_tokens(std.Vec.view_of(tokens))
+    let output_count = count_block_output_classes(classes)
     let out: Vec<pdfdelta.Token> = Vec.with_capacity(output_count)
     let out_sources: Vec<Vec<u64>> = if retain_sources { Vec.with_capacity(output_count) } else { [] }
-    let index: u64 = 0
-    while index < tokens.len() {
-        match tokens[index].0 {
-            .Unmapped { font_hash, glyph_id } => {
-                let source = tokens[index].1
-                if retain_sources {
-                    let glyph_sources: Vec<u64> = []
-                    collect_source_glyphs(source, mut glyph_sources)
-                    out_sources.push(glyph_sources)
-                }
-                out.push(pdfdelta.Token {
-                    text: unmapped_token_text(font_hash, glyph_id),
-                    page: source_page(source, glyphs, items) ?? fallback_page,
-                    bounds: source_bounds(source, glyphs, items),
-                    block: block_index,
-                    uncertain: true,
-                    line_break_after: break_after[index],
-                    font_size: token_font_size(block.text.font_size_signatures, index, index + 1),
-                    raw: .None,
-                    position: source_position(source, glyphs, items),
-                    page_break_after: page_break_after[index],
-                    normalization: if index < block.normalization.len() { block.normalization[index] } else { 0 },
-                })
-                index += 1
-            },
-            .Scalar(scalar) => {
-                if scalar_is_whitespace(scalar) {
-                    index += 1
-                } else {
-                    let is_word = scalar_is_alphanumeric(scalar) && !is_cjk_scalar(scalar)
-                    let token_text: str = ""
-                    std.text.push_scalar(mut token_text, scalar)
-                    let page = source_page(tokens[index].1, glyphs, items)
-                    let bounds = source_bounds(tokens[index].1, glyphs, items)
-                    let line_break = break_after[index]
-                    let page_break = page_break_after[index]
-                    let normalization = if index < block.normalization.len() { block.normalization[index] } else { 0 }
-                    let token_start = index
-                    index += 1
-                    if is_word {
-                        let merging = true
-                        while merging && index < tokens.len() {
-                            match tokens[index].0 {
-                                .Scalar(next) => {
-                                    if !scalar_is_alphanumeric(next) || is_cjk_scalar(next) {
-                                        merging = false
-                                    } else {
-                                        std.text.push_scalar(mut token_text, next)
-                                        let found = source_page(tokens[index].1, glyphs, items)
-                                        if found is .Some(p) {
-                                            if page is .None {
-                                                page = .Some(p)
-                                            }
-                                        }
-                                        merge_bounds(mut bounds, source_bounds(tokens[index].1, glyphs, items))
-                                        line_break = line_break || break_after[index]
-                                        page_break = page_break || page_break_after[index]
-                                        normalization = normalization | (if index < block.normalization.len() { block.normalization[index] } else { 0 })
-                                        index += 1
-                                    }
-                                },
-                                .Unmapped { .. } => {
-                                    merging = false
-                                },
-                            }
-                        }
-                    }
-                    if retain_sources {
-                        let glyph_sources: Vec<u64> = []
-                        for j in token_start..index {
-                            collect_source_glyphs(tokens[j].1, mut glyph_sources)
-                        }
-                        out_sources.push(glyph_sources)
-                    }
-                    let final_page: u32 = if page is .Some(p) { p } else { fallback_page }
-                    out.push(pdfdelta.Token {
-                        text: token_text,
-                        page: final_page,
-                        bounds,
-                        block: block_index,
-                        uncertain: false,
-                        line_break_after: line_break,
-                        font_size: token_font_size(block.text.font_size_signatures, token_start, index),
-                        raw: token_raw_text(block.raw_tokens, token_start, index),
-                        position: indexed_position(block.text.position_signatures, token_start),
-                        page_break_after: page_break,
-                        normalization,
-                    })
-                }
-            },
+    let cursor = canonical_scan_cursor_new()
+    loop {
+        let scanned = canonical_scan_next(block.text.canonical, mut cursor)
+        if scanned is .None {
+            break
         }
+        let event = scanned ?? CanonicalScanEvent { unmapped: false, scalar: 0, unmapped_ordinal: 0, index: 0 }
+        if event.unmapped {
+            let unmapped = block.text.canonical.unmapped[event.unmapped_ordinal]
+            let source = clone_text_source(unmapped.source)
+            if retain_sources {
+                let glyph_sources: Vec<u64> = []
+                collect_source_glyphs(source, mut glyph_sources)
+                out_sources.push(glyph_sources)
+            }
+            out.push(pdfdelta.Token {
+                text: unmapped_token_text(unmapped.font_hash, unmapped.glyph_id),
+                page: source_page(source, glyphs, items) ?? fallback_page,
+                bounds: source_bounds(source, glyphs, items),
+                block: block_index,
+                uncertain: true,
+                line_break_after: break_after[event.index],
+                font_size: token_font_size(block.text.font_size_signatures, event.index, event.index + 1),
+                raw: .None,
+                position: source_position(source, glyphs, items),
+                page_break_after: page_break_after[event.index],
+                normalization: if event.index < block.normalization.len() { block.normalization[event.index] } else { 0 },
+            })
+            continue
+        }
+        let scalar = event.scalar
+        if scalar_is_whitespace(scalar) {
+            continue
+        }
+        let is_word = scalar_is_alphanumeric(scalar) && !is_cjk_scalar(scalar)
+        let token_text: str = ""
+        std.text.push_scalar(mut token_text, scalar)
+        let first_scalar_index = cursor.scalar_index - 1
+        let first_source = canonical_scan_source(block.text.canonical, cursor, first_scalar_index)
+        let page = source_page(first_source, glyphs, items)
+        let bounds = source_bounds(first_source, glyphs, items)
+        let line_break = break_after[event.index]
+        let page_break = page_break_after[event.index]
+        let normalization = if event.index < block.normalization.len() { block.normalization[event.index] } else { 0 }
+        let token_start = event.index
+        let index = event.index + 1
+        let merged_sources: Vec<u64> = []
+        if retain_sources {
+            collect_source_glyphs(first_source, mut merged_sources)
+        }
+        if is_word {
+            while cursor.token_index < classes.len() && classes[cursor.token_index] == 1 {
+                let next_scanned = canonical_scan_next(block.text.canonical, mut cursor)
+                if next_scanned is .None {
+                    break
+                }
+                let next_event = next_scanned ?? CanonicalScanEvent { unmapped: false, scalar: 0, unmapped_ordinal: 0, index: 0 }
+                if next_event.unmapped {
+                    fail pdfdelta.PdfError.UnresolvedContent
+                }
+                std.text.push_scalar(mut token_text, next_event.scalar)
+                let next_scalar_index = cursor.scalar_index - 1
+                let next_source = canonical_scan_source(block.text.canonical, cursor, next_scalar_index)
+                let found = source_page(next_source, glyphs, items)
+                if found is .Some(p) {
+                    if page is .None {
+                        page = .Some(p)
+                    }
+                }
+                merge_bounds(mut bounds, source_bounds(next_source, glyphs, items))
+                if retain_sources {
+                    collect_source_glyphs(next_source, mut merged_sources)
+                }
+                line_break = line_break || break_after[next_event.index]
+                page_break = page_break || page_break_after[next_event.index]
+                normalization = normalization | (if next_event.index < block.normalization.len() { block.normalization[next_event.index] } else { 0 })
+                index = next_event.index + 1
+            }
+        }
+        if retain_sources {
+            out_sources.push(merged_sources)
+        }
+        let final_page: u32 = if page is .Some(p) { p } else { fallback_page }
+        out.push(pdfdelta.Token {
+            text: token_text,
+            page: final_page,
+            bounds,
+            block: block_index,
+            uncertain: false,
+            line_break_after: line_break,
+            font_size: token_font_size(block.text.font_size_signatures, token_start, index),
+            raw: token_raw_text(block.raw_tokens, token_start, index),
+            position: indexed_position(block.text.position_signatures, token_start),
+            page_break_after: page_break,
+            normalization,
+        })
     }
     (out, out_sources)
 }
