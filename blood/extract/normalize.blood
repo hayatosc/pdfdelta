@@ -5884,31 +5884,29 @@ fn norm_expand_ligatures(move atoms: Vec<NormAtom>) -> Vec<NormAtom> {
     if !has_ligature {
         return move atoms
     }
-    let expanded: Vec<NormAtom> = []
-    for atom_view in atoms {
-        let atom = atom_view.clone()
-        match atom.value {
-            NormAtomValue.Scalar(scalar) => {
-                let replacement = norm_ligature_expansion(scalar)
-                if replacement.len() == 0 {
-                    expanded.push(NormAtom {
-                        value: NormAtomValue.Scalar(scalar),
-                        raw_range: atom.raw_range,
-                        source: atom.source,
-                        kinds: atom.kinds,
-                    })
-                } else {
-                    for rep in replacement {
-                        expanded.push(NormAtom {
-                            value: NormAtomValue.Scalar(rep),
-                            raw_range: atom.raw_range,
-                            source: atom.source.clone(),
-                            kinds: norm_kinds_insert(atom.kinds, NormalizationKind.LigatureExpansion),
-                        })
+    let expanded: Vec<NormAtom> = Vec.with_capacity(atoms.len())
+    for atom in move atoms {
+        if atom.value is NormAtomValue.Scalar(scalar) {
+            let replacement = norm_ligature_expansion(scalar)
+            if replacement.len() == 0 {
+                expanded.push(move atom)
+            } else {
+                for ri in 0..replacement.len() {
+                    let source = if ri + 1 == replacement.len() {
+                        std.mem.replace(mut atom.source, text_source_empty())
+                    } else {
+                        atom.source.clone()
                     }
+                    expanded.push(NormAtom {
+                        value: NormAtomValue.Scalar(replacement[ri]),
+                        raw_range: atom.raw_range,
+                        source,
+                        kinds: norm_kinds_insert(atom.kinds, NormalizationKind.LigatureExpansion),
+                    })
                 }
-            },
-            _ => expanded.push(atom.clone()),
+            }
+        } else {
+            expanded.push(move atom)
         }
     }
     expanded
@@ -6477,47 +6475,60 @@ fn norm_normalize_nfc(move atoms: Vec<NormAtom>) -> Vec<NormFinalPiece> {
         return pieces
     }
     let pieces: Vec<NormFinalPiece> = Vec.with_capacity(atoms.len())
-    let mapped_run: Vec<NormAtom> = []
-
-    for atom in move atoms {
-        if atom.value is NormAtomValue.Scalar(_) {
-            mapped_run.push(move atom)
+    let run_start: u64 = 0
+    let in_run = false
+    let index: u64 = 0
+    while index < atoms.len() {
+        if atoms[index].value is NormAtomValue.Scalar(_) {
+            if !in_run {
+                run_start = index
+                in_run = true
+            }
+            index += 1
             continue
         }
-        match atom.value.clone() {
-            NormAtomValue.Unmapped(unmapped) => {
-                norm_flush_nfc_run(mut mapped_run, mut pieces)
+        if in_run {
+            norm_flush_nfc_slice(mut atoms, run_start, index, mut pieces)
+            in_run = false
+        }
+        let atom_value = std.mem.replace(mut atoms[index].value, NormAtomValue.Deleted)
+        let atom_source = std.mem.replace(mut atoms[index].source, text_source_empty())
+        match atom_value {
+            NormAtomValue.Unmapped(unmapped_box) => {
+                let unmapped = Box.into_inner(move unmapped_box)
                 pieces.push(NormFinalPiece {
-                    value: NormFinalValue.FUnmapped(unmapped.view().font_hash.clone(), unmapped.view().glyph_id),
-                    raw_range: atom.raw_range,
-                    source: atom.source,
-                    kinds: atom.kinds,
+                    value: NormFinalValue.FUnmapped(unmapped.font_hash, unmapped.glyph_id),
+                    raw_range: atoms[index].raw_range,
+                    source: atom_source,
+                    kinds: atoms[index].kinds,
                 })
             },
             NormAtomValue.Deleted => {
-                norm_flush_nfc_run(mut mapped_run, mut pieces)
                 pieces.push(NormFinalPiece {
                     value: NormFinalValue.FDeleted,
-                    raw_range: atom.raw_range,
-                    source: atom.source,
-                    kinds: atom.kinds,
+                    raw_range: atoms[index].raw_range,
+                    source: atom_source,
+                    kinds: atoms[index].kinds,
                 })
             },
             NormAtomValue.Scalar(_) => {},
         }
+        index += 1
     }
-    norm_flush_nfc_run(mut mapped_run, mut pieces)
+    if in_run {
+        norm_flush_nfc_slice(mut atoms, run_start, atoms.len(), mut pieces)
+    }
     pieces
 }
 
-fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
-    if run.len() == 0 {
+fn norm_flush_nfc_slice(mut atoms: Vec<NormAtom>, start: u64, end: u64, mut pieces: Vec<NormFinalPiece>) {
+    if start == end {
         return
     }
 
     let all_ascii = true
-    for atom in run {
-        match atom.value {
+    for index in start..end {
+        match atoms[index].value {
             NormAtomValue.Scalar(s) => {
                 if s > 0x7f {
                     all_ascii = false
@@ -6529,22 +6540,22 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
         }
     }
     if all_ascii {
-        let index: u64 = 0
-        while index < run.len() {
-            let scalar = match run[index].value {
+        let index = start
+        while index < end {
+            let scalar = match atoms[index].value {
                 NormAtomValue.Scalar(s) => s,
                 _ => 0,
             }
-            let raw_range = run[index].raw_range
-            let kinds = run[index].kinds
-            let carriage_return = scalar == 0x0d && index + 1 < run.len() && run[index + 1].value is NormAtomValue.Scalar(0x0a)
+            let raw_range = atoms[index].raw_range
+            let kinds = atoms[index].kinds
+            let carriage_return = scalar == 0x0d && index + 1 < end && atoms[index + 1].value is NormAtomValue.Scalar(0x0a)
             if carriage_return {
-                let next_range = run[index + 1].raw_range
-                let next_kinds = run[index + 1].kinds
+                let next_range = atoms[index + 1].raw_range
+                let next_kinds = atoms[index + 1].kinds
                 pieces.push(NormFinalPiece {
                     value: NormFinalValue.FText(NormTextPiece.PieceStr("\r\n")),
                     raw_range: norm_union_range2(raw_range, next_range),
-                    source: text_source_combine([std.mem.replace(mut run[index].source, text_source_empty()), std.mem.replace(mut run[index + 1].source, text_source_empty())]),
+                    source: text_source_combine([std.mem.replace(mut atoms[index].source, text_source_empty()), std.mem.replace(mut atoms[index + 1].source, text_source_empty())]),
                     kinds: kinds | next_kinds,
                 })
                 index += 2
@@ -6552,21 +6563,18 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
                 pieces.push(NormFinalPiece {
                     value: NormFinalValue.FText(NormTextPiece.PieceChar(scalar)),
                     raw_range,
-                    source: std.mem.replace(mut run[index].source, text_source_empty()),
+                    source: std.mem.replace(mut atoms[index].source, text_source_empty()),
                     kinds,
                 })
                 index += 1
             }
         }
-        run.clear()
         return
     }
 
-    // general path: build run text, segment into extended grapheme clusters,
-    // NFC-normalize each grapheme
-    let scalars: Vec<u32> = []
-    for atom in run {
-        match atom.value {
+    let scalars: Vec<u32> = Vec.with_capacity(end - start)
+    for index in start..end {
+        match atoms[index].value {
             NormAtomValue.Scalar(s) => {
                 scalars.push(s)
             },
@@ -6576,8 +6584,6 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
     let ranges = unorm_grapheme_ranges(std.Vec.view_of(scalars))
     for r in ranges {
         let (gs, ge) = r
-        // atoms slice for this grapheme: run[scalar_offset..+scalar_count] where
-        // scalar_offset == gs since every run atom is exactly one scalar
         let normalized = false
         let value = NormTextPiece.PieceChar(0)
         if unorm_nfc_quick_range(scalars, gs, ge) == 2 {
@@ -6609,23 +6615,22 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
         }
         let kinds: u8 = 0
         for i in gs..ge {
-            kinds = kinds | run[i].kinds
+            kinds = kinds | atoms[start + i].kinds
         }
         if normalized {
             kinds = norm_kinds_insert(kinds, NormalizationKind.Nfc)
         }
-        let rr = run[gs].raw_range
+        let rr = atoms[start + gs].raw_range
         for i in gs + 1..ge {
-            rr = norm_union_range2(rr, run[i].raw_range)
+            rr = norm_union_range2(rr, atoms[start + i].raw_range)
         }
         pieces.push(NormFinalPiece {
             value: NormFinalValue.FText(value),
             raw_range: rr,
-            source: text_source_combine_norm_range(run, gs, ge),
+            source: text_source_combine_norm_range(atoms, start + gs, start + ge),
             kinds,
         })
     }
-    run.clear()
 }
 
 fn norm_scalar_vecs_eq(a: [u32], b: [u32]) -> bool {
