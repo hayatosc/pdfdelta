@@ -3895,6 +3895,128 @@ pub fn mapped_text_comparable_tokens_with_sources(mt: MappedText) -> Vec<(Compar
     tokens
 }
 
+
+pub struct CanonTokenEvidence {
+    pub first: u64,
+    pub second: u64,
+    pub packed: u64,
+}
+
+pub struct CanonEvidenceSet {
+    pub tokens: Vec<CanonTokenEvidence>,
+    pub full_sources: Vec<TextSource>,
+}
+
+const EVIDENCE_SOURCE_SINGLE_GLYPH: u64 = 0
+const EVIDENCE_SOURCE_SINGLE_SYNTHETIC_SPACE: u64 = 1
+const EVIDENCE_SOURCE_SINGLE_LINE_BREAK: u64 = 2
+const EVIDENCE_SOURCE_FULL: u64 = 3
+
+fn canon_evidence_encode(scalar: u32, is_scalar: bool, kind: u64, first: u64, second: u64) -> CanonTokenEvidence {
+    let packed = scalar.to_u64() | ((if is_scalar { 1u64 } else { 0u64 }) << 32) | (kind << 33)
+    CanonTokenEvidence { first, second, packed }
+}
+
+fn canon_evidence_scalar(evidence: CanonTokenEvidence) -> u32 {
+    (evidence.packed & 4294967295).to_u32()
+}
+
+fn canon_evidence_is_scalar(evidence: CanonTokenEvidence) -> bool {
+    ((evidence.packed >> 32) & 1) != 0
+}
+
+fn canon_evidence_kind(evidence: CanonTokenEvidence) -> u64 {
+    (evidence.packed >> 33) & 7
+}
+
+fn canon_evidence_source_len(set: CanonEvidenceSet, evidence: CanonTokenEvidence) -> u64 {
+    match canon_evidence_kind(evidence) {
+        EVIDENCE_SOURCE_FULL => text_source_atoms_len(set.full_sources[evidence.first]),
+        _ => 1,
+    }
+}
+
+fn canon_evidence_atom_at(set: CanonEvidenceSet, evidence: CanonTokenEvidence, index: u64) -> Option<TextSourceAtom> {
+    if index != 0 && canon_evidence_kind(evidence) != EVIDENCE_SOURCE_FULL {
+        return .None
+    }
+    match canon_evidence_kind(evidence) {
+        EVIDENCE_SOURCE_SINGLE_GLYPH => .Some(TextSourceAtom.Glyph(evidence.first)),
+        EVIDENCE_SOURCE_SINGLE_SYNTHETIC_SPACE => .Some(TextSourceAtom.SyntheticSpace(evidence.first, canon_evidence_second_atom(evidence))),
+        EVIDENCE_SOURCE_SINGLE_LINE_BREAK => .Some(TextSourceAtom.LineBreak(evidence.first, canon_evidence_second_atom(evidence))),
+        _ => text_source_atom_at(set.full_sources[evidence.first], index),
+    }
+}
+
+fn canon_evidence_second_atom(evidence: CanonTokenEvidence) -> u64 {
+    evidence.second
+}
+
+fn canon_evidence_contains(set: CanonEvidenceSet, evidence: CanonTokenEvidence, atom: TextSourceAtom) -> bool {
+    match canon_evidence_kind(evidence) {
+        EVIDENCE_SOURCE_SINGLE_GLYPH => atom == TextSourceAtom.Glyph(evidence.first),
+        EVIDENCE_SOURCE_SINGLE_SYNTHETIC_SPACE => atom == TextSourceAtom.SyntheticSpace(evidence.first, canon_evidence_second_atom(evidence)),
+        EVIDENCE_SOURCE_SINGLE_LINE_BREAK => atom == TextSourceAtom.LineBreak(evidence.first, canon_evidence_second_atom(evidence)),
+        _ => text_source_contains(set.full_sources[evidence.first], atom),
+    }
+}
+
+fn canon_evidence_push_borrowed(mut set: CanonEvidenceSet, scalar: u32, is_scalar: bool, source: TextSource) {
+    match source.atoms {
+        TextSourceAtoms.Single(TextSourceAtom.Glyph(glyph)) => {
+            set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_GLYPH, glyph, 0))
+        },
+        TextSourceAtoms.Single(TextSourceAtom.SyntheticSpace(first, second)) => {
+            set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_SYNTHETIC_SPACE, first, second))
+        },
+        TextSourceAtoms.Single(TextSourceAtom.LineBreak(first, second)) => {
+            set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_LINE_BREAK, first, second))
+        },
+        TextSourceAtoms.Many(_) => {
+            let full_index = set.full_sources.len()
+            set.full_sources.push(source.clone())
+            set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_FULL, full_index, 0))
+        },
+    }
+}
+
+fn mapped_text_canon_evidence(mt: MappedText) -> CanonEvidenceSet fails { PdfError } {
+    let (scalar_count, token_count) = mapped_text_validated_token_counts(mt)?
+    mapped_text_validate_source_map(mt, scalar_count)?
+    let set = CanonEvidenceSet {
+        tokens: Vec.with_capacity(scalar_count + mt.unmapped.len()),
+        full_sources: [],
+    }
+    let unmapped_index: u64 = 0
+    let source_index: u64 = 0
+    let index: u64 = 0
+    for scalar: u32 in mt.text.chars() {
+        while unmapped_index < mt.unmapped.len() && mt.unmapped[unmapped_index].scalar_index == index {
+            let token = mt.unmapped[unmapped_index]
+            canon_evidence_push_borrowed(mut set, 0, false, token.source)
+            unmapped_index += 1
+        }
+        while source_index < mt.source_map.len() && mt.source_map[source_index].output_range.end <= index {
+            source_index += 1
+        }
+        let source = text_source_empty()
+        if source_index < mt.source_map.len() {
+            let entry = mt.source_map[source_index]
+            if entry.output_range.start <= index && index < entry.output_range.end {
+                source = entry.source.clone()
+            }
+        }
+        canon_evidence_push_borrowed(mut set, scalar, true, source)
+        index += 1
+    }
+    while unmapped_index < mt.unmapped.len() {
+        let token = mt.unmapped[unmapped_index]
+        canon_evidence_push_borrowed(mut set, 0, false, token.source)
+        unmapped_index += 1
+    }
+    set
+}
+
 // project_source — empty range: union atoms of entries containing the point plus
 // unmapped at the point; non-empty: overlapping entries plus unmapped inside.
 // Dedup preserves first-occurrence order (HashSet is insertion-only evidence).
@@ -5457,11 +5579,12 @@ pub fn token_displacements(
             fail PdfError.LimitContentOperators
         }
         remaining -= bound
-        let tokens = mapped_text_comparable_tokens_with_sources(block.canonical) catch {
+        let tokens = mapped_text_canon_evidence(block.canonical) catch {
             e => fail PdfError.UnresolvedContent,
         }
-        for pair in tokens {
-            for atom in text_source_atom_vec(pair.1) {
+        for pair in tokens.tokens {
+            for atom_index in 0..canon_evidence_source_len(tokens, pair) {
+                let atom = canon_evidence_atom_at(tokens, pair, atom_index) ?? continue
                 match atom {
                     TextSourceAtom.Glyph(glyph) => {
                         let cur = usage.get(glyph) ?? 0
@@ -5480,14 +5603,20 @@ pub fn token_displacements(
             fail PdfError.LimitContentOperators
         }
         remaining -= bound
-        let tokens = mapped_text_comparable_tokens_with_sources(block.canonical) catch {
+        let tokens = mapped_text_canon_evidence(block.canonical) catch {
             e => fail PdfError.UnresolvedContent,
         }
         let mapped: Vec<Option<u64>> = []
-        for pair in tokens {
-            let (token, source) = pair
+        for pair in tokens.tokens {
             let evidence: Option<u64> = .None
-            match single_glyph_source(token, source) {
+            let single_source: Option<u64> = .None
+            if canon_evidence_is_scalar(pair) && canon_evidence_source_len(tokens, pair) == 1 {
+                match canon_evidence_atom_at(tokens, pair, 0) {
+                    .Some(TextSourceAtom.Glyph(g)) => single_source = .Some(g),
+                    _ => {},
+                }
+            }
+            match single_source {
                 .Some(glyph) => {
                     if !duplicated.contains(glyph) {
                         let u = usage.get(glyph) ?? 0
@@ -6791,9 +6920,240 @@ fn norm_canonical_breaks(tokens: [(ComparableToken, TextSource)], following_glyp
     .Some(offsets)
 }
 
+fn norm_evidence_font_size_signatures(
+    set: CanonEvidenceSet,
+    document: GlyphDocument,
+    glyphs: NormGlyphIndex,
+) -> Option<Vec<FontSizeTokenKey>> fails { PdfError } ensures { r => norm_optional_font_signatures_valid(r, set.tokens.len()) } {
+    let signatures: Vec<FontSizeTokenKey> = Vec.with_capacity(set.tokens.len())
+    for pair in set.tokens {
+        if canon_evidence_kind(pair) == EVIDENCE_SOURCE_SINGLE_GLYPH {
+            signatures.push(FontSizeTokenKey { first: norm_font_size_bits(pair.first, document, glyphs)?, uniform: true })
+            continue
+        }
+        let first: u64 = 0
+        let seen = false
+        let uniform = true
+        for atom_index in 0..canon_evidence_source_len(set, pair) {
+            let atom = canon_evidence_atom_at(set, pair, atom_index) ?? continue
+            let atom_width: u64 = match atom {
+                TextSourceAtom.Glyph(_) => 1,
+                _ => 2,
+            }
+            for part in 0..atom_width {
+                let glyph = match atom {
+                    TextSourceAtom.Glyph(g) => g,
+                    TextSourceAtom.SyntheticSpace(a, b) => if part == 0 { a } else { b },
+                    TextSourceAtom.LineBreak(a, b) => if part == 0 { a } else { b },
+                }
+                let bits = norm_font_size_bits(glyph, document, glyphs)?
+                if !seen {
+                    first = bits
+                    seen = true
+                } else if first != bits {
+                    uniform = false
+                }
+            }
+        }
+        if !seen {
+            return .None
+        }
+        signatures.push(FontSizeTokenKey { first, uniform })
+    }
+    .Some(signatures)
+}
+
+fn norm_evidence_position_signatures(
+    set: CanonEvidenceSet,
+    document: GlyphDocument,
+    glyphs: NormGlyphIndex,
+) -> Option<Vec<PositionSignature>> fails { PdfError } ensures { r => norm_optional_position_signatures_valid(r, set.tokens.len()) } {
+    let signatures: Vec<PositionSignature> = Vec.with_capacity(set.tokens.len())
+    for pair in set.tokens {
+        if canon_evidence_source_len(set, pair) == 0 {
+            return .None
+        }
+        let glyph_id = match canon_evidence_atom_at(set, pair, 0) ?? TextSourceAtom.Glyph(0) {
+            TextSourceAtom.Glyph(g) => g,
+            TextSourceAtom.SyntheticSpace(a, _) => a,
+            TextSourceAtom.LineBreak(a, _) => a,
+        }
+        match norm_glyph_index_get(glyphs, glyph_id) {
+            .Some(gi) => {
+                let glyph = document.items[gi]
+                match position_signature_new(glyph.baseline.x, glyph.baseline.y, glyph.direction.x, glyph.direction.y) {
+                    .Some(sig) => signatures.push(sig),
+                    .None => fail PdfError.UnresolvedContent,
+                }
+            },
+            .None => fail PdfError.UnresolvedContent,
+        }
+    }
+    .Some(signatures)
+}
+
+fn norm_evidence_breaks(set: CanonEvidenceSet, following_glyphs: [u64]) -> Option<Vec<u64>> {
+    if following_glyphs.len() == 0 {
+        return .Some([])
+    }
+    let wanted: std.Set<u64> = std.Set.new()
+    for following in following_glyphs {
+        let _ = wanted.insert(following)
+    }
+    let glyph_offsets: std.Map<u64, u64> = std.Map.new()
+    for offset in 0..set.tokens.len() {
+        let pair = set.tokens[offset]
+        for atom_index in 0..canon_evidence_source_len(set, pair) {
+            let atom = canon_evidence_atom_at(set, pair, atom_index) ?? continue
+            match atom {
+                TextSourceAtom.Glyph(glyph) => {
+                    if wanted.contains(glyph) && !glyph_offsets.contains(glyph) {
+                        glyph_offsets.insert(glyph, offset)
+                    }
+                },
+                _ => (),
+            }
+        }
+    }
+    let offsets: Vec<u64> = []
+    for following in following_glyphs {
+        let offset = glyph_offsets.lookup(following) ?? return .None
+        if offset == 0 {
+            return .None
+        }
+        if offsets.len() > 0 && offsets[offsets.len() - 1] >= offset {
+            return .None
+        }
+        offsets.push(offset)
+    }
+    .Some(offsets)
+}
+
 // ============================================================================
 // raw_token_texts / normalization_masks
 // ============================================================================
+fn norm_evidence_raw_token_texts(block: BlockText, set: CanonEvidenceSet) -> Vec<Option<str>> {
+    let offsets: Vec<u64> = Vec.with_capacity(block.raw.text.len() + 1)
+    for pair in std.text.char_indices(block.raw.text) {
+        offsets.push(pair.0)
+    }
+    offsets.push(block.raw.text.len())
+    let raw_len = offsets.len() - 1
+    let ranges: Vec<Option<(u64, u64)>> = Vec.with_capacity(set.tokens.len())
+    let entry_index: u64 = 0
+    for pair in set.tokens {
+        if !canon_evidence_is_scalar(pair) {
+            ranges.push(.None)
+            continue
+        }
+        let start: u64 = 18446744073709551615
+        let end: u64 = 0
+        while entry_index < block.raw.source_map.len() {
+            let entry = block.raw.source_map[entry_index]
+            let touches = false
+            for atom_index in 0..text_source_atoms_len(entry.source) {
+                let atom = text_source_atom_at(entry.source, atom_index) ?? continue
+                if canon_evidence_contains(set, pair, atom) {
+                    touches = true
+                }
+            }
+            if !touches {
+                break
+            }
+            start = std.num.min(start, entry.output_range.start)
+            end = std.num.max(end, entry.output_range.end)
+            entry_index += 1
+        }
+        if start == 18446744073709551615 {
+            ranges.push(.None)
+        } else {
+            let s = std.num.min(start, raw_len)
+            ranges.push(.Some((s, std.num.min(std.num.max(end, s), raw_len))))
+        }
+    }
+
+    let next_start = raw_len
+    let i = set.tokens.len()
+    while i > 0 {
+        i -= 1
+        if canon_evidence_is_scalar(set.tokens[i]) && unorm_is_whitespace(canon_evidence_scalar(set.tokens[i])) {
+            continue
+        }
+        match ranges[i] {
+            .Some((start, end)) => {
+                ranges[i] = .Some((start, std.num.max(end, next_start)))
+                next_start = start
+            },
+            .None => (),
+        }
+    }
+
+    let out: Vec<Option<str>> = Vec.with_capacity(ranges.len())
+    for range in ranges {
+        match range {
+            .Some((start, end)) => {
+                let owned = ""
+                owned.push(block.raw.text[offsets[start]..offsets[end]])
+                out.push(.Some(owned))
+            },
+            .None => out.push(.None),
+        }
+    }
+    out
+}
+
+fn norm_evidence_normalization_masks(set: CanonEvidenceSet, events: [NormalizationEvent]) -> Vec<u8> {
+    let masks: Vec<u8> = Vec.with_capacity(set.tokens.len())
+    for _i in 0..set.tokens.len() {
+        masks.push(0)
+    }
+    if events.len() == 0 {
+        return masks
+    }
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(set.tokens.len())
+    let scalar: u64 = 0
+    for pair in set.tokens {
+        let start = scalar
+        if canon_evidence_is_scalar(pair) {
+            scalar += 1
+        }
+        ranges.push((start, scalar))
+    }
+    let cursor: u64 = 0
+    for event in events {
+        let bit = norm_kind_bit(event.kind)
+        while cursor < ranges.len() {
+            let (start, end) = ranges[cursor]
+            let before = if start == end {
+                start < event.canonical_range.start
+            } else {
+                end <= event.canonical_range.start
+            }
+            if !before {
+                break
+            }
+            cursor += 1
+        }
+        let index = cursor
+        while index < ranges.len() {
+            let (start, end) = ranges[index]
+            if start > event.canonical_range.end {
+                break
+            }
+            let touches = if start == end {
+                event.canonical_range.start <= start && start <= event.canonical_range.end
+            } else {
+                start < event.canonical_range.end && end > event.canonical_range.start
+            }
+            if touches {
+                masks[index] = masks[index] | bit
+            }
+            index += 1
+        }
+    }
+    masks
+}
+
 
 fn norm_raw_token_texts(block: BlockText, tokens: [(ComparableToken, TextSource)]) -> Vec<Option<str>> {
     // byte offsets of each char plus final len
@@ -6996,11 +7356,11 @@ fn norm_normalize_block(
         let pieces = norm_normalize_nfc(atoms)
         norm_assemble_canonical(pieces, true)
     }
-    let canonical_tokens = mapped_text_comparable_tokens_with_sources(canonical)?
-    let line_breaks = norm_canonical_breaks(std.Vec.view_of(canonical_tokens), std.Vec.view_of(line_break_following_glyphs))
-    let font_size_signatures = norm_canonical_font_size_signatures(std.Vec.view_of(canonical_tokens), document, glyphs)?
-    let position_signatures = norm_canonical_position_signatures(std.Vec.view_of(canonical_tokens), document, glyphs)?
-    let page_breaks = norm_canonical_breaks(std.Vec.view_of(canonical_tokens), std.Vec.view_of(page_break_following_glyphs))
+    let canonical_tokens = mapped_text_canon_evidence(canonical)?
+    let line_breaks = norm_evidence_breaks(canonical_tokens, std.Vec.view_of(line_break_following_glyphs))
+    let font_size_signatures = norm_evidence_font_size_signatures(canonical_tokens, document, glyphs)?
+    let position_signatures = norm_evidence_position_signatures(canonical_tokens, document, glyphs)?
+    let page_breaks = norm_evidence_breaks(canonical_tokens, std.Vec.view_of(page_break_following_glyphs))
 
     if !retain_comparison_evidence {
         let text = BlockText {
@@ -7019,8 +7379,8 @@ fn norm_normalize_block(
             line_breaks,
             page_breaks,
         }
-        let raw_tokens = norm_raw_token_texts(text, std.Vec.view_of(canonical_tokens))
-        let normalization = norm_normalization_masks(std.Vec.view_of(canonical_tokens), std.Vec.view_of(text.normalization_events))
+        let raw_tokens = norm_evidence_raw_token_texts(text, canonical_tokens)
+        let normalization = norm_evidence_normalization_masks(canonical_tokens, std.Vec.view_of(text.normalization_events))
         text.raw = MappedText { text: "", source_map: [], unmapped: [] }
         text.normalization_events.clear()
         return (text, .Some((raw_tokens, normalization)))
@@ -7305,3 +7665,4 @@ test "verify normalization masks match brute force and catch zero-width mutation
         ),
     ])
 }
+

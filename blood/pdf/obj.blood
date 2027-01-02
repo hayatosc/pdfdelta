@@ -95,23 +95,6 @@ pub fn dict_get(d: PdfDictPairs, key: [u8]) -> Option<PdfObj> {
     .None
 }
 
-pub fn dict_get_view(d: PdfDictPairs, key: [u8]) -> Option<view PdfObj> {
-    let lo: u64 = 0
-    let hi: u64 = d.pairs.len()
-    while lo < hi {
-        let mid = (lo + hi) / 2
-        let cmp = key_cmp(d.pairs[mid].0, key)
-        if cmp == 0 {
-            return .Some(d.pairs[mid].1)
-        } else if cmp < 0 {
-            lo = mid + 1
-        } else {
-            hi = mid
-        }
-    }
-    .None
-}
-
 pub fn dict_has_key(d: PdfDictPairs, key: [u8]) -> bool {
     dict_get(d, key).is_some()
 }

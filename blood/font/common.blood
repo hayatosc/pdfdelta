@@ -367,7 +367,7 @@ fn t3_hash(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, object: PdfObj, depth:
         fail PdfError.LimitNestingDepth
     }
     let _c = t3_charge(mut h, 1)?
-    match object.clone() {
+    match object {
         PdfObj.Reference(num, gen) => t3_hash_reference(mut h, pdf, num, gen, depth)?,
         PdfObj.Stream(_) => fail PdfError.UnresolvedContent,
         PdfObj.Null => tagged_hash(std.bytes.of_str("null"), []),
@@ -416,7 +416,7 @@ fn t3_hash_reference(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, num: u32, ge
             }
             h.resolving.push(key)
             let object = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
-            let result = match object.clone() {
+            let result = match object {
                 PdfObj.Stream(_) => {
                     let decoded = try {
                         backend_decoded_stream(pdf, ObjectRef { object_number: num, generation: gen })?

@@ -2041,7 +2041,7 @@ fn extraction_interpret_stream(
             let has_witness_shape = state.current_path.has_unsupported_segments || clipregion_is_witness(state.graphics.clip_region)
             if has_witness_shape {
                 let depth_ok = false
-                match state.graphics.clip_region.clone() {
+                match state.graphics.clip_region {
                     ClipRegion.Unbounded => depth_ok = ext.limits.max_nesting_depth > 0,
                     ClipRegion.Rectangle(_) => depth_ok = ext.limits.max_nesting_depth > 0,
                     ClipRegion.Witness(node, _, _) => depth_ok = pathwitness_depth(node) < ext.limits.max_nesting_depth,
@@ -2231,7 +2231,7 @@ fn extraction_open_marked_content(mut ext: Extraction, operation: Operation, mut
         if op_eq(operation.operator, "BDC") && operation.operands.len() == 2 {
             match operation.operands[0] {
                 Operand.Name(_) => {
-                    match operation.operands[1].clone() {
+                    match operation.operands[1] {
                         Operand.Dictionary(properties) => {
                             let first: Vec<f64> = []
                             let second_present = false
@@ -2849,7 +2849,7 @@ fn extraction_hash_paint_object(
             match resolved {
                 .Err(_) => inner_ok = false,
                 .Ok(resolved_obj) => {
-                    match resolved_obj.clone() {
+                    match resolved_obj {
                         PdfObj.Stream(stream_box) => {
                             identityhasher_u8(mut hasher, 9)
                             if extraction_hash_paint_dictionary(ext, stream_box.view().dict, mut hasher, depth + 1, mut active, mut bytes)? {
@@ -3061,7 +3061,7 @@ fn encoded_hash_object(
     if depth > MAX_ENCODED_DEPTH || !encodedhashstate_spend_node(mut state) {
         return false
     }
-    match object.clone() {
+    match object {
         PdfObj.Null => identityhasher_raw(mut hasher, std.bytes.of_str("null")),
         PdfObj.Boolean(value) => {
             identityhasher_raw(mut hasher, [98, if value { 1u8 } else { 0u8 }])
@@ -3205,7 +3205,7 @@ fn encoded_hash_image_dict(
             .Some(value) => {
                 let stream_hash: Option<str> = .None
                 let stream_reference: Option<ObjectRef> = .None
-                match value.clone() {
+                match value {
                     PdfObj.Reference(object_number, generation) => {
                         stream_reference = .Some(ObjectRef { object_number, generation })
                     },
@@ -3222,7 +3222,7 @@ fn encoded_hash_image_dict(
                         _ => {},
                     }
                 } else {
-                    match value.clone() {
+                    match value {
                         PdfObj.Stream(mask_box) => {
                             let stream = mask_box.view()
                             stream_hash = encoded_image_stream_identity(pdf, .None, stream.dict, stream.content, depth + 1, mut state)
@@ -3504,7 +3504,7 @@ fn extraction_image_color_components(ext: Extraction, dictionary: PdfDictPairs) 
         },
         .Ok(PdfObj.Array(items)) => {
             if items.len() > 0 {
-                match items[0].clone() {
+                match items[0] {
                     PdfObj.Name(name) => {
                         if name == std.bytes.of_str("Indexed") || name == std.bytes.of_str("I") { 1 } else { 0 }
                     },
@@ -3704,21 +3704,21 @@ fn extraction_indexed_palette(ext: Extraction, dictionary: PdfDictPairs) -> Opti
         .Ok(object) => object,
         .Err(_) => return .None,
     }
-    let items = match resolved.clone() {
+    let items = match resolved {
         PdfObj.Array(items) => items,
         _ => return .None,
     }
     if items.len() != 4 {
         return .None
     }
-    let indexed = match items[0].clone() {
+    let indexed = match items[0] {
         PdfObj.Name(name) => name == std.bytes.of_str("Indexed") || name == std.bytes.of_str("I"),
         _ => false,
     }
     if !indexed {
         return .None
     }
-    let base_components = match items[1].clone() {
+    let base_components = match items[1] {
         PdfObj.Name(name) => {
             if name == std.bytes.of_str("DeviceRGB") || name == std.bytes.of_str("RGB") {
                 3
@@ -3743,7 +3743,7 @@ fn extraction_indexed_palette(ext: Extraction, dictionary: PdfDictPairs) -> Opti
         .Ok(object) => object,
         .Err(_) => return .None,
     }
-    let bytes: Option<Vec<u8>> = match lookup.clone() {
+    let bytes: Option<Vec<u8>> = match move lookup {
         PdfObj.String(bytes) => .Some(bytes),
         PdfObj.Stream(stream_box) => {
             let stream = stream_box.view()
@@ -3948,7 +3948,7 @@ fn extraction_single_dct_filter(ext: Extraction, dictionary: PdfDictPairs) -> bo
             if items.len() != 1 {
                 return false
             }
-            match items[0].clone() {
+            match items[0] {
                 PdfObj.Name(name) => {
                     name == std.bytes.of_str("DCTDecode") || name == std.bytes.of_str("DCT")
                 },
@@ -3977,7 +3977,7 @@ fn extraction_single_ccitt_filter(ext: Extraction, dictionary: PdfDictPairs) -> 
             if items.len() != 1 {
                 return false
             }
-            match items[0].clone() {
+            match items[0] {
                 PdfObj.Name(name) => {
                     name == std.bytes.of_str("CCITTFaxDecode") || name == std.bytes.of_str("CCF")
                 },
@@ -4001,7 +4001,7 @@ fn extraction_ccitt_params_dict(ext: Extraction, dictionary: PdfDictPairs) -> Pd
         .Ok(object) => object,
         .Err(_) => return dict_new(),
     }
-    match resolved.clone() {
+    match resolved {
         PdfObj.Dictionary(pairs) => pairs,
         PdfObj.Array(items) => {
             if items.len() != 1 {
@@ -4142,7 +4142,7 @@ fn extraction_image_alpha_bytes(
 ) -> DecodedImageAlpha {
     match dict_get(dictionary, std.bytes.of_str("Mask")) {
         .Some(mask_value) => {
-            let is_none = match mask_value.clone() {
+            let is_none = match mask_value {
                 PdfObj.Name(name) => name == std.bytes.of_str("None"),
                 _ => false,
             }
@@ -4157,7 +4157,7 @@ fn extraction_image_alpha_bytes(
         .None => return DecodedImageAlpha.Absent,
     }
     let reference: Option<ObjectRef> = .None
-    match value.clone() {
+    match value {
         PdfObj.Reference(object_number, generation) => {
             reference = .Some(ObjectRef { object_number, generation })
         },
@@ -4634,7 +4634,7 @@ fn extraction_finish_path(
             let reason = clipregion_unsupported_reason(clip_update[0])
             let pending = pendingorthogonal_new(state.current_path.segments.clone(), state.current_path.clip_even_odd, move reason, unsupported_clip_bounds, ext.next_orthogonal_cache_id)
             ext.next_orthogonal_cache_id = ext.next_orthogonal_cache_id + 1
-            let crop: Option<Rect> = match state.graphics.clip_region.clone() {
+            let crop: Option<Rect> = match state.graphics.clip_region {
                 ClipRegion.Rectangle(rect) => .Some(rect),
                 _ => .None,
             }
@@ -4668,7 +4668,7 @@ fn extraction_finish_path(
         let prior_parent: Vec<PathWitness> = []
         let prior_crop: Option<Rect> = .None
         let prior_ok = false
-        match state.graphics.clip_region.clone() {
+        match state.graphics.clip_region {
             ClipRegion.Unbounded => {
                 prior_ok = true
             },
@@ -5023,7 +5023,7 @@ fn extraction_show_text_array(
     if operation.operands.len() != 1 {
         fail PdfError.UnresolvedContent
     }
-    let items = match operation.operands[0].clone() {
+    let items = match operation.operands[0] {
         Operand.Array(items) => items,
         _ => fail PdfError.UnresolvedContent,
     }
@@ -5164,7 +5164,7 @@ fn extraction_emit_glyph(
     let id = ext.glyphs.len()
     extraction_activate_orthogonal_clip(mut ext, mut state)?
     // Metered per-glyph polygon classification fallbacks.
-    match state.graphics.clip_region.clone() {
+    match state.graphics.clip_region {
         ClipRegion.Polygon(polygon) => {
             if polygonclip_work(polygon) > txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work) {
                 state.graphics.clip_region = ClipRegion.UnsupportedBounded(polygonclip_reason(polygon), polygon.bounds)
@@ -5172,7 +5172,7 @@ fn extraction_emit_glyph(
         },
         _ => {},
     }
-    match state.graphics.clip_region.clone() {
+    match state.graphics.clip_region {
         ClipRegion.CurvedPolygon(polygon) => {
             if curvedpolygonclip_work(polygon) > txt_saturating_sub_u64(ext.limits.max_operators, ext.page_convex_clip_work) {
                 state.graphics.clip_region = ClipRegion.UnsupportedBounded(curvedpolygonclip_reason(polygon), polygon.bounds)
@@ -5181,7 +5181,7 @@ fn extraction_emit_glyph(
         _ => {},
     }
     let repeated_unbounded: Vec<str> = []
-    match state.graphics.clip_region.clone() {
+    match state.graphics.clip_region {
         ClipRegion.Unsupported(reason) => repeated_unbounded.push(reason.clone()),
         ClipRegion.Witness(node, _, _) => repeated_unbounded.push(pathwitness_reason(node)),
         _ => {},
@@ -5199,7 +5199,7 @@ fn extraction_emit_glyph(
         extraction_charge_convex_clip_work(mut ext, clipregion_work(state.graphics.clip_region))?
         let status_result: GlyphPathClipStatus = GlyphPathClipStatus.Inside
         let unsupported_reason: Vec<str> = []
-        match state.graphics.clip_region.clone() {
+        match state.graphics.clip_region {
             ClipRegion.Convex(clip) => {
                 let gs = glue_convex_glyph_status_with_witness(clip, bbox, ext.page_convex_clip_work, ext.limits.max_operators)?
                 ext.page_convex_clip_work = gs.1
@@ -5508,7 +5508,7 @@ fn extraction_bind_font(mut ext: Extraction, move key: BoundFontKey, object: Pdf
         .Some(bound) => return bound,
         .None => {},
     }
-    let cache_key = match final_key.clone() {
+    let cache_key = match final_key {
         BoundFontKey.Reference(reference) => FontCacheKey.Reference(reference),
         BoundFontKey.Resource(scope_id, name) => FontCacheKey.ScopedResource(scope_id, name.clone()),
         BoundFontKey.ExtGState(gs_key) => FontCacheKey.ScopedExtGState(gs_key.clone()),
@@ -5542,7 +5542,7 @@ fn extraction_apply_ext_gstate(
     let name = one_name(operation)?
     let resource = scoped_map_get(resources.ext_gstates, name) ?? fail PdfError.UnresolvedContent
     let key: ExtGStateKey = ExtGStateKey.Direct(resources.ext_gstates.scope_id, name.clone())
-    match resource.clone() {
+    match resource {
         PdfObj.Reference(num, gen) => {
             key = ExtGStateKey.Reference(backend_terminal_reference(ext.pdf, ObjectRef { object_number: num, generation: gen })?)
         },
@@ -5558,7 +5558,7 @@ fn extraction_apply_ext_gstate(
     let dictionary = extraction_dictionary_value(ext, resource)?
     match dict_get(dictionary, std.bytes.of_str("SMask")) {
         .Some(mask_value) => {
-            let is_none = match mask_value.clone() {
+            let is_none = match mask_value {
                 PdfObj.Name(name) => name == std.bytes.of_str("None"),
                 _ => false,
             }
@@ -5624,7 +5624,7 @@ fn extraction_apply_ext_gstate(
         },
         .Some(font_value) => {
             let font_obj = extraction_resolve_value(ext, font_value)?
-            let values = match font_obj.clone() {
+            let values = match font_obj {
                 PdfObj.Array(values) => values,
                 _ => fail PdfError.UnresolvedContent,
             }
@@ -5711,7 +5711,7 @@ fn extraction_invoke_xobject(
     let local_resources: Vec<Resources> = []
     let bbox: Vec<Vec<f64>> = []
     let is_form = false
-    match xobject.kind.clone() {
+    match xobject.kind {
         CachedXObjectKind.Form(matrix, res, bb) => {
             is_form = true
             form_matrix = matrix
@@ -5927,7 +5927,7 @@ fn extraction_cached_xobject(mut ext: Extraction, reference: ObjectRef) -> (Opti
         },
         .Ok(r) => r,
     }
-    let dictionary = match resolved.clone() {
+    let dictionary = match move resolved {
         PdfObj.Stream(stream_box) => Box.into_inner(move stream_box).dict,
         _ => {
             return (.None, PdfError.UnresolvedContent)
@@ -6064,7 +6064,7 @@ fn extraction_checked_content_stream_count(ext: Extraction, count: u64, addition
 /// summarize_content_object (lines 3579-3600).
 fn extraction_summarize_content_object(mut ext: Extraction, object: PdfObj, depth: u64, mut active: Vec<u64>) -> ContentStreamSummary fails { PdfError } {
     extraction_ensure_content_nesting_depth(ext, depth, 0)?
-    match object.clone() {
+    match object {
         PdfObj.Null => ContentStreamSummary { stream_count: 0, nesting_depth: 0 },
         PdfObj.Array(items) => extraction_summarize_content_array(mut ext, items, depth, mut active)?,
         PdfObj.Reference(num, gen) => {
@@ -6120,7 +6120,7 @@ fn extraction_load_content_reference(mut ext: Extraction, reference: ObjectRef, 
     let result: Vec<CachedContentNode> = []
     let inner = try {
         let resolved = backend_resolve(ext.pdf, terminal)?
-        match resolved.clone() {
+        match resolved {
             PdfObj.Stream(_) => {
                 result.push(CachedContentNode {
                     kind: CachedContentNodeKind.Stream(terminal),
@@ -6170,7 +6170,7 @@ fn extraction_load_content_reference(mut ext: Extraction, reference: ObjectRef, 
 
 /// materialize_content_object (lines 3700-3729).
 fn extraction_materialize_content_object(ext: Extraction, object: PdfObj, mut streams: Vec<ObjectRef>, materialization_limit: u64) fails { PdfError } {
-    match object.clone() {
+    match object {
         PdfObj.Null => {},
         PdfObj.Array(items) => {
             for item in items {
@@ -6194,7 +6194,7 @@ fn extraction_materialize_content_node(ext: Extraction, node: CachedContentNode,
     if node.stream_count == 0 {
         return
     }
-    match node.kind.clone() {
+    match node.kind {
         CachedContentNodeKind.Stream(reference) => streams.push(reference),
         CachedContentNodeKind.Null => {},
         CachedContentNodeKind.Array(items) => {
@@ -6246,7 +6246,7 @@ fn extraction_resources(mut ext: Extraction, resource: Option<PdfObj>, inherited
         }
     }
     let value = resource ?? fail PdfError.UnresolvedContent
-    match value.clone() {
+    match value {
         PdfObj.Reference(num, gen) => {
             extraction_indirect_resources(mut ext, ObjectRef { object_number: num, generation: gen })?
         },
@@ -6300,7 +6300,7 @@ fn extraction_indirect_resources(mut ext: Extraction, reference: ObjectRef) -> R
         }
     }
     let resolved = backend_resolve(ext.pdf, terminal)?
-    let dictionary = match resolved.clone() {
+    let dictionary = match resolved {
         PdfObj.Dictionary(d) => d,
         _ => fail pdf_error_message(1, "Resources does not resolve to a dictionary"),
     }
@@ -6315,7 +6315,7 @@ fn extraction_shared_resource_map(mut ext: Extraction, value: Option<PdfObj>) ->
         return extraction_empty_resource_map(mut ext)?
     }
     let object = value ?? fail PdfError.UnresolvedContent
-    match object.clone() {
+    match object {
         PdfObj.Reference(num, gen) => {
             extraction_indirect_resource_map(mut ext, ObjectRef { object_number: num, generation: gen })?
         },
@@ -6352,7 +6352,7 @@ fn extraction_indirect_resource_map(mut ext: Extraction, reference: ObjectRef) -
         }
     }
     let resolved = backend_resolve(ext.pdf, terminal)?
-    let dictionary = match resolved.clone() {
+    let dictionary = match resolved {
         PdfObj.Dictionary(d) => d,
         _ => fail PdfError.UnresolvedContent,
     }
@@ -6462,7 +6462,7 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
 /// matrix_value (lines 3989-4006).
 fn extraction_matrix_value(ext: Extraction, value: PdfObj) -> Matrix fails { PdfError } {
     let object = extraction_resolve_value(ext, value)?
-    let values = match object.clone() {
+    let values = match object {
         PdfObj.Array(values) => values,
         _ => fail PdfError.UnresolvedContent,
     }
@@ -6482,7 +6482,7 @@ fn extraction_matrix_value(ext: Extraction, value: PdfObj) -> Matrix fails { Pdf
 /// rectangle_value (lines 4008-4023).
 fn extraction_rectangle_value(ext: Extraction, value: PdfObj) -> Vec<f64> fails { PdfError } {
     let object = extraction_resolve_value(ext, value)?
-    let values = match object.clone() {
+    let values = match object {
         PdfObj.Array(values) => values,
         _ => fail PdfError.UnresolvedContent,
     }
@@ -6499,7 +6499,7 @@ fn extraction_rectangle_value(ext: Extraction, value: PdfObj) -> Vec<f64> fails 
 /// dictionary_value (lines 4025-4032).
 fn extraction_dictionary_value(ext: Extraction, value: PdfObj) -> PdfDictPairs fails { PdfError } {
     let object = extraction_resolve_value(ext, value)?
-    match object.clone() {
+    match object {
         PdfObj.Dictionary(d) => d,
         _ => fail PdfError.UnresolvedContent,
     }
@@ -6511,7 +6511,7 @@ fn extraction_name_value(ext: Extraction, value: Option<PdfObj>) -> Vec<u8> fail
         fail PdfError.UnresolvedContent
     }
     let object = extraction_resolve_value(ext, value ?? fail PdfError.UnresolvedContent)?
-    match object.clone() {
+    match object {
         PdfObj.Name(name) => name.clone(),
         _ => fail PdfError.UnresolvedContent,
     }
@@ -6520,7 +6520,7 @@ fn extraction_name_value(ext: Extraction, value: Option<PdfObj>) -> Vec<u8> fail
 /// integer_value (lines 4044-4051).
 fn extraction_integer_value(ext: Extraction, value: PdfObj) -> i64 fails { PdfError } {
     let object = extraction_resolve_value(ext, value)?
-    match object.clone() {
+    match object {
         PdfObj.Integer(number) => number,
         _ => fail PdfError.UnresolvedContent,
     }
@@ -6548,7 +6548,7 @@ fn extraction_resolve_value(ext: Extraction, value: PdfObj) -> PdfObj fails { Pd
     let active_mut = active
     let depth: u64 = 0
     loop {
-        match current.clone() {
+        match current {
             PdfObj.Reference(num, gen) => {
                 if depth >= ext.limits.max_nesting_depth {
                     fail PdfError.LimitNestingDepth
@@ -6579,7 +6579,7 @@ fn extraction_resolve_value(ext: Extraction, value: PdfObj) -> PdfObj fails { Pd
 fn extraction_page_resource_owner_key(ext: Extraction, page: ObjectRef) -> Option<u64> fails { PdfError } {
     let page_key = page.object_number.to_u64() * 65536 + page.generation.to_u64()
     let obj = backend_resolve(ext.pdf, page)?
-    match obj.clone() {
+    match obj {
         PdfObj.Dictionary(d) => {
             if dict_has_key(d, std.bytes.of_str("Resources")) {
                 return .Some(page_key)
@@ -6597,7 +6597,7 @@ fn extraction_page_resource_owner_key(ext: Extraction, page: ObjectRef) -> Optio
         let parent_num = (parent_key / 65536).to_u32()
         let parent_gen = (parent_key % 65536).to_u16()
         let parent_obj = backend_resolve(ext.pdf, ObjectRef { object_number: parent_num, generation: parent_gen })?
-        match parent_obj.clone() {
+        match parent_obj {
             PdfObj.Dictionary(d) => {
                 if dict_has_key(d, std.bytes.of_str("Resources")) {
                     return .Some(parent_key)
@@ -6634,7 +6634,7 @@ fn extraction_page_resources(mut ext: Extraction, resource: Option<PdfObj>, page
 /// note_unexamined_image (lines 1053-1082).
 fn extraction_note_unexamined_image(mut ext: Extraction, page_geometry: PageGeometry, state: InterpreterState) fails { PdfError } {
     let region_is_empty = false
-    match state.graphics.clip_region.clone() {
+    match state.graphics.clip_region {
         ClipRegion.Empty => region_is_empty = true,
         _ => {},
     }
