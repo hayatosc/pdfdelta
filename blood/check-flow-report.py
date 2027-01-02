@@ -74,6 +74,34 @@ def compare_case(work: Path, name: str, old_lines, new_lines, shift_new=False):
         raise AssertionError(f"{name}: gzip command result differs")
     if gzip.decompress(rust_gz.read_bytes()) != gzip.decompress(blood_gz.read_bytes()):
         raise AssertionError(f"{name}: gzip JSON payload differs")
+
+    rust_flow = work / f"{name}-rust.flow.json"
+    blood_flow = work / f"{name}-blood.flow.json"
+    rust_flow_report = run(RUST, ["flow", "--flow-json", rust_flow, "--geometry", "--tokens", old, new, "--quiet"])
+    blood_flow_report = run(BLOOD, ["flow", "--flow-json", blood_flow, "--geometry", "--tokens", old, new, "--quiet"])
+    if rust_flow_report != blood_flow_report:
+        raise AssertionError(f"{name}: flow command result differs")
+    if rust_flow.read_bytes() != blood_flow.read_bytes():
+        raise AssertionError(f"{name}: flow JSON differs")
+    for side in ("old", "new"):
+        rust_sidecar = work / f"{name}-rust.flow.json.{side}-tokens.jsonl"
+        blood_sidecar = work / f"{name}-blood.flow.json.{side}-tokens.jsonl"
+        if rust_sidecar.read_bytes() != blood_sidecar.read_bytes():
+            raise AssertionError(f"{name}: {side} token sidecar differs")
+
+    rust_flow_gz = work / f"{name}-rust.flow.json.gz"
+    blood_flow_gz = work / f"{name}-blood.flow.json.gz"
+    rust_flow_gz_report = run(RUST, ["flow", "--flow-json", rust_flow_gz, "--tokens", old, new, "--quiet"])
+    blood_flow_gz_report = run(BLOOD, ["flow", "--flow-json", blood_flow_gz, "--tokens", old, new, "--quiet"])
+    if rust_flow_gz_report != blood_flow_gz_report:
+        raise AssertionError(f"{name}: gzip flow command result differs")
+    if gzip.decompress(rust_flow_gz.read_bytes()) != gzip.decompress(blood_flow_gz.read_bytes()):
+        raise AssertionError(f"{name}: gzip flow JSON payload differs")
+    for side in ("old", "new"):
+        rust_sidecar = work / f"{name}-rust.flow.json.{side}-tokens.jsonl.gz"
+        blood_sidecar = work / f"{name}-blood.flow.json.{side}-tokens.jsonl.gz"
+        if gzip.decompress(rust_sidecar.read_bytes()) != gzip.decompress(blood_sidecar.read_bytes()):
+            raise AssertionError(f"{name}: gzip {side} token sidecar payload differs")
     print(f"{name}: ok")
 
 

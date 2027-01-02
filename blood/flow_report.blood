@@ -443,6 +443,351 @@ pub fn flow_compact_json(
     "{\"artifact_format\":\"pdfdelta-native-compact\",\"artifact_version\":3,\"engine\":\"flow\",\"omitted_fields\":{\"sources\":\"compact reports omit per-glyph sources; use --full-json\"},\"report\":${report},\"source_schema_version\":13}"
 }
 
+
+// ---------------------------------------------------------------------------
+// `pdfdelta-flow/1` diagnostic report
+// ---------------------------------------------------------------------------
+
+fn flow_diagnostic_kind(change: Change) -> str {
+    match change {
+        .Delete { .. } => "delete",
+        .Insert { .. } => "insert",
+        .Replace { .. } => "replace",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+fn flow_spine_old_gap(spine: [(u64, u64)], start: u64) -> u64 {
+    let count: u64 = 0
+    for pair in spine {
+        if pair.0 < start {
+            count += 1
+        }
+    }
+    count
+}
+
+fn flow_spine_new_gap(spine: [(u64, u64)], start: u64) -> u64 {
+    let count: u64 = 0
+    for pair in spine {
+        if pair.1 < start {
+            count += 1
+        }
+    }
+    count
+}
+
+struct FlowDiagnosticEvidence {
+    old_incomplete: IncompleteSummary,
+    new_incomplete: IncompleteSummary,
+    old_order_uncertain: Vec<u64>,
+    new_order_uncertain: Vec<u64>,
+    old_glyph_names: Vec<u64>,
+    new_glyph_names: Vec<u64>,
+}
+
+fn flow_page_list_touch(pages: [u64], wanted: [u64]) -> bool {
+    for page in pages {
+        if page_list_contains_u64(wanted, page) {
+            return true
+        }
+    }
+    false
+}
+
+fn flow_diagnostic_change_json(
+    change: Change,
+    assessment: Option<ChangeAssessment>,
+    old: TokenStream,
+    new: TokenStream,
+    spine: [(u64, u64)],
+    evidence: FlowDiagnosticEvidence,
+) -> str {
+    let old_range = change.old_range()
+    let new_range = change.new_range()
+    let old_data = span_text_pages(old, old_range)
+    let new_data = span_text_pages(new, new_range)
+    let touches_incomplete = incomplete_touches(evidence.old_incomplete, old_data.1) || incomplete_touches(evidence.new_incomplete, new_data.1)
+    let touches_order = flow_page_list_touch(old_data.1, evidence.old_order_uncertain) || flow_page_list_touch(new_data.1, evidence.new_order_uncertain)
+    let touches_glyphs = flow_page_list_touch(old_data.1, evidence.old_glyph_names) || flow_page_list_touch(new_data.1, evidence.new_glyph_names)
+    let parts: Vec<str> = []
+    if assessment is .Some(a) {
+        let labels: Vec<str> = []
+        for reason in a.ambiguity {
+            labels.push(ambiguity_reason_label(reason))
+        }
+        parts.push("\"ambiguity\":${json_reason_list(labels)}")
+        parts.push("\"confidence\":${json_string(confidence_label(a.confidence))}")
+    }
+    parts.push("\"kind\":${json_string(flow_diagnostic_kind(change))}")
+    parts.push("\"new\":[${new_range.start},${new_range.end}]")
+    if change is .Move { .. } {
+        parts.push("\"new_gap\":${flow_spine_new_gap(spine, new_range.start)}")
+    }
+    parts.push("\"new_pages\":${json_u64_list(new_data.1)}")
+    parts.push("\"new_text\":${json_string(new_data.0)}")
+    parts.push("\"old\":[${old_range.start},${old_range.end}]")
+    if change is .Move { .. } {
+        parts.push("\"old_gap\":${flow_spine_old_gap(spine, old_range.start)}")
+    }
+    parts.push("\"old_pages\":${json_u64_list(old_data.1)}")
+    parts.push("\"old_text\":${json_string(old_data.0)}")
+    parts.push("\"touches_glyph_name_identity_page\":${touches_glyphs}")
+    parts.push("\"touches_incomplete_page\":${touches_incomplete}")
+    parts.push("\"touches_order_uncertain_page\":${touches_order}")
+    let out = "{"
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push(mut out, ",") }
+        std.text.push(mut out, parts[i])
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+fn flow_diagnostic_formatting_json(change: FormattingChange, old: TokenStream, new: TokenStream) -> str {
+    let labels: Vec<str> = []
+    for reason in change.reasons {
+        labels.push(formatting_reason_label(reason))
+    }
+    let first = if labels.len() == 0 { "font_size" } else { labels[0] }
+    let old_data = span_text_pages(old, change.old)
+    let new_data = span_text_pages(new, change.new)
+    let parts: Vec<str> = []
+    parts.push("\"new\":[${change.new.start},${change.new.end}]")
+    parts.push("\"new_pages\":${json_u64_list(new_data.1)}")
+    if change.new_size is .Some(size) {
+        parts.push("\"new_size\":${json_f64(size)}")
+    }
+    parts.push("\"new_text\":${json_string(new_data.0)}")
+    parts.push("\"old\":[${change.old.start},${change.old.end}]")
+    parts.push("\"old_pages\":${json_u64_list(old_data.1)}")
+    if change.old_size is .Some(size) {
+        parts.push("\"old_size\":${json_f64(size)}")
+    }
+    parts.push("\"old_text\":${json_string(old_data.0)}")
+    parts.push("\"reason\":${json_string(first)}")
+    parts.push("\"reasons\":${json_reason_list(labels)}")
+    let out = "{"
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push(mut out, ",") }
+        std.text.push(mut out, parts[i])
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+fn flow_change_stats_json(stats: ChangeStats) -> str {
+    "{\"changes\":${stats.changes},\"new_tokens\":${stats.new_tokens},\"old_tokens\":${stats.old_tokens}}"
+}
+
+fn flow_stats_json(stats: DiffStats, formatting_only: u64) -> str {
+    let content = stats.delete.changes + stats.insert.changes + stats.replace.changes
+    let detected = content + stats.moves.changes
+    "{\"content_changes\":${content},\"delete\":${flow_change_stats_json(stats.delete)},\"detected_changes\":${detected},\"equal_tokens\":${stats.equal_tokens},\"formatting_only\":${formatting_only},\"insert\":${flow_change_stats_json(stats.insert)},\"layout_only\":${flow_change_stats_json(stats.layout_only)},\"move\":${flow_change_stats_json(stats.moves)},\"moved_changes\":${stats.moves.changes},\"new_tokens\":${stats.new_tokens},\"old_tokens\":${stats.old_tokens},\"reading_order\":${flow_change_stats_json(stats.reading_order)},\"replace\":${flow_change_stats_json(stats.replace)}}"
+}
+
+fn flow_kind_set_json(unsupported: bool, unresolved: bool) -> str {
+    let labels: Vec<str> = []
+    if unresolved { labels.push("unresolved") }
+    if unsupported { labels.push("unsupported") }
+    json_reason_list(labels)
+}
+
+fn flow_incomplete_pages_json(summary: IncompleteSummary) -> str {
+    let items: Vec<str> = []
+    for entry in summary.pages {
+        items.push("{\"kinds\":${flow_kind_set_json(entry.1, entry.2)},\"page\":${entry.0}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_scope_json(scope: IssueScope) -> str {
+    match scope {
+        IssueScope.Document => "\"Document\"",
+        IssueScope.Page(page) => "{\"Page\":${page}}",
+        IssueScope.PageGap(retained) => "{\"PageGap\":{\"retained_before\":${retained}}}",
+        IssueScope.GlyphGap(retained) => "{\"GlyphGap\":{\"retained_before\":${retained}}}",
+        IssueScope.PageGlyphGap(page, retained, paint_index) => {
+            if paint_index is .Some(paint) {
+                "{\"PageGlyphGap\":{\"page\":${page},\"paint_index\":${paint},\"retained_before\":${retained}}}"
+            } else {
+                "{\"PageGlyphGap\":{\"page\":${page},\"retained_before\":${retained}}}"
+            }
+        },
+    }
+}
+
+fn flow_issue_json(issue: ExtractionIssue) -> str {
+    let kind = if issue.kind is IssueKind.Unsupported { "Unsupported" } else { "Unresolved" }
+    "{\"description\":${json_string(issue.description)},\"kind\":${json_string(kind)},\"scope\":${flow_scope_json(issue.scope)}}"
+}
+
+fn flow_conservation_json(stream: TokenStream) -> str {
+    let pages: Vec<str> = []
+    for page in stream.conservation.pages {
+        pages.push("{\"page\":${page.page + 1},\"used\":${page.used},\"visible\":${page.visible}}")
+    }
+    let complete = stream.conservation.used == stream.conservation.visible
+    "{\"complete\":${complete},\"pages\":${join_json_objects(pages)},\"used\":${stream.conservation.used},\"visible\":${stream.conservation.visible}}"
+}
+
+fn flow_image_rules_json(rules: [(u64, u8)]) -> str {
+    let items: Vec<str> = []
+    for rule in rules {
+        let name = if rule.1 == 1 { "encoded" } else { "pixels" }
+        items.push("{\"page\":${rule.0},\"rule\":${json_string(name)}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_side_json(side: FlowSideReport, stream: TokenStream, summary: IncompleteSummary) -> str {
+    let glyph_pages = glyph_name_page_list(side.glyph_name_identity_pages)
+    let issue_items: Vec<str> = []
+    for issue in side.issues {
+        issue_items.push(flow_issue_json(issue))
+    }
+    "{\"conservation\":${flow_conservation_json(stream)},\"extraction_complete\":${side_complete(side, stream)},\"glyph_name_identity_pages\":${json_u64_list(glyph_pages)},\"image_identity_pages\":${json_u64_list(side.image_identity_pages)},\"image_identity_rules\":${flow_image_rules_json(side.image_identity_rules)},\"incomplete_conservation\":${summary.conservation_incomplete},\"incomplete_document_kinds\":${flow_kind_set_json(summary.unscoped_unsupported, summary.unscoped_unresolved)},\"incomplete_pages\":${flow_incomplete_pages_json(summary)},\"issues\":${join_json_objects(issue_items)},\"tokens\":${stream.tokens.len()}}"
+}
+
+fn flow_order_kind_name(kind: OrderKind) -> str {
+    match kind {
+        OrderKind.Layout => "layout",
+        OrderKind.Stream => "stream",
+        OrderKind.Baseline => "baseline",
+    }
+}
+
+fn flow_bands_json(bands: [BandOrder]) -> str {
+    let items: Vec<str> = []
+    for band in bands {
+        items.push("{\"bottom\":${json_f64(band.bottom)},\"order\":${json_string(flow_order_kind_name(band.order))},\"top\":${json_f64(band.top)}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_order_pages_json(pages: [PageOrderEvidence]) -> str {
+    let items: Vec<str> = []
+    for page in pages {
+        items.push("{\"agreement\":${json_f64(page.agreement)},\"bands\":${flow_bands_json(page.bands)},\"baseline_score\":${page.baseline_score},\"layout_score\":${page.layout_score},\"order\":${json_string(flow_order_kind_name(page.order))},\"order_coherence\":${json_f64(page.coherence)},\"order_uncertain\":${page.uncertain},\"page\":${page.page + 1},\"stream_score\":${page.stream_score}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_low_coherence_pages_json(pages: [PageOrderEvidence]) -> str {
+    let items: Vec<str> = []
+    for page in pages {
+        if page.coherence < ORDER_COHERENCE_MIN {
+            items.push("{\"bands\":${flow_bands_json(page.bands)},\"order_coherence\":${json_f64(page.coherence)},\"page\":${page.page + 1}}")
+        }
+    }
+    join_json_objects(items)
+}
+
+fn flow_furniture_line_json(line: FurnitureLine) -> str {
+    let pages: Vec<u64> = []
+    for page in line.pages {
+        pages.push(page.to_u64() + 1)
+    }
+    "{\"occurrences\":${line.occurrences},\"pages\":${json_u64_list(pages)},\"text\":${json_string(line.text)}}"
+}
+
+fn flow_furniture_change_json(change: FurnitureChange) -> str {
+    let old_pages: Vec<u64> = []
+    for page in change.old_pages {
+        old_pages.push(page.to_u64() + 1)
+    }
+    let new_pages: Vec<u64> = []
+    for page in change.new_pages {
+        new_pages.push(page.to_u64() + 1)
+    }
+    let kind = if change.kind is FurnitureKind.Added { "added" } else { "removed" }
+    "{\"kind\":${json_string(kind)},\"new_pages\":${json_u64_list(new_pages)},\"old_pages\":${json_u64_list(old_pages)},\"text\":${json_string(change.text)}}"
+}
+
+fn flow_geometry_json(stream: TokenStream) -> str {
+    let items: Vec<str> = []
+    for token in stream.tokens {
+        let bounds = match token_bounds(token) {
+            .Some(rect) => "[${json_f64(rect.x0)},${json_f64(rect.y0)},${json_f64(rect.x1)},${json_f64(rect.y1)}]",
+            .None => "null",
+        }
+        items.push("{\"block\":${token.block},\"bounds\":${bounds},\"line_break_after\":${token.line_break_after},\"page\":${token.page + 1},\"text\":${json_string(token.text)},\"uncertain\":${token.uncertain}}")
+    }
+    join_json_objects(items)
+}
+
+pub fn flow_diagnostic_json(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    old_order: [PageOrderEvidence],
+    new_order: [PageOrderEvidence],
+    d: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+    include_geometry: bool,
+) -> str {
+    let stats = d.stats()
+    let old_incomplete = incomplete_summary_of(old_side, old)
+    let new_incomplete = incomplete_summary_of(new_side, new)
+    let evidence = FlowDiagnosticEvidence {
+        old_incomplete,
+        new_incomplete,
+        old_order_uncertain: order_uncertain_page_list(old_order),
+        new_order_uncertain: order_uncertain_page_list(new_order),
+        old_glyph_names: glyph_name_page_list(old_side.glyph_name_identity_pages),
+        new_glyph_names: glyph_name_page_list(new_side.glyph_name_identity_pages),
+    }
+    let change_items: Vec<str> = []
+    for index in 0..d.changes.len() {
+        let assessment: Option<ChangeAssessment> = if index < assessments.len() { .Some(clone_assessment(assessments[index])) } else { .None }
+        change_items.push(flow_diagnostic_change_json(d.changes[index], assessment, old, new, d.spine, evidence))
+    }
+    let formatting_items: Vec<str> = []
+    for change in formatting {
+        formatting_items.push(flow_diagnostic_formatting_json(change, old, new))
+    }
+    let old_furniture: Vec<str> = []
+    for line in old.furniture {
+        old_furniture.push(flow_furniture_line_json(line))
+    }
+    let new_furniture: Vec<str> = []
+    for line in new.furniture {
+        new_furniture.push(flow_furniture_line_json(line))
+    }
+    let furniture_change_items: Vec<str> = []
+    for change in furniture_changes(old, new) {
+        furniture_change_items.push(flow_furniture_change_json(change))
+    }
+    let content_changes = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes
+    let detected = content_changes > 0
+    let complete = side_complete(old_side, old) && side_complete(new_side, new)
+    let broken = side_broken(old_side, old) || side_broken(new_side, new)
+    let unexamined = old_side.paint_issues + new_side.paint_issues > 0
+    let status = if detected { "detected" } else if complete { "no_content_change" } else { "indeterminate" }
+    let exit_basis = if broken {
+        "broken_evidence"
+    } else if detected {
+        if unexamined { "detected_with_unexamined_evidence" } else { "complete_detected" }
+    } else if unexamined || !complete {
+        "unexamined_evidence"
+    } else {
+        "complete_unchanged"
+    }
+    let geometry = ""
+    if include_geometry {
+        std.text.push(mut geometry, ",\"new_geometry\":${flow_geometry_json(new)}")
+    }
+    let old_geometry = ""
+    if include_geometry {
+        std.text.push(mut old_geometry, ",\"old_geometry\":${flow_geometry_json(old)}")
+    }
+    "{\"changes\":${join_json_objects(change_items)},\"difference_status\":${json_string(status)},\"exit_basis\":${json_string(exit_basis)},\"formatting_only\":${join_json_objects(formatting_items)},\"furniture\":{\"changes\":${join_json_objects(furniture_change_items)},\"new\":${join_json_objects(new_furniture)},\"old\":${join_json_objects(old_furniture)}},\"new\":${flow_side_json(new_side, new, evidence.new_incomplete)}${geometry},\"old\":${flow_side_json(old_side, old, evidence.old_incomplete)}${old_geometry},\"order\":{\"agreement_min\":${json_f64(ORDER_AGREEMENT_MIN)},\"coherence_min\":${json_f64(ORDER_COHERENCE_MIN)},\"new\":${flow_order_pages_json(new_order)},\"new_low_coherence_pages\":${flow_low_coherence_pages_json(new_order)},\"old\":${flow_order_pages_json(old_order)},\"old_low_coherence_pages\":${flow_low_coherence_pages_json(old_order)}},\"schema\":\"pdfdelta-flow/1\",\"stats\":${flow_stats_json(stats, formatting.len())}}"
+}
+
 fn human_escape(text: str) -> str {
     let out = ""
     for c in std.text.chars(text) {
