@@ -1,0 +1,741 @@
+namespace pdfdelta
+
+const CCITT_TERMINAL: u32 = 32768
+const CCITT_VALUE_MASK: u32 = 8191
+const CCITT_INVALID: u32 = 65535
+const CCITT_EOFB: u32 = 4097
+
+const CCITT_WHITE_STATES: [(u32, u32); 104] = [
+    (1, 13),
+    (2, 11),
+    (8, 3),
+    (24, 4),
+    (5, 32778),
+    (47, 6),
+    (7, 73),
+    (32831, 32768),
+    (26, 9),
+    (34, 10),
+    (33, 32769),
+    (22, 12),
+    (70, 32770),
+    (14, 17),
+    (15, 16),
+    (32771, 20),
+    (21, 32772),
+    (18, 19),
+    (32773, 28),
+    (32774, 32775),
+    (32896, 32776),
+    (32777, 30),
+    (23, 41),
+    (32779, 31),
+    (25, 36),
+    (32780, 45),
+    (38, 27),
+    (40, 32781),
+    (29, 32832),
+    (32782, 32783),
+    (32784, 32785),
+    (46, 32),
+    (88, 32786),
+    (32787, 50),
+    (35, 52),
+    (32788, 51),
+    (55, 37),
+    (58, 32789),
+    (48, 39),
+    (59, 32790),
+    (32791, 60),
+    (42, 64),
+    (43, 44),
+    (32792, 61),
+    (62, 32793),
+    (63, 32794),
+    (32795, 68),
+    (32796, 69),
+    (91, 49),
+    (32797, 32798),
+    (32799, 32800),
+    (32801, 32802),
+    (53, 54),
+    (32803, 32804),
+    (32805, 32806),
+    (56, 57),
+    (32807, 32808),
+    (32809, 32810),
+    (32811, 32812),
+    (32813, 32814),
+    (32815, 32816),
+    (32817, 32818),
+    (32819, 32820),
+    (32821, 32822),
+    (65, 32960),
+    (66, 67),
+    (32823, 32824),
+    (32825, 32826),
+    (32827, 32828),
+    (32829, 32830),
+    (74, 71),
+    (77, 72),
+    (85, 33024),
+    (33088, 33152),
+    (34432, 75),
+    (76, 79),
+    (33216, 33280),
+    (78, 82),
+    (33344, 81),
+    (80, 33408),
+    (33472, 33536),
+    (33600, 33664),
+    (83, 84),
+    (33728, 33792),
+    (33856, 33920),
+    (86, 87),
+    (33984, 34048),
+    (34112, 34176),
+    (89, 90),
+    (34240, 34304),
+    (34368, 34496),
+    (65535, 92),
+    (93, 95),
+    (94, 98),
+    (34560, 97),
+    (96, 101),
+    (34624, 34688),
+    (34752, 34816),
+    (99, 100),
+    (34880, 34944),
+    (35008, 35072),
+    (102, 103),
+    (35136, 35200),
+    (35264, 35328)
+]
+
+const CCITT_BLACK_STATES: [(u32, u32); 104] = [
+    (1, 11),
+    (2, 10),
+    (3, 12),
+    (4, 13),
+    (16, 5),
+    (15, 6),
+    (7, 32780),
+    (20, 8),
+    (31, 9),
+    (33, 32768),
+    (32769, 32772),
+    (32771, 32770),
+    (32774, 32773),
+    (14, 32775),
+    (32777, 32776),
+    (32778, 32779),
+    (25, 17),
+    (18, 19),
+    (32781, 21),
+    (23, 32782),
+    (32783, 29),
+    (36, 22),
+    (71, 32784),
+    (24, 34),
+    (32785, 58),
+    (91, 26),
+    (27, 40),
+    (28, 38),
+    (32786, 61),
+    (43, 30),
+    (45, 32787),
+    (32, 50),
+    (32788, 49),
+    (32789, 54),
+    (46, 35),
+    (53, 32790),
+    (37, 55),
+    (32791, 60),
+    (69, 39),
+    (74, 32792),
+    (41, 65),
+    (42, 63),
+    (32793, 78),
+    (77, 44),
+    (32794, 32795),
+    (32796, 32797),
+    (47, 48),
+    (32798, 32799),
+    (32800, 32801),
+    (32802, 32803),
+    (51, 52),
+    (32804, 32805),
+    (32806, 32807),
+    (32808, 32809),
+    (32810, 32811),
+    (56, 57),
+    (32812, 32813),
+    (32814, 32815),
+    (59, 76),
+    (32816, 32817),
+    (32818, 32819),
+    (62, 68),
+    (32820, 81),
+    (79, 64),
+    (80, 32821),
+    (66, 32832),
+    (67, 84),
+    (32822, 83),
+    (82, 32823),
+    (70, 73),
+    (32824, 87),
+    (72, 75),
+    (32825, 32826),
+    (88, 32827),
+    (32828, 89),
+    (32829, 33024),
+    (32830, 32831),
+    (32896, 32960),
+    (90, 33088),
+    (33152, 33216),
+    (33280, 33344),
+    (33408, 33472),
+    (33536, 33600),
+    (33664, 33728),
+    (85, 86),
+    (33792, 33856),
+    (33920, 33984),
+    (34048, 34112),
+    (34176, 34240),
+    (34304, 34368),
+    (34432, 34496),
+    (65535, 92),
+    (93, 95),
+    (94, 98),
+    (34560, 97),
+    (96, 101),
+    (34624, 34688),
+    (34752, 34816),
+    (99, 100),
+    (34880, 34944),
+    (35008, 35072),
+    (102, 103),
+    (35136, 35200),
+    (35264, 35328)
+]
+
+const CCITT_MODE_STATES: [(u32, u32); 9] = [
+    (1, 32770),
+    (2, 4),
+    (3, 32769),
+    (5, 32768),
+    (32774, 32771),
+    (7, 6),
+    (32775, 32772),
+    (65535, 8),
+    (32776, 32773)
+]
+
+
+@derive(Copy)
+pub enum CcittEncodingMode {
+    Group4,
+    Group3_1D,
+    Group3_2D(u32),
+}
+
+@derive(Copy)
+pub struct CcittDecodeSettings {
+    pub columns: u32,
+    pub rows: u32,
+    pub end_of_block: bool,
+    pub end_of_line: bool,
+    pub rows_are_byte_aligned: bool,
+    pub encoding: CcittEncodingMode,
+    pub invert_black: bool,
+}
+
+priv struct CcittReader {
+    data: Vec<u8>,
+    bit_offset: u64,
+}
+
+priv struct CcittContext {
+    ref_changes: Vec<(u32, bool)>,
+    ref_pos: u32,
+    b1_idx: u32,
+    coding_changes: Vec<(u32, bool)>,
+    pixels_decoded: u32,
+    line_width: u32,
+    color_white: bool,
+    decoded_rows: u32,
+    settings: CcittDecodeSettings,
+}
+
+priv enum CcittMode {
+    Pass,
+    Horizontal,
+    Vertical(i32),
+}
+
+fn ccitt_bit_pos(r: CcittReader) -> u64 {
+    r.bit_offset % 8
+}
+
+fn ccitt_byte_pos(r: CcittReader) -> u64 {
+    r.bit_offset / 8
+}
+
+fn ccitt_at_end(r: CcittReader) -> bool {
+    ccitt_byte_pos(r) >= r.data.len()
+}
+
+fn ccitt_read_bit(mut r: CcittReader) -> u32 fails { PdfError } {
+    let byte_pos = ccitt_byte_pos(r)
+    if byte_pos >= r.data.len() {
+        fail PdfError.UnresolvedContent
+    }
+    let byte = r.data[byte_pos].to_u32()
+    let shift = 7 - ccitt_bit_pos(r)
+    r.bit_offset += 1
+    (byte >> shift.to_u32()) & 1
+}
+
+fn ccitt_read_bits(mut r: CcittReader, num_bits: u64) -> u32 fails { PdfError } {
+    let result: u32 = 0
+    for i in 0..num_bits {
+        let bit = ccitt_read_bit(mut r)?
+        let shift = num_bits - 1 - i
+        result = result | (bit << shift.to_u32())
+    }
+    result
+}
+
+fn ccitt_peek_bits(r: CcittReader, num_bits: u64) -> u32 fails { PdfError } {
+    if ccitt_byte_pos(r) >= r.data.len() {
+        fail PdfError.UnresolvedContent
+    }
+    let result: u32 = 0
+    for i in 0..num_bits {
+        let at = r.bit_offset + i
+        let byte_pos = at / 8
+        if byte_pos >= r.data.len() {
+            fail PdfError.UnresolvedContent
+        }
+        let bit = (r.data[byte_pos].to_u32() >> (7 - (at % 8)).to_u32()) & 1
+        let shift = num_bits - 1 - i
+        result = result | (bit << shift.to_u32())
+    }
+    result
+}
+
+fn ccitt_align(mut r: CcittReader) {
+    let bit_pos = ccitt_bit_pos(r)
+    if bit_pos != 0 {
+        r.bit_offset += 8 - bit_pos
+    }
+}
+
+fn ccitt_decode_run_inner(mut r: CcittReader, states: [(u32, u32)]) -> u32 fails { PdfError } {
+    let total: u32 = 0
+    let state: u64 = 0
+    loop {
+        let bit = ccitt_read_bit(mut r)?
+        let pair = states[state]
+        let transition = if bit == 0 { pair.0 } else { pair.1 }
+        if transition == CCITT_INVALID {
+            fail PdfError.UnresolvedContent
+        }
+        if transition & CCITT_TERMINAL != 0 {
+            let len = transition & CCITT_VALUE_MASK
+            total = std.u32.checked_add(total, len) ?? fail PdfError.UnresolvedContent
+            if len < 64 {
+                return total
+            }
+            state = 0
+        } else {
+            state = transition.to_u64()
+        }
+    }
+}
+
+fn ccitt_decode_white_run(mut r: CcittReader) -> u32 fails { PdfError } {
+    let first = try { ccitt_decode_run_inner(mut r, CCITT_WHITE_STATES)? }
+    match first {
+        .Ok(value) => value,
+        .Err(_) => ccitt_decode_run_inner(mut r, CCITT_BLACK_STATES)?,
+    }
+}
+
+fn ccitt_decode_black_run(mut r: CcittReader) -> u32 fails { PdfError } {
+    let first = try { ccitt_decode_run_inner(mut r, CCITT_BLACK_STATES)? }
+    match first {
+        .Ok(value) => value,
+        .Err(_) => ccitt_decode_run_inner(mut r, CCITT_WHITE_STATES)?,
+    }
+}
+
+fn ccitt_decode_run(mut r: CcittReader, white: bool) -> u32 fails { PdfError } {
+    if white {
+        ccitt_decode_white_run(mut r)?
+    } else {
+        ccitt_decode_black_run(mut r)?
+    }
+}
+
+fn ccitt_decode_mode(mut r: CcittReader) -> CcittMode fails { PdfError } {
+    let value = ccitt_decode_run_inner(mut r, CCITT_MODE_STATES)?
+    match value {
+        0 => CcittMode.Pass,
+        1 => CcittMode.Horizontal,
+        2 => CcittMode.Vertical(0),
+        3 => CcittMode.Vertical(1),
+        4 => CcittMode.Vertical(2),
+        5 => CcittMode.Vertical(3),
+        6 => CcittMode.Vertical(-1),
+        7 => CcittMode.Vertical(-2),
+        8 => CcittMode.Vertical(-3),
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn ccitt_read_eol_if_available(mut r: CcittReader) -> u64 {
+    let count: u64 = 0
+    loop {
+        let fill_bits: u64 = 0
+        while fill_bits < 24 {
+            let peeked = try { ccitt_peek_bits(r, fill_bits + 1)? }
+            match peeked {
+                .Ok(0) => fill_bits += 1,
+                _ => break,
+            }
+        }
+        if fill_bits >= 11 {
+            let terminator = try { ccitt_peek_bits(r, fill_bits + 1)? }
+            let is_eol = match terminator {
+                .Ok(1) => true,
+                _ => false,
+            }
+            if is_eol {
+                let consumed = try { ccitt_read_bits(mut r, fill_bits + 1)? }
+                if consumed is .Err(_) {
+                    return count
+                }
+                count += 1
+                continue
+            }
+        }
+        return count
+    }
+}
+
+fn ccitt_a0(ctx: CcittContext) -> Option<u32> {
+    if ctx.pixels_decoded == 0 {
+        .None
+    } else {
+        .Some(ctx.pixels_decoded)
+    }
+}
+
+fn ccitt_b1(ctx: CcittContext) -> u32 {
+    let index = ctx.b1_idx.to_u64()
+    if index < ctx.ref_changes.len() {
+        ctx.ref_changes[index].0
+    } else {
+        ctx.line_width
+    }
+}
+
+fn ccitt_b2(ctx: CcittContext) -> u32 {
+    let index = ctx.b1_idx.to_u64() + 1
+    if index < ctx.ref_changes.len() {
+        ctx.ref_changes[index].0
+    } else {
+        ctx.line_width
+    }
+}
+
+fn ccitt_update_b(mut ctx: CcittContext) {
+    let target_white = !ctx.color_white
+    let min_idx = match ccitt_a0(ctx) {
+        .Some(a) => a + 1,
+        .None => 0,
+    }
+    ctx.b1_idx = ctx.line_width
+    for i in ctx.ref_pos..ctx.ref_changes.len().to_u32() {
+        let change = ctx.ref_changes[i.to_u64()]
+        if change.0 < min_idx {
+            ctx.ref_pos = i + 1
+            continue
+        }
+        if change.1 == target_white {
+            ctx.b1_idx = i
+            break
+        }
+    }
+}
+
+fn ccitt_push_pixels(mut ctx: CcittContext, mut out: Vec<u8>, count: u32) {
+    let count = std.num.min(count, ctx.line_width - ctx.pixels_decoded)
+    if count == 0 {
+        return
+    }
+    let white = ctx.color_white != ctx.settings.invert_black
+    let byte = if white { 255u8 } else { 0u8 }
+    for _ in 0..count {
+        out.push(byte)
+    }
+    let is_change = if ctx.coding_changes.len() == 0 {
+        !ctx.color_white
+    } else {
+        ctx.coding_changes[ctx.coding_changes.len() - 1].1 != ctx.color_white
+    }
+    if is_change {
+        ctx.coding_changes.push((ctx.pixels_decoded, ctx.color_white))
+    }
+    ctx.pixels_decoded += count
+}
+
+fn ccitt_at_eol(ctx: CcittContext) -> bool {
+    match ccitt_a0(ctx) {
+        .Some(value) => value == ctx.line_width,
+        .None => 0 == ctx.line_width,
+    }
+}
+
+fn ccitt_next_line(mut ctx: CcittContext, mut r: CcittReader) fails { PdfError } {
+    if ctx.pixels_decoded != ctx.settings.columns {
+        fail PdfError.UnresolvedContent
+    }
+    let old_reference = std.mem.replace(mut ctx.ref_changes, [])
+    ctx.ref_changes = std.mem.replace(mut ctx.coding_changes, [])
+    ctx.coding_changes = old_reference
+    ctx.coding_changes = []
+    ctx.pixels_decoded = 0
+    ctx.ref_pos = 0
+    ctx.b1_idx = 0
+    ctx.color_white = true
+    ctx.decoded_rows += 1
+    if ctx.settings.rows_are_byte_aligned {
+        ccitt_align(mut r)
+    }
+    ccitt_update_b(mut ctx)
+}
+
+fn ccitt_decode_1d_line(mut ctx: CcittContext, mut r: CcittReader, mut out: Vec<u8>) fails { PdfError } {
+    while !ccitt_at_eol(ctx) {
+        let run = ccitt_decode_run(mut r, ctx.color_white)?
+        ccitt_push_pixels(mut ctx, mut out, run)
+        ctx.color_white = !ctx.color_white
+    }
+}
+
+fn ccitt_decode_2d_line(mut ctx: CcittContext, mut r: CcittReader, mut out: Vec<u8>) fails { PdfError } {
+    while !ccitt_at_eol(ctx) {
+        let mode = ccitt_decode_mode(mut r)?
+        match mode {
+            CcittMode.Pass => {
+                let a0 = ccitt_a0(ctx) ?? 0
+                let b2 = ccitt_b2(ctx)
+                ccitt_push_pixels(mut ctx, mut out, b2 - a0)
+                ccitt_update_b(mut ctx)
+            },
+            CcittMode.Vertical(offset) => {
+                let b1 = ccitt_b1(ctx)
+                let a1 = if offset >= 0 {
+                    std.u32.checked_add(b1, offset.to_u32()) ?? fail PdfError.UnresolvedContent
+                } else {
+                    std.u32.checked_sub(b1, (0 - offset).to_u32()) ?? fail PdfError.UnresolvedContent
+                }
+                let a0 = ccitt_a0(ctx) ?? 0
+                ccitt_push_pixels(mut ctx, mut out, std.u32.checked_sub(a1, a0) ?? fail PdfError.UnresolvedContent)
+                ctx.color_white = !ctx.color_white
+                ccitt_update_b(mut ctx)
+            },
+            CcittMode.Horizontal => {
+                let first = ccitt_decode_run(mut r, ctx.color_white)?
+                ccitt_push_pixels(mut ctx, mut out, first)
+                ctx.color_white = !ctx.color_white
+                let second = ccitt_decode_run(mut r, ctx.color_white)?
+                ccitt_push_pixels(mut ctx, mut out, second)
+                ctx.color_white = !ctx.color_white
+                ccitt_update_b(mut ctx)
+            },
+        }
+    }
+}
+
+fn ccitt_group3_check_eob(ctx: CcittContext, mut r: CcittReader) -> bool {
+    let eol_count = ccitt_read_eol_if_available(mut r)
+    if ctx.settings.end_of_block && eol_count >= 6 {
+        return true
+    }
+    ctx.decoded_rows == ctx.settings.rows || ccitt_at_end(r)
+}
+
+fn ccitt_decode_inner(move data: Vec<u8>, move settings: CcittDecodeSettings, mut out: Vec<u8>, mut ctx: CcittContext) fails { PdfError } {
+    let r = CcittReader { data: data, bit_offset: 0 }
+    match settings.encoding {
+        CcittEncodingMode.Group4 => {
+            loop {
+                let eofb = try { ccitt_peek_bits(r, 24)? }
+                let at_eofb = match eofb {
+                    .Ok(CCITT_EOFB) => true,
+                    _ => false,
+                }
+                if settings.end_of_block && at_eofb {
+                    let _ignored = ccitt_read_bits(mut r, 24)?
+                    break
+                }
+                if ctx.decoded_rows == settings.rows || ccitt_at_end(r) {
+                    break
+                }
+                ccitt_decode_2d_line(mut ctx, mut r, mut out)?
+                ccitt_next_line(mut ctx, mut r)?
+            }
+        },
+        CcittEncodingMode.Group3_1D => {
+            let _initial = ccitt_read_eol_if_available(mut r)
+            loop {
+                ccitt_decode_1d_line(mut ctx, mut r, mut out)?
+                ccitt_next_line(mut ctx, mut r)?
+                if ccitt_group3_check_eob(ctx, mut r) {
+                    break
+                }
+            }
+        },
+        CcittEncodingMode.Group3_2D(_) => {
+            let _initial = ccitt_read_eol_if_available(mut r)
+            loop {
+                let tag = ccitt_read_bit(mut r)?
+                if tag == 1 {
+                    ccitt_decode_1d_line(mut ctx, mut r, mut out)?
+                } else {
+                    ccitt_decode_2d_line(mut ctx, mut r, mut out)?
+                }
+                ccitt_next_line(mut ctx, mut r)?
+                if ccitt_group3_check_eob(ctx, mut r) {
+                    break
+                }
+            }
+        },
+    }
+    ccitt_align(mut r)
+}
+
+pub fn ccitt_decode_luma8(move data: Vec<u8>, move settings: CcittDecodeSettings) -> Option<Vec<u8>> {
+    let estimated = settings.columns.to_u64() * settings.rows.to_u64()
+    let out: Vec<u8> = if estimated <= 64000000 { Vec.with_capacity(estimated) } else { [] }
+    let ctx = CcittContext {
+        ref_changes: [],
+        ref_pos: 0,
+        b1_idx: 0,
+        coding_changes: [],
+        pixels_decoded: 0,
+        line_width: settings.columns,
+        color_white: true,
+        decoded_rows: 0,
+        settings: settings,
+    }
+    let result = try { ccitt_decode_inner(move data, move settings, mut out, mut ctx)? }
+    match result {
+        .Ok(()) => .Some(out),
+        .Err(_) => {
+            if ctx.decoded_rows == 0 {
+                .None
+            } else {
+                .Some(out)
+            }
+        },
+    }
+}
+
+test "ccitt group3 1d decodes white rows" {
+    let decoded = ccitt_decode_luma8([156, 192], CcittDecodeSettings {
+        columns: 8,
+        rows: 2,
+        end_of_block: false,
+        end_of_line: false,
+        rows_are_byte_aligned: false,
+        encoding: CcittEncodingMode.Group3_1D,
+        invert_black: false,
+    }) ?? []
+    assert decoded.len() == 16
+    for byte in decoded {
+        assert byte == 255
+    }
+}
+
+test "ccitt group4 decodes vertical and horizontal modes" {
+    let decoded = ccitt_decode_luma8([147, 81, 64], CcittDecodeSettings {
+        columns: 8,
+        rows: 2,
+        end_of_block: false,
+        end_of_line: false,
+        rows_are_byte_aligned: false,
+        encoding: CcittEncodingMode.Group4,
+        invert_black: false,
+    }) ?? []
+    assert decoded.len() == 16
+    for i in 0..8 {
+        assert decoded[i] == 255
+        assert decoded[i + 8] == 0
+    }
+}
+
+test "ccitt invert black flips output samples" {
+    let decoded = ccitt_decode_luma8([240], CcittDecodeSettings {
+        columns: 8,
+        rows: 4,
+        end_of_block: false,
+        end_of_line: false,
+        rows_are_byte_aligned: false,
+        encoding: CcittEncodingMode.Group4,
+        invert_black: true,
+    }) ?? []
+    assert decoded.len() == 32
+    for byte in decoded {
+        assert byte == 0
+    }
+}
+
+test "ccitt group4 stops at end of facsimile block" {
+    let decoded = ccitt_decode_luma8([128, 8, 0, 128, 255], CcittDecodeSettings {
+        columns: 8,
+        rows: 20,
+        end_of_block: true,
+        end_of_line: false,
+        rows_are_byte_aligned: false,
+        encoding: CcittEncodingMode.Group4,
+        invert_black: false,
+    }) ?? []
+    assert decoded.len() == 8
+    for byte in decoded {
+        assert byte == 255
+    }
+}
+
+test "ccitt malformed inputs never trap and keep row shape" {
+    for seed in 0..64 {
+        let state = seed * 1103515245 + 12345
+        let data: Vec<u8> = []
+        for i in 0..17 {
+            state = (state * 1664525 + 1013904223 + i) % 4294967296
+            data.push((state % 256).to_u8())
+        }
+        let mode = if seed % 3 == 0 {
+            CcittEncodingMode.Group4
+        } else if seed % 3 == 1 {
+            CcittEncodingMode.Group3_1D
+        } else {
+            CcittEncodingMode.Group3_2D(2)
+        }
+        let decoded = ccitt_decode_luma8(move data, CcittDecodeSettings {
+            columns: 8,
+            rows: 4,
+            end_of_block: true,
+            end_of_line: false,
+            rows_are_byte_aligned: seed % 2 == 0,
+            encoding: mode,
+            invert_black: seed % 5 == 0,
+        })
+        if decoded is .Some(bytes) {
+            assert bytes.len() <= 32
+        }
+    }
+}

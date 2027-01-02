@@ -62,18 +62,20 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
-## hayro-cmap 0.1.0 and hayro-postscript 0.1.0
+## hayro-cmap 0.1.0, hayro-postscript 0.1.0, and hayro-ccitt 0.3.0
 
 The Blood CMap implementation in `blood/font/hayro.blood` is a port of the
 hayro-cmap 0.1.0 and hayro-postscript 0.1.0 crate surfaces used by pdfdelta,
-including the decompressed embedded CMap table data. These crates are licensed
-under Apache-2.0 OR MIT; this project uses the MIT license option.
+including the decompressed embedded CMap table data. The Blood CCITT decoder in
+`blood/extract/ccitt.blood` is a port of hayro-ccitt 0.3.0. These crates are
+licensed under Apache-2.0 OR MIT; this project uses the MIT license option.
 
 Sources:
 
 - <https://github.com/LaurenzV/hayro>
 - <https://crates.io/crates/hayro-cmap/0.1.0>
 - <https://crates.io/crates/hayro-postscript/0.1.0>
+- <https://crates.io/crates/hayro-ccitt/0.3.0>
 
 Copyright (c) The Hayro Authors
 

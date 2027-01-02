@@ -3376,6 +3376,11 @@ fn extraction_decoded_stream_for_inline(ext: Extraction, inline_index: u64) -> O
     if dct {
         return .Some((dictionary, raw.1, true))
     }
+    if extraction_single_ccitt_filter(ext, dictionary) {
+        let decoded = extraction_decode_ccitt_image(ext, dictionary, raw.1) ?? return .None
+        dict_set(mut dictionary, std.bytes.of_str("BitsPerComponent"), PdfObj.Integer(8))
+        return .Some((dictionary, decoded, false))
+    }
     let decoded_result = try { decode_validated_stream_bytes(dictionary, raw.1, ext.pdf.limits.max_decoded_stream_bytes)? }
     match decoded_result {
         .Ok(bytes) => .Some((dictionary, bytes, false)),
@@ -3467,7 +3472,56 @@ fn extraction_image_color_components(ext: Extraction, dictionary: PdfDictPairs) 
                 0
             }
         },
+        .Ok(PdfObj.Array(items)) => {
+            if items.len() > 0 {
+                match items[0].clone() {
+                    PdfObj.Name(name) => {
+                        if name == std.bytes.of_str("Indexed") || name == std.bytes.of_str("I") { 1 } else { 0 }
+                    },
+                    _ => 0,
+                }
+            } else {
+                0
+            }
+        },
         _ => 0,
+    }
+}
+
+
+fn extraction_indexed_decode_mode(ext: Extraction, dictionary: PdfDictPairs, bits: u32) -> u8 {
+    let value = match dict_get(dictionary, std.bytes.of_str("Decode")) {
+        .Some(v) => v,
+        .None => match dict_get(dictionary, std.bytes.of_str("D")) {
+            .Some(v) => v,
+            .None => return 0,
+        },
+    }
+    let resolved = try { extraction_resolve_value(ext, value)? }
+    let values = match resolved {
+        .Ok(PdfObj.Array(items)) => items,
+        _ => return 2,
+    }
+    if values.len() != 2 {
+        return 2
+    }
+    let low_result = try { extraction_number_value(ext, values[0].clone())? }
+    let high_result = try { extraction_number_value(ext, values[1].clone())? }
+    let low = match low_result {
+        .Ok(value) => value,
+        .Err(_) => return 2,
+    }
+    let high = match high_result {
+        .Ok(value) => value,
+        .Err(_) => return 2,
+    }
+    let maximum = ((1 << bits) - 1).to_f64()
+    if low == 0.0 && high == maximum {
+        0
+    } else if low == maximum && high == 0.0 {
+        1
+    } else {
+        2
     }
 }
 
@@ -3520,6 +3574,325 @@ fn extraction_image_decode_mode(ext: Extraction, dictionary: PdfDictPairs, compo
     mode
 }
 
+
+
+
+fn extraction_image_decode_pairs(ext: Extraction, dictionary: PdfDictPairs) -> Option<Vec<(f32, f32)>> {
+    let value = dict_get(dictionary, std.bytes.of_str("Decode"))
+    if value.is_none() {
+        value = dict_get(dictionary, std.bytes.of_str("D"))
+    }
+    let value = value ?? return .None
+    let result = try { extraction_resolve_value(ext, value)? }
+    let resolved = match result {
+        .Ok(object) => object,
+        .Err(_) => return .None,
+    }
+    let items = match resolved {
+        PdfObj.Array(items) => items,
+        _ => return .None,
+    }
+    if items.len() == 0 || items.len() % 2 != 0 {
+        return .None
+    }
+    let out: Vec<(f32, f32)> = Vec.with_capacity(items.len() / 2)
+    for index in 0..items.len() / 2 {
+        let low_result = try { extraction_number_value(ext, items[index * 2].clone())? }
+        let high_result = try { extraction_number_value(ext, items[index * 2 + 1].clone())? }
+        let low = match low_result {
+            .Ok(number) => number.to_f32(),
+            .Err(_) => return .None,
+        }
+        let high = match high_result {
+            .Ok(number) => number.to_f32(),
+            .Err(_) => return .None,
+        }
+        out.push((low, high))
+    }
+    .Some(out)
+}
+
+fn extraction_f32_to_u8(value: f32) -> u8 {
+    let clamped = std.num.clamp(value, 0.0f32, 1.0f32)
+    (clamped * 255.0f32 + 0.5f32).to_u8()
+}
+
+fn extraction_decode_custom_rgb(data: [u8], width: u32, height: u32, components: u64, bits: u32, decode: [(f32, f32)]) -> Option<Vec<u8>> {
+    if components != 1 && components != 3 || decode.len() < components || bits == 0 || bits > 16 {
+        return .None
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0 || pixels > 16000000 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(pixels * 3)
+    let maximum = if bits >= 32 { 4294967295.0f32 } else { ((1 << bits) - 1).to_f32() }
+    let bit_offset: u64 = 0
+    for row in 0..height {
+        for column in 0..width {
+            let values: Vec<u8> = Vec.with_capacity(components)
+            for component in 0..components {
+                let sample: u32 = if bits == 8 {
+                    let at = (row.to_u64() * width.to_u64() + column.to_u64()) * components + component
+                    if at >= data.len() {
+                        return .None
+                    }
+                    data[at].to_u32()
+                } else {
+                    let value = extraction_packed_sample(data, bit_offset, bits.to_u64())
+                    bit_offset += bits.to_u64()
+                    value
+                }
+                let pair = decode[component]
+                let interpolated = pair.0 + (sample.to_f32() - 0.0f32) * (pair.1 - pair.0) / (maximum - 0.0f32)
+                values.push(extraction_f32_to_u8(interpolated))
+            }
+            if components == 1 {
+                out.push(values[0])
+                out.push(values[0])
+                out.push(values[0])
+            } else {
+                out.push(values[0])
+                out.push(values[1])
+                out.push(values[2])
+            }
+        }
+        if bits != 8 && bit_offset % 8 != 0 {
+            bit_offset += 8 - bit_offset % 8
+        }
+    }
+    .Some(out)
+}
+
+fn extraction_indexed_palette(ext: Extraction, dictionary: PdfDictPairs) -> Option<Vec<u8>> {
+    let value = dict_get(dictionary, std.bytes.of_str("ColorSpace"))
+    if value.is_none() {
+        value = dict_get(dictionary, std.bytes.of_str("CS"))
+    }
+    let resolved_result = try { extraction_resolve_value(ext, value ?? return .None)? }
+    let resolved = match resolved_result {
+        .Ok(object) => object,
+        .Err(_) => return .None,
+    }
+    let items = match resolved.clone() {
+        PdfObj.Array(items) => items,
+        _ => return .None,
+    }
+    if items.len() != 4 {
+        return .None
+    }
+    let indexed = match items[0].clone() {
+        PdfObj.Name(name) => name == std.bytes.of_str("Indexed") || name == std.bytes.of_str("I"),
+        _ => false,
+    }
+    if !indexed {
+        return .None
+    }
+    let base_components = match items[1].clone() {
+        PdfObj.Name(name) => {
+            if name == std.bytes.of_str("DeviceRGB") || name == std.bytes.of_str("RGB") {
+                3
+            } else if name == std.bytes.of_str("DeviceGray") || name == std.bytes.of_str("G") {
+                1
+            } else {
+                return .None
+            }
+        },
+        _ => return .None,
+    }
+    let hival_result = try { extraction_integer_value(ext, items[2].clone())? }
+    let hival = match hival_result {
+        .Ok(number) => {
+            if number < 0 { return .None }
+            std.num.min(number, 255).to_u64()
+        },
+        .Err(_) => return .None,
+    }
+    let lookup_result = try { extraction_resolve_value(ext, items[3].clone())? }
+    let lookup = match lookup_result {
+        .Ok(object) => object,
+        .Err(_) => return .None,
+    }
+    let bytes: Option<Vec<u8>> = match lookup.clone() {
+        PdfObj.String(bytes) => .Some(bytes),
+        PdfObj.Stream(stream_dictionary, stream_data, _) => {
+            let decoded = try { decode_validated_stream_bytes(stream_dictionary, stream_data, ext.pdf.limits.max_decoded_stream_bytes)? }
+            match decoded {
+                .Ok(bytes) => .Some(bytes),
+                .Err(_) => .None,
+            }
+        },
+        _ => .None,
+    }
+    let bytes = bytes ?? return .None
+    let entries = hival + 1
+    if bytes.len() < entries * base_components {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(entries * 3)
+    for index in 0..entries {
+        let at = index * base_components
+        if base_components == 3 {
+            out.push(bytes[at])
+            out.push(bytes[at + 1])
+            out.push(bytes[at + 2])
+        } else {
+            out.push(bytes[at])
+            out.push(bytes[at])
+            out.push(bytes[at])
+        }
+    }
+    .Some(out)
+}
+
+
+fn extraction_decode_custom_indexed_rgb(data: [u8], width: u32, height: u32, bits: u32, pair: (f32, f32), palette: [u8]) -> Option<Vec<u8>> {
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0 || pixels > 16000000 || palette.len() % 3 != 0 || bits == 0 || bits > 16 {
+        return .None
+    }
+    let entries = palette.len() / 3
+    let out: Vec<u8> = Vec.with_capacity(pixels * 3)
+    let maximum = if bits >= 32 { 4294967295.0f32 } else { ((1 << bits) - 1).to_f32() }
+    let bit_offset: u64 = 0
+    for row in 0..height {
+        for column in 0..width {
+            let sample: u32 = if bits == 8 {
+                let at = row.to_u64() * width.to_u64() + column.to_u64()
+                if at >= data.len() {
+                    return .None
+                }
+                data[at].to_u32()
+            } else {
+                let value = extraction_packed_sample(data, bit_offset, bits.to_u64())
+                bit_offset += bits.to_u64()
+                value
+            }
+            let interpolated = pair.0 + sample.to_f32() * (pair.1 - pair.0) / maximum
+            let hival = (entries - 1).to_f32()
+            let palette_index = (std.num.clamp(interpolated, 0.0f32, hival) + 0.5f32).to_u64() * 3
+            out.push(palette[palette_index])
+            out.push(palette[palette_index + 1])
+            out.push(palette[palette_index + 2])
+        }
+        if bits != 8 && bit_offset % 8 != 0 {
+            bit_offset += 8 - bit_offset % 8
+        }
+    }
+    .Some(out)
+}
+
+fn extraction_decode_indexed_rgb(data: [u8], width: u32, height: u32, bits: u32, invert: bool, palette: [u8]) -> Option<Vec<u8>> {
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0 || pixels > 16000000 || palette.len() % 3 != 0 {
+        return .None
+    }
+    let entries = palette.len() / 3
+    let out: Vec<u8> = Vec.with_capacity(pixels * 3)
+    if bits == 8 {
+        if data.len() < pixels {
+            return .None
+        }
+        for index in 0..pixels {
+            let sample = data[index].to_u32()
+            let sample = if invert { 255 - sample } else { sample }
+            let palette_index = std.num.min(sample.to_u64(), entries - 1) * 3
+            out.push(palette[palette_index])
+            out.push(palette[palette_index + 1])
+            out.push(palette[palette_index + 2])
+        }
+        return .Some(out)
+    }
+    if bits == 0 || bits > 16 {
+        return .None
+    }
+    let bit_offset: u64 = 0
+    for _row in 0..height {
+        for _column in 0..width {
+            let sample = extraction_packed_sample(data, bit_offset, bits.to_u64())
+            bit_offset += bits.to_u64()
+            let max = if bits >= 32 { 4294967295 } else { (1 << bits) - 1 }
+            let sample = if invert { max - sample } else { sample }
+            let palette_index = std.num.min(sample.to_u64(), entries - 1) * 3
+            out.push(palette[palette_index])
+            out.push(palette[palette_index + 1])
+            out.push(palette[palette_index + 2])
+        }
+        if bit_offset % 8 != 0 {
+            bit_offset += 8 - bit_offset % 8
+        }
+    }
+    .Some(out)
+}
+
+fn extraction_packed_sample(data: [u8], bit_offset: u64, bits: u64) -> u32 {
+    if bit_offset + bits > data.len() * 8 {
+        return 0
+    }
+    let value: u32 = 0
+    for i in 0..bits {
+        let at = bit_offset + i
+        let bit = (data[at / 8].to_u32() >> (7 - (at % 8)).to_u32()) & 1
+        value = (value << 1) | bit
+    }
+    value
+}
+
+fn extraction_scaled_sample(sample: u32, bits: u32, invert: bool) -> u8 {
+    let max = if bits >= 32 { 4294967295 } else { (1 << bits) - 1 }
+    let sample = if invert { max - sample } else { sample }
+    if bits == 1 {
+        return if sample == 0 { 0u8 } else { 255u8 }
+    }
+    if bits == 2 {
+        return (sample * 85).to_u8()
+    }
+    if bits == 4 {
+        return (sample * 17).to_u8()
+    }
+    if bits == 16 {
+        return ((sample * 255 + 32767) / 65535).to_u8()
+    }
+    let maximum = max.to_u64()
+    ((sample.to_u64() * 255 + maximum / 2) / maximum).to_u8()
+}
+
+fn extraction_decode_packed_rgb(data: [u8], width: u32, height: u32, components: u64, bits: u32, invert: bool) -> Option<Vec<u8>> {
+    if bits == 0 || bits > 16 || bits == 8 || components == 0 {
+        return .None
+    }
+    if width.to_u64() * height.to_u64() > 16000000 {
+        return .None
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    let out: Vec<u8> = Vec.with_capacity(pixels * 3)
+    let bit_offset: u64 = 0
+    for _row in 0..height {
+        for _column in 0..width {
+            if components == 1 {
+                let sample = extraction_packed_sample(data, bit_offset, bits.to_u64())
+                let value = extraction_scaled_sample(sample, bits, invert)
+                out.push(value)
+                out.push(value)
+                out.push(value)
+                bit_offset += bits.to_u64()
+            } else if components == 3 {
+                for _component in 0..3 {
+                    let sample = extraction_packed_sample(data, bit_offset, bits.to_u64())
+                    out.push(extraction_scaled_sample(sample, bits, invert))
+                    bit_offset += bits.to_u64()
+                }
+            } else {
+                return .None
+            }
+        }
+        if bit_offset % 8 != 0 {
+            bit_offset += 8 - bit_offset % 8
+        }
+    }
+    .Some(out)
+}
+
 fn extraction_invert_bytes(move data: Vec<u8>) -> Vec<u8> {
     for i in 0..data.len() {
         data[i] = (255 - data[i].to_u64()).to_u8()
@@ -3555,6 +3928,117 @@ fn extraction_single_dct_filter(ext: Extraction, dictionary: PdfDictPairs) -> bo
     }
 }
 
+
+fn extraction_single_ccitt_filter(ext: Extraction, dictionary: PdfDictPairs) -> bool {
+    let value = match dict_get(dictionary, std.bytes.of_str("Filter")) {
+        .Some(v) => v,
+        .None => match dict_get(dictionary, std.bytes.of_str("F")) {
+            .Some(v) => v,
+            .None => return false,
+        },
+    }
+    let resolved = try { extraction_resolve_value(ext, value)? }
+    match resolved {
+        .Ok(PdfObj.Name(name)) => {
+            name == std.bytes.of_str("CCITTFaxDecode") || name == std.bytes.of_str("CCF")
+        },
+        .Ok(PdfObj.Array(items)) => {
+            if items.len() != 1 {
+                return false
+            }
+            match items[0].clone() {
+                PdfObj.Name(name) => {
+                    name == std.bytes.of_str("CCITTFaxDecode") || name == std.bytes.of_str("CCF")
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn extraction_ccitt_params_dict(ext: Extraction, dictionary: PdfDictPairs) -> PdfDictPairs {
+    let value = match dict_get(dictionary, std.bytes.of_str("DecodeParms")) {
+        .Some(v) => v,
+        .None => match dict_get(dictionary, std.bytes.of_str("DP")) {
+            .Some(v) => v,
+            .None => return dict_new(),
+        },
+    }
+    let resolved_result = try { extraction_resolve_value(ext, value)? }
+    let resolved = match resolved_result {
+        .Ok(object) => object,
+        .Err(_) => return dict_new(),
+    }
+    match resolved.clone() {
+        PdfObj.Dictionary(pairs) => pairs,
+        PdfObj.Array(items) => {
+            if items.len() != 1 {
+                return dict_new()
+            }
+            let inner_result = try { extraction_resolve_value(ext, items[0].clone())? }
+            match inner_result {
+                .Ok(PdfObj.Dictionary(pairs)) => pairs,
+                _ => dict_new(),
+            }
+        },
+        _ => dict_new(),
+    }
+}
+
+fn extraction_ccitt_integer_param(ext: Extraction, dictionary: PdfDictPairs, key: [u8], default: i64) -> i64 {
+    let value = dict_get(dictionary, key) ?? return default
+    let result = try { extraction_integer_value(ext, value)? }
+    match result {
+        .Ok(number) => number,
+        .Err(_) => default,
+    }
+}
+
+fn extraction_ccitt_bool_param(ext: Extraction, dictionary: PdfDictPairs, key: [u8], default: bool) -> bool {
+    let value = dict_get(dictionary, key) ?? return default
+    let resolved = try { extraction_resolve_value(ext, value)? }
+    match resolved {
+        .Ok(PdfObj.Boolean(flag)) => flag,
+        _ => default,
+    }
+}
+
+fn extraction_decode_ccitt_image(ext: Extraction, dictionary: PdfDictPairs, move data: Vec<u8>) -> Option<Vec<u8>> {
+    let width = extraction_image_dimension(ext, dictionary, std.bytes.of_str("Width"), std.bytes.of_str("W")) ?? return .None
+    let height = extraction_image_dimension(ext, dictionary, std.bytes.of_str("Height"), std.bytes.of_str("H")) ?? return .None
+    let params = extraction_ccitt_params_dict(ext, dictionary)
+    let columns_signed = extraction_ccitt_integer_param(ext, params, std.bytes.of_str("Columns"), 1728)
+    if columns_signed <= 0 || columns_signed > 4294967295 || columns_signed.to_u64() != width.to_u64() {
+        return .None
+    }
+    let rows_signed = extraction_ccitt_integer_param(ext, params, std.bytes.of_str("Rows"), height.to_i64())
+    if rows_signed < 0 || rows_signed > 4294967295 {
+        return .None
+    }
+    let k = extraction_ccitt_integer_param(ext, params, std.bytes.of_str("K"), 0)
+    let encoding = if k < 0 {
+        CcittEncodingMode.Group4
+    } else if k == 0 {
+        CcittEncodingMode.Group3_1D
+    } else {
+        CcittEncodingMode.Group3_2D(k.to_u32())
+    }
+    let decoded = ccitt_decode_luma8(move data, CcittDecodeSettings {
+        columns: width,
+        rows: rows_signed.to_u32(),
+        end_of_block: extraction_ccitt_bool_param(ext, params, std.bytes.of_str("EndOfBlock"), true),
+        end_of_line: extraction_ccitt_bool_param(ext, params, std.bytes.of_str("EndOfLine"), false),
+        rows_are_byte_aligned: extraction_ccitt_bool_param(ext, params, std.bytes.of_str("EncodedByteAlign"), false),
+        encoding: encoding,
+        invert_black: extraction_ccitt_bool_param(ext, params, std.bytes.of_str("BlackIs1"), false),
+    }) ?? return .None
+    if decoded.len() < width.to_u64() * height.to_u64() {
+        return .None
+    }
+    .Some(decoded)
+}
+
 fn extraction_decoded_stream_for_image(ext: Extraction, reference: ObjectRef) -> Option<(PdfDictPairs, Vec<u8>, bool)> {
     let raw_result = try { backend_raw_stream(ext.pdf, reference)? }
     let raw = match raw_result {
@@ -3564,6 +4048,12 @@ fn extraction_decoded_stream_for_image(ext: Extraction, reference: ObjectRef) ->
     let dct = extraction_single_dct_filter(ext, raw.0)
     if dct {
         return .Some((raw.0, raw.1, true))
+    }
+    if extraction_single_ccitt_filter(ext, raw.0) {
+        let decoded = extraction_decode_ccitt_image(ext, raw.0, raw.1) ?? return .None
+        let ccitt_dictionary = raw.0.clone()
+        dict_set(mut ccitt_dictionary, std.bytes.of_str("BitsPerComponent"), PdfObj.Integer(8))
+        return .Some((ccitt_dictionary, decoded, false))
     }
     let decoded_result = try { decode_validated_stream_bytes(raw.0, raw.1, ext.pdf.limits.max_decoded_stream_bytes)? }
     match decoded_result {
@@ -3603,6 +4093,14 @@ enum DecodedImageAlpha {
     Absent,
     Unsupported,
     Bytes(Vec<u8>),
+}
+
+fn extraction_rgb_first_channel(rgb: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(rgb.len() / 3)
+    for index in 0..rgb.len() / 3 {
+        out.push(rgb[index * 3])
+    }
+    out
 }
 
 fn extraction_image_alpha_bytes(
@@ -3654,17 +4152,23 @@ fn extraction_image_alpha_bytes(
         return DecodedImageAlpha.Unsupported
     }
     let bpc = extraction_encoded_dimension(ext, mask_dict, std.bytes.of_str("BitsPerComponent")) ?? return DecodedImageAlpha.Unsupported
-    if bpc != 8 {
+    if bpc == 0 || bpc > 16 {
         return DecodedImageAlpha.Unsupported
     }
     let pixels = width.to_u64() * height.to_u64()
     let mode = extraction_image_decode_mode(ext, mask_dict, 1)
-    if mode == 2 {
-        return DecodedImageAlpha.Unsupported
-    }
     if pair.2 {
         let channel = extraction_decode_jpeg_channel(mask_data, width, height, mode == 1) ?? return DecodedImageAlpha.Unsupported
         return DecodedImageAlpha.Bytes(channel)
+    }
+    if mode == 2 {
+        let pairs = extraction_image_decode_pairs(ext, mask_dict) ?? return DecodedImageAlpha.Unsupported
+        let rgb = extraction_decode_custom_rgb(mask_data, width, height, 1, bpc, pairs) ?? return DecodedImageAlpha.Unsupported
+        return DecodedImageAlpha.Bytes(extraction_rgb_first_channel(rgb))
+    }
+    if bpc != 8 {
+        let rgb = extraction_decode_packed_rgb(mask_data, width, height, 1, bpc, mode == 1) ?? return DecodedImageAlpha.Unsupported
+        return DecodedImageAlpha.Bytes(extraction_rgb_first_channel(rgb))
     }
     if mask_data.len() != pixels {
         return DecodedImageAlpha.Unsupported
@@ -3693,19 +4197,41 @@ fn extraction_decoded_image_rgba_hash(ext: Extraction, move pair: (PdfDictPairs,
         return .None
     }
     let bpc = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("BitsPerComponent")) ?? return .None
-    if bpc != 8 {
+    if bpc == 0 || bpc > 16 {
         return .None
     }
-    let mode = extraction_image_decode_mode(ext, dictionary, components)
-    if mode == 2 {
-        return .None
+    let indexed_palette = extraction_indexed_palette(ext, dictionary)
+    let mode = if indexed_palette.is_some() {
+        extraction_indexed_decode_mode(ext, dictionary, bpc)
+    } else {
+        extraction_image_decode_mode(ext, dictionary, components)
     }
     if !is_dct {
-        if data.len() < pixels * components {
-            return .None
-        }
-        if mode == 1 {
-            data = extraction_invert_bytes(move data)
+        if indexed_palette is .Some(palette) {
+            if mode == 2 {
+                let decode_pairs = extraction_image_decode_pairs(ext, dictionary) ?? return .None
+                if decode_pairs.len() < 1 {
+                    return .None
+                }
+                data = extraction_decode_custom_indexed_rgb(data, width, height, bpc, decode_pairs[0], palette) ?? return .None
+            } else {
+                data = extraction_decode_indexed_rgb(data, width, height, bpc, mode == 1, palette) ?? return .None
+            }
+            components = 3
+        } else if mode == 2 {
+            let decode_pairs = extraction_image_decode_pairs(ext, dictionary) ?? return .None
+            data = extraction_decode_custom_rgb(data, width, height, components, bpc, decode_pairs) ?? return .None
+            components = 3
+        } else if bpc == 8 {
+            if data.len() < pixels * components {
+                return .None
+            }
+            if mode == 1 {
+                data = extraction_invert_bytes(move data)
+            }
+        } else {
+            data = extraction_decode_packed_rgb(data, width, height, components, bpc, mode == 1) ?? return .None
+            components = 3
         }
     }
     let alpha = extraction_image_alpha_bytes(ext, dictionary, width, height)
@@ -7240,4 +7766,39 @@ test "inline image abbreviations normalize filters and color spaces" {
         .Some(PdfObj.Name(name)) => assert name == std.bytes.of_str("FlateDecode"),
         _ => assert false,
     }
+}
+
+test "packed low bit images expand rows with byte alignment" {
+    let decoded = extraction_decode_packed_rgb([0xaa, 0x55], 8, 2, 1, 1, false) ?? []
+    assert decoded.len() == 48
+    for index in 0..8 {
+        let expected = if index % 2 == 0 { 255u8 } else { 0u8 }
+        assert decoded[index * 3] == expected
+        assert decoded[index * 3 + 1] == expected
+        assert decoded[index * 3 + 2] == expected
+    }
+    for index in 0..8 {
+        let expected = if index % 2 == 0 { 0u8 } else { 255u8 }
+        assert decoded[24 + index * 3] == expected
+    }
+}
+
+test "custom image decode arrays use f32 interpolation" {
+    let decoded = extraction_decode_custom_rgb([20], 1, 1, 1, 8, [(0.2f32, 0.8f32)]) ?? []
+    assert decoded.len() == 3
+    assert decoded[0] == 63
+    assert decoded[1] == 63
+    assert decoded[2] == 63
+}
+
+test "custom indexed decode selects nearest palette entries" {
+    let palette: Vec<u8> = [255, 0, 0, 0, 255, 0]
+    let black = extraction_decode_custom_indexed_rgb([0], 1, 1, 8, (0.0f32, 1.0f32), palette) ?? []
+    let green = extraction_decode_custom_indexed_rgb([255], 1, 1, 8, (0.0f32, 1.0f32), palette) ?? []
+    assert black.len() == 3
+    assert black[0] == 255
+    assert black[1] == 0
+    assert green.len() == 3
+    assert green[0] == 0
+    assert green[1] == 255
 }
