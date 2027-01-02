@@ -2222,7 +2222,7 @@ priv fn mask_digits(text: str) -> str {
 }
 
 /// `furniture_changes`: compares the furniture streams of two revisions.
-priv fn furniture_changes(old: TokenStream, new: TokenStream) -> Vec<FurnitureChange> {
+pub fn furniture_changes(old: TokenStream, new: TokenStream) -> Vec<FurnitureChange> {
     // Membership maps keyed by text; their iteration order is unobservable
     // because only lookups happen.
     let new_texts: Set<str> = Set.new()

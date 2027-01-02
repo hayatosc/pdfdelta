@@ -62,6 +62,7 @@ pub struct OrderCandidates {
 pub struct SideCandidates {
     pub candidates: OrderCandidates,
     pub visible: GlyphDocument,
+    pub paint_inventory: Vec<NonTextPaint>,
     pub built: Vec<u32>,
 }
 
@@ -375,7 +376,29 @@ pub fn baseline_layout(document: GlyphDocument) -> (Vec<pdfdelta.Line>, Vec<pdfd
     (lines, blocks)
 }
 
+fn clone_non_text_paint(paint: NonTextPaint) -> NonTextPaint {
+    NonTextPaint {
+        page: paint.page,
+        render_order: paint.render_order,
+        bounds: paint.bounds,
+        content_stream: paint.content_stream,
+        operator_index: paint.operator_index,
+        kind: paint.kind,
+        identity: match paint.identity { .Some(v) => .Some(v.clone()), .None => .None },
+        shape: match paint.shape { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+}
+
+fn clone_paint_inventory(paints: [NonTextPaint]) -> Vec<NonTextPaint> {
+    let out: Vec<NonTextPaint> = []
+    for paint in paints {
+        out.push(clone_non_text_paint(paint))
+    }
+    out
+}
+
 pub fn order_candidates_for_document(move document: GlyphDocument) -> SideCandidates needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let paint_inventory = clone_paint_inventory(document.non_text_paint_bounds)
     let visible = visible_document(move document)
     let lines = pdfdelta.reconstruct_lines_parallel(visible, pdfdelta.line_options_default())?
     let blocks = pdfdelta.reconstruct_blocks_parallel(visible, lines, pdfdelta.block_options_default())?
@@ -387,6 +410,7 @@ pub fn order_candidates_for_document(move document: GlyphDocument) -> SideCandid
     SideCandidates {
         candidates: OrderCandidates { layout, stream, baseline },
         visible: retained,
+        paint_inventory,
         built: [],
     }
 }

@@ -401,9 +401,38 @@ fn cli_parse_font_identity(value: str, mut identities: Vec<(Vec<u8>, Vec<u8>)>) 
     external_font_identities_insert(mut identities, std.bytes.of_str(base), std.bytes.of_str(parts[1]))?
 }
 
-fn flow_extract_document_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> GlyphDocument fails { PdfError } {
+fn clone_extraction_issue(issue: ExtractionIssue) -> ExtractionIssue {
+    ExtractionIssue { kind: issue.kind, scope: issue.scope, description: issue.description.clone() }
+}
+
+fn append_extraction_issues(base: [ExtractionIssue], extra: [ExtractionIssue]) -> Vec<ExtractionIssue> {
+    let out: Vec<ExtractionIssue> = []
+    for issue in base {
+        out.push(clone_extraction_issue(issue))
+    }
+    for issue in extra {
+        out.push(clone_extraction_issue(issue))
+    }
+    out
+}
+
+struct FlowPairResult {
+    pair: OrderPair,
+    old_issues: Vec<ExtractionIssue>,
+    new_issues: Vec<ExtractionIssue>,
+    old_paint_issues: u64,
+    new_paint_issues: u64,
+    old_glyph_name_pages: Vec<u32>,
+    new_glyph_name_pages: Vec<u32>,
+}
+
+fn flow_extract_outcome_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TextExtractionOutcome fails { PdfError } {
     let pdf = backend_load_with_password(data, parse_limits_default(), password)?
-    let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
+    extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
+}
+
+fn flow_extract_document_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> GlyphDocument fails { PdfError } {
+    let outcome = flow_extract_outcome_password(data, password, move identities, limit_scale)?
     if outcome.issues.len() > 0 {
         fail PdfError.UnresolvedContent
     }
@@ -423,10 +452,28 @@ fn flow_extract_order_pair(
     new_password: Option<str>,
     move new_identities: Vec<(Vec<u8>, Vec<u8>)>,
     limit_scale: f64,
-) -> OrderPair needs { std.tasks.Tasks } fails { PdfError } {
-    let old_document = flow_extract_document_password(old_data, old_password, move old_identities, limit_scale)?
-    let new_document = flow_extract_document_password(new_data, new_password, move new_identities, limit_scale)?
-    order_pair_from_documents(move old_document, move new_document)?
+) -> FlowPairResult needs { std.tasks.Tasks } fails { PdfError } {
+    let old_outcome = flow_extract_outcome_password(old_data, old_password, move old_identities, limit_scale)?
+    let new_outcome = flow_extract_outcome_password(new_data, new_password, move new_identities, limit_scale)?
+    let old_side = order_candidates_for_document(move old_outcome.document)?
+    let new_side = order_candidates_for_document(move new_outcome.document)?
+    let paint = paint_comparison_issues(old_side.paint_inventory, new_side.paint_inventory)
+    let old_paint_count = if paint.0.len() > 0 { 1 } else { 0 }
+    let new_paint_count = if paint.1.len() > 0 { 1 } else { 0 }
+    let pair = order_pair_from_sides(move old_side, move new_side)?
+    FlowPairResult {
+        pair,
+        old_issues: append_extraction_issues(old_outcome.issues, paint.0),
+        new_issues: append_extraction_issues(new_outcome.issues, paint.1),
+        old_paint_issues: old_paint_count,
+        new_paint_issues: new_paint_count,
+        old_glyph_name_pages: old_outcome.glyph_name_identity_pages.clone(),
+        new_glyph_name_pages: new_outcome.glyph_name_identity_pages.clone(),
+    }
+}
+
+fn empty_flow_side_report() -> FlowSideReport {
+    FlowSideReport { issues: [], paint_issues: 0, glyph_name_identity_pages: [] }
 }
 
 fn order_uncertain_pages(pages: [PageOrderEvidence]) -> std.Set<u32> {
@@ -749,7 +796,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             let old_bytes = cli_read_input(old_path)?
             let new_bytes = cli_read_input(new_path)?
             let result = provide { std.tasks.PoolTasks } {
-                let pair = flow_extract_order_pair(
+                let extracted_pair = flow_extract_order_pair(
                     std.bytes.Bytes.view_of(old_bytes),
                     old_password,
                     old_identities.clone(),
@@ -758,8 +805,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     new_identities.clone(),
                     limit_scale,
                 )?
-                let diff_result = diff(pair.old.tokens, pair.new.tokens)
-                (pair, diff_result)
+                let diff_result = diff(extracted_pair.pair.old.tokens, extracted_pair.pair.new.tokens)
+                (extracted_pair, diff_result)
             }
             match result.1 {
                 .Err(_error) => {
@@ -767,18 +814,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     3
                 },
                 .Ok(d) => {
-                    let assessments = assess_changes(result.0.old.tokens, result.0.new.tokens, d, order_uncertain_pages(result.0.old_pages), order_uncertain_pages(result.0.new_pages))
-                    let formatting = formatting_changes(result.0.old.tokens, result.0.new.tokens, d.spine)
+                    let assessments = assess_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d, order_uncertain_pages(result.0.pair.old_pages), order_uncertain_pages(result.0.pair.new_pages))
+                    let formatting = formatting_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d.spine)
                     let stats = d.stats()
                     let detected = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes > 0
+                    let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone() }
+                    let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone() }
                     if json_path is .Some(report_path) {
-                        let report = flow_compact_json(result.0.old, result.0.new, d, assessments, formatting)
+                        let report = flow_compact_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting)
                         std.sys.Fs.write_atomic(report_path, std.bytes.of_str(report))?
                     }
                     if output_path is .Some(report_path) {
-                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0.old, result.0.new, result.0.old_pages, result.0.new_pages, d, assessments, formatting)))?
+                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting)))?
                     } else if !quiet {
-                        write_stdout(flow_human_report(result.0.old, result.0.new, result.0.old_pages, result.0.new_pages, d, assessments, formatting))?
+                        write_stdout(flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting))?
                     }
                     if detected { 1 } else { 0 }
                 },
@@ -969,7 +1018,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     let empty_new: std.Set<u32> = std.Set.new()
                     let assessments = assess_changes(result.0.tokens, result.1.tokens, d, empty_old, empty_new)
                     let formatting = formatting_changes(result.0.tokens, result.1.tokens, d.spine)
-                    let report = flow_compact_json(result.0, result.1, d, assessments, formatting)
+                    let report = flow_compact_json(result.0, result.1, empty_flow_side_report(), empty_flow_side_report(), d, assessments, formatting)
                     std.sys.Fs.write_atomic(args[3], std.bytes.of_str(report))?
                     0
                 },
