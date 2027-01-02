@@ -1841,6 +1841,7 @@ pub struct SimpleFontDecoder {
     priv standard_symbol_table: bool,
     priv fallback_mappings: Vec<UnicodeMapping>,
     priv type3_identity_glyph_ids: Option<Vec<(u8, u16)>>,
+    priv is_type3: bool,
     priv name_identities: Vec<(u8, Vec<u8>)>,
     priv ascent: f64,
     priv descent: f64,
@@ -1986,6 +1987,10 @@ pub fn simplefont_decode(dec: SimpleFontDecoder, input: [u8], max_output_glyphs:
         glyphs.push(decoded_glyph(dec, code, move mapping)?)
     }
     glyphs
+}
+
+pub fn simplefont_is_type3(dec: SimpleFontDecoder) -> bool {
+    dec.is_type3
 }
 
 pub fn simplefont_cmap_entry_count(dec: SimpleFontDecoder) -> u64 {
@@ -2186,6 +2191,7 @@ pub fn simplefont_load(pdf: ParsedPdfDoc, font: PdfObj, limits: FontDecoderLimit
             standard_symbol_table: encoding.standard_symbol_table,
             fallback_mappings: fallback_mappings,
             type3_identity_glyph_ids: type3_identity_glyph_ids,
+            is_type3: subtype is SimpleSubtype.Type3,
             name_identities: name_identities,
             ascent: ascent,
             descent: descent,
@@ -9917,4 +9923,9 @@ test "font decoder dispatch forwards simple decode and metrics" {
     assert fontdecoder_writing_mode(decoder) == WritingMode.Horizontal
     assert fontdecoder_ascent_1000_em(decoder) == expected_ascent
     assert fontdecoder_descent_1000_em(decoder) == expected_descent
+}
+
+test "reports type3 simple fonts for image inventory fallback" {
+    let loaded = simplefont_load(mock_pdf_empty(), standard_type3_font(), test_limits())?
+    assert simplefont_is_type3(loaded.decoder)
 }

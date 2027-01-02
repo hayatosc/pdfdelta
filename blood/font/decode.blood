@@ -92,6 +92,13 @@ pub fn fontdecoder_cmap_entry_count(decoder: FontDecoder) -> u64 {
     }
 }
 
+pub fn fontdecoder_is_type3(decoder: FontDecoder) -> bool {
+    match decoder {
+        FontDecoder.Composite(_) => false,
+        FontDecoder.Simple(dec) => simplefont_is_type3(dec),
+    }
+}
+
 pub fn fontdecoder_writing_mode(decoder: FontDecoder) -> WritingMode {
     match decoder {
         FontDecoder.Composite(dec) => composite_writing_mode(dec),

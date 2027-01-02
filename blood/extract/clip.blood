@@ -5485,6 +5485,7 @@ priv fn wittest_op(move name: Vec<u8>) -> pdfdelta.Operation {
         operator: name,
         index: 0,
         inline_image_digest: std.Option.None,
+        inline_image: std.Option.None,
     }
 }
 
@@ -5835,6 +5836,7 @@ test "clip witness retention prices capacities and origin ownership" {
                 operator: op.operator.clone(),
                 index: op.index + 1,
                 inline_image_digest: op.inline_image_digest.clone(),
+                inline_image: op.inline_image.clone(),
             })
         } else {
             mutated.push(op.clone())

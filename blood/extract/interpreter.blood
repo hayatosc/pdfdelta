@@ -1326,6 +1326,7 @@ pub struct Resources {
 pub struct EncodedImageOccurrence {
     pub page: u32,
     pub reference: ObjectRef,
+    pub inline_index: u64,
     pub transform: Matrix,
     pub valid_transform: bool,
 }
@@ -1400,6 +1401,7 @@ pub struct Extraction {
     pub non_text_paint_bounds: Vec<NonTextPaint>,
     pub page_has_unexamined_image: bool,
     pub encoded_image_occurrences: Vec<EncodedImageOccurrence>,
+    pub inline_images: Vec<InlineImageData>,
     pub encoded_image_unsupported_pages: Vec<u32>,
     pub encoded_image_pages: Vec<(u32, str)>,
     pub pixel_image_pages: Vec<(u32, str)>,
@@ -1476,6 +1478,7 @@ fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extr
         non_text_paint_bounds: [],
         page_has_unexamined_image: false,
         encoded_image_occurrences: [],
+        inline_images: [],
         encoded_image_unsupported_pages: [],
         encoded_image_pages: [],
         pixel_image_pages: [],
@@ -2066,7 +2069,7 @@ fn extraction_interpret_stream(
         }
         released = keep_from
         let operation_arg = if run.len() == 0 {
-            std.mem.replace(mut operations[index], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None })
+            std.mem.replace(mut operations[index], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None, inline_image: .None })
         } else {
             operations[index].clone()
         }
@@ -2144,7 +2147,7 @@ fn extraction_freeze_path_source(
     let owned: Vec<Operation> = []
     let i = first
     while i < end {
-        owned.push(std.mem.replace(mut operations[i], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None }))
+        owned.push(std.mem.replace(mut operations[i], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None, inline_image: .None }))
         i = i + 1
     }
     frozenpath_new(owned, matrix, origin, even_odd)
@@ -2274,7 +2277,11 @@ fn extraction_apply_operation(
 ) fails { PdfError } {
     let operator = operation.operator.view_of()
     if op_eq(operator, "BI") {
-        extraction_mark_encoded_image_unsupported(mut ext, page)
+        if operation.inline_image is .Some(inline) {
+            extraction_record_encoded_inline_image(mut ext, page, inline.clone(), page_geometry, state)
+        } else {
+            extraction_mark_encoded_image_unsupported(mut ext, page)
+        }
         extraction_note_unexamined_image(mut ext, page_geometry, state)?
         let bounds = paintbounds_image_paint_bounds(page_geometry, state)
         if bounds.is_none() {
@@ -2563,7 +2570,7 @@ fn extraction_apply_operation(
     }
     if op_eq(operator, "gs") {
         extraction_start_text_run(mut ext, mut state)
-        extraction_apply_ext_gstate(mut ext, operation, resources, mut state)?
+        extraction_apply_ext_gstate(mut ext, operation, resources, page, mut state)?
         return
     }
     if op_eq(operator, "Tj") {
@@ -2604,6 +2611,7 @@ fn extraction_apply_operation(
         let issue_start = ext.issues.len()
         let paint_start = ext.non_text_paint_bounds.len()
         let encoded_occurrence_start = ext.encoded_image_occurrences.len()
+        let inline_image_start = ext.inline_images.len()
         let encoded_unsupported_start = ext.encoded_image_unsupported_pages.len()
         let saved_render_order = ext.render_order
         let result = extraction_invoke_xobject(mut ext, name, operation, stream, page, page_geometry, resources, state, form_depth)
@@ -2649,6 +2657,7 @@ fn extraction_apply_operation(
                 ext.render_order = saved_render_order
                 ext.non_text_paint_bounds.truncate(paint_start)
                 ext.encoded_image_occurrences.truncate(encoded_occurrence_start)
+                ext.inline_images.truncate(inline_image_start)
                 ext.encoded_image_unsupported_pages.truncate(encoded_unsupported_start)
                 extraction_start_text_run(mut ext, mut state)
                 extraction_record_non_text_paint(mut ext, page, stream, operation, failure.bounds, NonTextPaintKind.Opaque, .None, .None)
@@ -2681,6 +2690,14 @@ fn extraction_apply_operation(
         }
         state.compatibility_depth = state.compatibility_depth - 1
         return
+    }
+    if op_in(operator, ["scn", "SCN"]) {
+        for operand in operation.operands {
+            if operand is Operand.Name(_) {
+                extraction_mark_encoded_image_unsupported(mut ext, page)
+                break
+            }
+        }
     }
     if is_ignored_operator(operator) || state.compatibility_depth > 0 {
         return
@@ -3242,11 +3259,148 @@ fn extraction_encoded_base_transform(page_geometry: PageGeometry, state: Interpr
     }
 }
 
+
+fn inline_operand_pdf_object(move value: Operand, depth: u64) -> Option<PdfObj> {
+    if depth > 8 {
+        return .None
+    }
+    match move value {
+        Operand.Number(number) => .Some(PdfObj.Real(number)),
+        Operand.Name(name) => .Some(PdfObj.Name(name)),
+        Operand.PdfString(text) => .Some(PdfObj.String(text)),
+        Operand.Array(items) => {
+            let out: Vec<PdfObj> = Vec.with_capacity(items.len())
+            for item in move items {
+                out.push(inline_operand_pdf_object(item, depth + 1) ?? return .None)
+            }
+            .Some(PdfObj.Array(out))
+        },
+        Operand.Dictionary(entries) => {
+            let out = dict_new()
+            for entry in move entries {
+                let object = inline_operand_pdf_object(entry.1, depth + 1) ?? return .None
+                dict_set(mut out, entry.0.clone(), object)
+            }
+            .Some(PdfObj.Dictionary(out))
+        },
+        Operand.Boolean(value) => .Some(PdfObj.Boolean(value)),
+        Operand.Null => .Some(PdfObj.Null),
+    }
+}
+
+fn inline_image_pdf_dictionary(move entries: Vec<(Vec<u8>, Operand)>) -> Option<PdfDictPairs> {
+    let out = dict_new()
+    for entry in move entries {
+        let object = inline_operand_pdf_object(move entry.1, 0) ?? return .None
+        dict_set(mut out, entry.0.clone(), object)
+    }
+    .Some(out)
+}
+
+fn extraction_inline_image_parts(ext: Extraction, inline_index: u64) -> Option<(PdfDictPairs, Vec<u8>)> {
+    if inline_index == 0 || inline_index > ext.inline_images.len() {
+        return .None
+    }
+    let inline = ext.inline_images[inline_index - 1].clone()
+    let dictionary = inline_image_pdf_dictionary(inline.entries) ?? return .None
+    .Some((dictionary, inline.data))
+}
+
+
+fn inline_image_filter_name(name: Vec<u8>) -> Vec<u8> {
+    if std.slice.eq(name, std.bytes.of_str("AHx")) { return std.bytes.of_str("ASCIIHexDecode") }
+    if std.slice.eq(name, std.bytes.of_str("A85")) { return std.bytes.of_str("ASCII85Decode") }
+    if std.slice.eq(name, std.bytes.of_str("LZW")) { return std.bytes.of_str("LZWDecode") }
+    if std.slice.eq(name, std.bytes.of_str("Fl")) { return std.bytes.of_str("FlateDecode") }
+    if std.slice.eq(name, std.bytes.of_str("RL")) { return std.bytes.of_str("RunLengthDecode") }
+    if std.slice.eq(name, std.bytes.of_str("CCF")) { return std.bytes.of_str("CCITTFaxDecode") }
+    if std.slice.eq(name, std.bytes.of_str("G")) { return std.bytes.of_str("DeviceGray") }
+    if std.slice.eq(name, std.bytes.of_str("RGB")) { return std.bytes.of_str("DeviceRGB") }
+    if std.slice.eq(name, std.bytes.of_str("CMYK")) { return std.bytes.of_str("DeviceCMYK") }
+    if std.slice.eq(name, std.bytes.of_str("I")) { return std.bytes.of_str("Indexed") }
+    name.clone()
+}
+
+fn inline_normalized_object(move value: PdfObj) -> PdfObj {
+    match move value {
+        PdfObj.Name(name) => PdfObj.Name(inline_image_filter_name(name)),
+        PdfObj.Array(items) => {
+            let out: Vec<PdfObj> = Vec.with_capacity(items.len())
+            for item in move items {
+                out.push(inline_normalized_object(move item))
+            }
+            PdfObj.Array(out)
+        },
+        PdfObj.Dictionary(pairs) => {
+            let out = dict_new()
+            for pair in move pairs.pairs {
+                dict_set(mut out, pair.0.clone(), inline_normalized_object(move pair.1))
+            }
+            PdfObj.Dictionary(out)
+        },
+        other => other,
+    }
+}
+
+fn inline_image_normalized_dictionary(move dictionary: PdfDictPairs) -> PdfDictPairs {
+    let out = dict_new()
+    for pair in move dictionary.pairs {
+        let key = if std.slice.eq(pair.0, std.bytes.of_str("W")) {
+            std.bytes.of_str("Width")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("H")) {
+            std.bytes.of_str("Height")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("BPC")) {
+            std.bytes.of_str("BitsPerComponent")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("CS")) {
+            std.bytes.of_str("ColorSpace")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("F")) {
+            std.bytes.of_str("Filter")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("D")) {
+            std.bytes.of_str("Decode")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("DP")) {
+            std.bytes.of_str("DecodeParms")
+        } else if std.slice.eq(pair.0, std.bytes.of_str("IM")) {
+            std.bytes.of_str("ImageMask")
+        } else {
+            pair.0.clone()
+        }
+        dict_set(mut out, key, inline_normalized_object(move pair.1))
+    }
+    out
+}
+
+fn extraction_decoded_stream_for_inline(ext: Extraction, inline_index: u64) -> Option<(PdfDictPairs, Vec<u8>, bool)> {
+    let raw = extraction_inline_image_parts(ext, inline_index) ?? return .None
+    let dictionary = inline_image_normalized_dictionary(move raw.0)
+    let dct = extraction_single_dct_filter(ext, dictionary)
+    if dct {
+        return .Some((dictionary, raw.1, true))
+    }
+    let decoded_result = try { decode_validated_stream_bytes(dictionary, raw.1, ext.pdf.limits.max_decoded_stream_bytes)? }
+    match decoded_result {
+        .Ok(bytes) => .Some((dictionary, bytes, false)),
+        .Err(_) => .None,
+    }
+}
+
+fn extraction_record_encoded_inline_image(mut ext: Extraction, page: u32, move inline: InlineImageData, page_geometry: PageGeometry, state: InterpreterState) {
+    let transform = extraction_encoded_base_transform(page_geometry, state)
+    ext.inline_images.push(inline)
+    ext.encoded_image_occurrences.push(EncodedImageOccurrence {
+        page,
+        reference: ObjectRef { object_number: 0, generation: 0 },
+        inline_index: ext.inline_images.len(),
+        transform: if transform is .Some(matrix) { matrix } else { matrix_identity() },
+        valid_transform: transform.is_some(),
+    })
+}
+
 fn extraction_record_encoded_image(mut ext: Extraction, page: u32, reference: ObjectRef, page_geometry: PageGeometry, state: InterpreterState) {
     let transform = extraction_encoded_base_transform(page_geometry, state)
     ext.encoded_image_occurrences.push(EncodedImageOccurrence {
         page,
         reference,
+        inline_index: 0,
         transform: if transform is .Some(matrix) { matrix } else { matrix_identity() },
         valid_transform: transform.is_some(),
     })
@@ -3260,16 +3414,23 @@ fn extraction_mark_encoded_image_unsupported(mut ext: Extraction, page: u32) {
 
 fn extraction_encoded_dimension(ext: Extraction, dictionary: PdfDictPairs, key: [u8]) -> Option<u32> {
     let value = dict_get(dictionary, key) ?? return .None
-    let result = try { extraction_integer_value(ext, value)? }
+    let result = try { extraction_number_value(ext, value)? }
     match result {
         .Ok(number) => {
-            if number <= 0 || number > 4294967295 {
+            if !std.f64.is_finite(number) || number <= 0.0 || number > 4294967295.0 || std.f64.fract(number) != 0.0 {
                 .None
             } else {
                 .Some(number.to_u32())
             }
         },
         .Err(_) => .None,
+    }
+}
+
+fn extraction_image_dimension(ext: Extraction, dictionary: PdfDictPairs, full: [u8], short: [u8]) -> Option<u32> {
+    match extraction_encoded_dimension(ext, dictionary, full) {
+        .Some(value) => .Some(value),
+        .None => extraction_encoded_dimension(ext, dictionary, short),
     }
 }
 
@@ -3366,12 +3527,76 @@ fn extraction_invert_bytes(move data: Vec<u8>) -> Vec<u8> {
     data
 }
 
-fn extraction_decoded_stream_for_image(ext: Extraction, reference: ObjectRef) -> Option<(PdfDictPairs, Vec<u8>)> {
-    let result = try { backend_decoded_stream(ext.pdf, reference)? }
-    match result {
-        .Ok(pair) => .Some(pair),
+fn extraction_single_dct_filter(ext: Extraction, dictionary: PdfDictPairs) -> bool {
+    let value = match dict_get(dictionary, std.bytes.of_str("Filter")) {
+        .Some(v) => v,
+        .None => match dict_get(dictionary, std.bytes.of_str("F")) {
+            .Some(v) => v,
+            .None => return false,
+        },
+    }
+    let resolved = try { extraction_resolve_value(ext, value)? }
+    match resolved {
+        .Ok(PdfObj.Name(name)) => {
+            name == std.bytes.of_str("DCTDecode") || name == std.bytes.of_str("DCT")
+        },
+        .Ok(PdfObj.Array(items)) => {
+            if items.len() != 1 {
+                return false
+            }
+            match items[0].clone() {
+                PdfObj.Name(name) => {
+                    name == std.bytes.of_str("DCTDecode") || name == std.bytes.of_str("DCT")
+                },
+                _ => false,
+            }
+        },
+        _ => false,
+    }
+}
+
+fn extraction_decoded_stream_for_image(ext: Extraction, reference: ObjectRef) -> Option<(PdfDictPairs, Vec<u8>, bool)> {
+    let raw_result = try { backend_raw_stream(ext.pdf, reference)? }
+    let raw = match raw_result {
+        .Ok(pair) => pair,
+        .Err(_) => return .None,
+    }
+    let dct = extraction_single_dct_filter(ext, raw.0)
+    if dct {
+        return .Some((raw.0, raw.1, true))
+    }
+    let decoded_result = try { decode_validated_stream_bytes(raw.0, raw.1, ext.pdf.limits.max_decoded_stream_bytes)? }
+    match decoded_result {
+        .Ok(bytes) => .Some((raw.0, bytes, false)),
         .Err(_) => .None,
     }
+}
+
+
+fn extraction_decode_jpeg_rgba(data: [u8]) -> Option<(u32, u32, Vec<u8>)> {
+    let caps = image.Caps { max_pixels: 16000000, max_chunks: 4096 }
+    let result = try { image.jpeg_decode_with(data, caps, image.JpegOptions { scale: 8, conversion: image.JpegConversion.Pillow })? }
+    match result {
+        .Ok(decoded) => .Some((decoded.w, decoded.h, decoded.pixels)),
+        .Err(_) => .None,
+    }
+}
+
+fn extraction_decode_jpeg_channel(data: [u8], width: u32, height: u32, invert: bool) -> Option<Vec<u8>> {
+    let decoded = extraction_decode_jpeg_rgba(data) ?? return .None
+    if decoded.0 != width || decoded.1 != height {
+        return .None
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if decoded.2.len() != pixels * 4 {
+        return .None
+    }
+    let out: Vec<u8> = Vec.with_capacity(pixels)
+    for index in 0..pixels {
+        let value = decoded.2[index * 4]
+        out.push(if invert { (255 - value.to_u64()).to_u8() } else { value })
+    }
+    .Some(out)
 }
 
 enum DecodedImageAlpha {
@@ -3433,21 +3658,29 @@ fn extraction_image_alpha_bytes(
         return DecodedImageAlpha.Unsupported
     }
     let pixels = width.to_u64() * height.to_u64()
+    let mode = extraction_image_decode_mode(ext, mask_dict, 1)
+    if mode == 2 {
+        return DecodedImageAlpha.Unsupported
+    }
+    if pair.2 {
+        let channel = extraction_decode_jpeg_channel(mask_data, width, height, mode == 1) ?? return DecodedImageAlpha.Unsupported
+        return DecodedImageAlpha.Bytes(channel)
+    }
     if mask_data.len() != pixels {
         return DecodedImageAlpha.Unsupported
     }
-    match extraction_image_decode_mode(ext, mask_dict, 1) {
-        0 => return DecodedImageAlpha.Bytes(mask_data),
-        1 => return DecodedImageAlpha.Bytes(extraction_invert_bytes(move mask_data)),
-        _ => return DecodedImageAlpha.Unsupported,
+    if mode == 0 {
+        return DecodedImageAlpha.Bytes(mask_data)
     }
+    return DecodedImageAlpha.Bytes(extraction_invert_bytes(move mask_data))
 }
 
-fn extraction_decoded_image_rgba_hash(ext: Extraction, move pair: (PdfDictPairs, Vec<u8>)) -> Option<str> {
+fn extraction_decoded_image_rgba_hash(ext: Extraction, move pair: (PdfDictPairs, Vec<u8>, bool)) -> Option<str> {
     let dictionary = pair.0
     let data = pair.1
-    let width = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Width")) ?? return .None
-    let height = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Height")) ?? return .None
+    let is_dct = pair.2
+    let width = extraction_image_dimension(ext, dictionary, std.bytes.of_str("Width"), std.bytes.of_str("W")) ?? return .None
+    let height = extraction_image_dimension(ext, dictionary, std.bytes.of_str("Height"), std.bytes.of_str("H")) ?? return .None
     let pixels = width.to_u64() * height.to_u64()
     if pixels == 0 || pixels > 16000000 {
         return .None
@@ -3463,13 +3696,17 @@ fn extraction_decoded_image_rgba_hash(ext: Extraction, move pair: (PdfDictPairs,
     if bpc != 8 {
         return .None
     }
-    if data.len() != pixels * components {
+    let mode = extraction_image_decode_mode(ext, dictionary, components)
+    if mode == 2 {
         return .None
     }
-    match extraction_image_decode_mode(ext, dictionary, components) {
-        0 => {},
-        1 => data = extraction_invert_bytes(move data),
-        _ => return .None,
+    if !is_dct {
+        if data.len() < pixels * components {
+            return .None
+        }
+        if mode == 1 {
+            data = extraction_invert_bytes(move data)
+        }
     }
     let alpha = extraction_image_alpha_bytes(ext, dictionary, width, height)
     let has_alpha = false
@@ -3481,6 +3718,28 @@ fn extraction_decoded_image_rgba_hash(ext: Extraction, move pair: (PdfDictPairs,
             has_alpha = true
             alpha_bytes = bytes
         },
+    }
+    if is_dct {
+        let decoded = extraction_decode_jpeg_rgba(data) ?? return .None
+        if decoded.0 != width || decoded.1 != height || decoded.2.len() != pixels * 4 {
+            return .None
+        }
+        let rgba = decoded.2
+        for index in 0..pixels {
+            let at = index * 4
+            if mode == 1 {
+                rgba[at] = (255 - rgba[at].to_u64()).to_u8()
+                rgba[at + 1] = (255 - rgba[at + 1].to_u64()).to_u8()
+                rgba[at + 2] = (255 - rgba[at + 2].to_u64()).to_u8()
+            }
+            rgba[at + 3] = if has_alpha { alpha_bytes[index] } else { 255u8 }
+        }
+        let hasher = identityhasher_new()
+        identityhasher_raw(mut hasher, std.bytes.of_str("decoded-rgba8-sha256-v1"))
+        encoded_hasher_u32be(mut hasher, width)
+        encoded_hasher_u32be(mut hasher, height)
+        identityhasher_raw(mut hasher, rgba)
+        return .Some(identityhasher_finish_hex(move hasher))
     }
     let hasher = identityhasher_new()
     identityhasher_raw(mut hasher, std.bytes.of_str("decoded-rgba8-sha256-v1"))
@@ -3530,9 +3789,13 @@ fn extraction_finish_decoded_image_page(ext: Extraction, page: u32) -> Option<st
     let total_pixels: u64 = 0
     let hashes: Vec<(u32, u32, str)> = []
     for occurrence in occurrences {
-        let pair = extraction_decoded_stream_for_image(ext, occurrence.reference) ?? return .None
-        let width = extraction_encoded_dimension(ext, pair.0, std.bytes.of_str("Width")) ?? return .None
-        let height = extraction_encoded_dimension(ext, pair.0, std.bytes.of_str("Height")) ?? return .None
+        let pair = if occurrence.inline_index == 0 {
+            extraction_decoded_stream_for_image(ext, occurrence.reference) ?? return .None
+        } else {
+            extraction_decoded_stream_for_inline(ext, occurrence.inline_index) ?? return .None
+        }
+        let width = extraction_image_dimension(ext, pair.0, std.bytes.of_str("Width"), std.bytes.of_str("W")) ?? return .None
+        let height = extraction_image_dimension(ext, pair.0, std.bytes.of_str("Height"), std.bytes.of_str("H")) ?? return .None
         let pixels = width.to_u64() * height.to_u64()
         total_pixels = std.u64.saturating_add(total_pixels, pixels)
         if pixels == 0 || pixels > 16000000 || total_pixels > 64000000 {
@@ -3572,18 +3835,23 @@ fn extraction_finish_encoded_image_page(ext: Extraction, page: u32) -> Option<st
         if !occurrence.valid_transform {
             return .None
         }
-        let raw_result = try { backend_raw_stream(ext.pdf, occurrence.reference)? }
-        if raw_result is .Err(_) {
+        let raw: Option<(PdfDictPairs, Vec<u8>)> = if occurrence.inline_index == 0 {
+            let raw_result = try { backend_raw_stream(ext.pdf, occurrence.reference)? }
+            match raw_result {
+                .Ok(pair) => .Some(pair),
+                .Err(_) => .None,
+            }
+        } else {
+            extraction_inline_image_parts(ext, occurrence.inline_index)
+        }
+        if raw.is_none() {
             return .None
         }
-        let raw = match raw_result {
-            .Ok(pair) => pair,
-            .Err(_) => return .None,
-        }
-        let dictionary = raw.0
-        let data = raw.1
-        let width = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Width")) ?? return .None
-        let height = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Height")) ?? return .None
+        let pair = raw ?? return .None
+        let dictionary = pair.0
+        let data = pair.1
+        let width = extraction_image_dimension(ext, dictionary, std.bytes.of_str("Width"), std.bytes.of_str("W")) ?? return .None
+        let height = extraction_image_dimension(ext, dictionary, std.bytes.of_str("Height"), std.bytes.of_str("H")) ?? return .None
         if extraction_encoded_image_mask(ext, dictionary) {
             return .None
         }
@@ -3608,8 +3876,8 @@ fn extraction_finish_encoded_image_page(ext: Extraction, page: u32) -> Option<st
         if !matrix_is_finite(transform) {
             return .None
         }
-        let memo_key = encoded_object_key(occurrence.reference)
-        let identity = encoded_image_stream_identity(ext.pdf, .Some(memo_key), dictionary, data, 0, mut state) ?? return .None
+        let memo_key = if occurrence.inline_index == 0 { encoded_object_key(occurrence.reference) } else { 0 }
+        let identity = encoded_image_stream_identity(ext.pdf, if occurrence.inline_index == 0 { .Some(memo_key) } else { .None }, dictionary, data, 0, mut state) ?? return .None
         identityhasher_raw(mut hasher, [105, 109, 97, 103, 101, 0])
         encoded_hasher_u32be(mut hasher, occurrence_index)
         encoded_hasher_f64be(mut hasher, transform.a)
@@ -4164,7 +4432,7 @@ fn extraction_show_text(
         fail PdfError.UnresolvedContent
     }
     let font = state.graphics.font ?? fail PdfError.UnresolvedContent
-    let run = extraction_decode_font(mut ext, font, bytes)?
+    let run = extraction_decode_font(mut ext, font, bytes, page)?
     if run.glyph_name_identity {
         sorted_u32_insert(mut ext.glyph_name_identity_pages, page)
     }
@@ -4207,7 +4475,7 @@ fn extraction_show_text_array(
     }
     let font = state.graphics.font ?? fail PdfError.UnresolvedContent
     let empty: Vec<u8> = []
-    let writing_mode = extraction_decode_font(mut ext, font, empty)?.writing_mode
+    let writing_mode = extraction_decode_font(mut ext, font, empty, page)?.writing_mode
     for item in items {
         match item {
             Operand.PdfString(bytes) => {
@@ -4518,7 +4786,7 @@ fn bound_font_lookup(cache: Vec<(BoundFontKey, BoundFont)>, key: BoundFontKey) -
 }
 
 /// decode_font (lines 2896-3086).
-fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]) -> DecodedRun fails { PdfError } {
+fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8], page: u32) -> DecodedRun fails { PdfError } {
     let key = selection.cache_key.clone()
     if font_cache_index(ext.font_cache, key).is_none() {
         if ext.font_cache.len() >= ext.limits.max_fonts {
@@ -4573,6 +4841,9 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
     let remaining_mapped_text_bytes = txt_saturating_sub_u64(ext.limits.max_total_decoded_bytes, ext.decoded_bytes)
     let cached_index = font_cache_index(ext.font_cache, key) ?? fail PdfError.UnresolvedContent
     let font_id = ext.font_cache[cached_index].1.id
+    if fontdecoder_is_type3(ext.font_cache[cached_index].1.decoder) {
+        extraction_mark_encoded_image_unsupported(mut ext, page)
+    }
     let ascent = fontdecoder_ascent_1000_em(ext.font_cache[cached_index].1.decoder)
     let descent = fontdecoder_descent_1000_em(ext.font_cache[cached_index].1.decoder)
     let writing_mode = fontdecoder_writing_mode(ext.font_cache[cached_index].1.decoder)
@@ -4690,6 +4961,7 @@ fn extraction_apply_ext_gstate(
     mut ext: Extraction,
     operation: Operation,
     resources: Resources,
+    page: u32,
     mut state: InterpreterState,
 ) fails { PdfError } {
     let name = one_name(operation)?
@@ -4709,6 +4981,18 @@ fn extraction_apply_ext_gstate(
         .None => {},
     }
     let dictionary = extraction_dictionary_value(ext, resource)?
+    match dict_get(dictionary, std.bytes.of_str("SMask")) {
+        .Some(mask_value) => {
+            let is_none = match mask_value.clone() {
+                PdfObj.Name(name) => name == std.bytes.of_str("None"),
+                _ => false,
+            }
+            if !is_none {
+                extraction_mark_encoded_image_unsupported(mut ext, page)
+            }
+        },
+        .None => {},
+    }
     let line_width: Option<f64> = .None
     match dict_get(dictionary, std.bytes.of_str("LW")) {
         .Some(value) => line_width = .Some(extraction_number_value(ext, value)?),
@@ -5948,6 +6232,7 @@ pub fn extraction_extract_outcome_inner(
         let marked_start = ext.marked_content.len()
         let issue_start = ext.issues.len()
         let encoded_occurrence_start = ext.encoded_image_occurrences.len()
+        let inline_image_start = ext.inline_images.len()
         let encoded_unsupported_start = ext.encoded_image_unsupported_pages.len()
         let encoded_page_start = ext.encoded_image_pages.len()
         let pixel_page_start = ext.pixel_image_pages.len()
@@ -5963,6 +6248,7 @@ pub fn extraction_extract_outcome_inner(
                 ext.issues.truncate(issue_start)
                 ext.active_forms = []
                 ext.encoded_image_occurrences.truncate(encoded_occurrence_start)
+                ext.inline_images.truncate(inline_image_start)
                 ext.encoded_image_unsupported_pages.truncate(encoded_unsupported_start)
                 ext.encoded_image_pages.truncate(encoded_page_start)
                 ext.pixel_image_pages.truncate(pixel_page_start)
@@ -6208,6 +6494,7 @@ test "operand extraction helpers enforce arity and types" {
         operator: std.bytes.of_str("cm"),
         index: 0,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     let vals = number_operands(cm, 2) ?? []
     assert vals.len() == 2 && vals[0] == 1.0 && vals[1] == 2.0
@@ -6220,6 +6507,7 @@ test "operand extraction helpers enforce arity and types" {
         operator: std.bytes.of_str("w"),
         index: 0,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     assert try { number_operands(inf, 1)? } is .Err(_)
     // Wrong operand kind fails.
@@ -6228,6 +6516,7 @@ test "operand extraction helpers enforce arity and types" {
         operator: std.bytes.of_str("Tf"),
         index: 0,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     assert try { number_operands(named, 1)? } is .Err(_)
     let nm = one_name(named) ?? []
@@ -6239,6 +6528,7 @@ test "operand extraction helpers enforce arity and types" {
         operator: std.bytes.of_str("Tf"),
         index: 0,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     let nn_fallback: (Vec<u8>, f64) = ([], 0.0)
     let nn = match try { name_and_number(tf)? } {
@@ -6257,6 +6547,7 @@ test "operand extraction helpers enforce arity and types" {
         operator: std.bytes.of_str("\""),
         index: 0,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     let q_fallback: (f64, f64, Vec<u8>) = (0.0, 0.0, [])
     let q = match try { quote_operands(quote)? } {
@@ -6298,6 +6589,7 @@ test "paint_identity is stable, kind-sensitive, and payload-gated" {
         operator: std.bytes.of_str("re"),
         index: 3,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     let payload: Vec<u8> = [1, 2, 3, 4]
     let a = paint_identity(NonTextPaintKind.Path, geometry, op, .None, .Some(payload.clone()))
@@ -6331,6 +6623,7 @@ test "paint_identity is stable, kind-sensitive, and payload-gated" {
         operator: std.bytes.of_str("f"),
         index: 3,
         inline_image_digest: .None,
+        inline_image: .None,
     }
     let s1 = paint_shape(NonTextPaintKind.Path, op, .Some(payload.clone()))
     let s2 = paint_shape(NonTextPaintKind.Path, op2, .Some(payload.clone()))
@@ -6882,7 +7175,8 @@ test "decoded rgba hash matches flow image profile" {
     let objects: std.Map<u64, PdfObj> = std.Map.new()
     let pdf = mock_pdf_from_objects(objects)
     let ext = extraction_new(move pdf, extraction_limits_default())
-    let hash = extraction_decoded_image_rgba_hash(ext, (dict, [255, 0, 0])) ?? ""
+    let data: Vec<u8> = [255, 0, 0]
+    let hash = extraction_decoded_image_rgba_hash(ext, (dict, data, false)) ?? ""
     assert hash == "00130a66f76a930ee572792cd3ba304b08660c2c8645dcc630b0c0ccb09b66c8"
 }
 
@@ -6896,6 +7190,7 @@ test "decoded image page hash uses dimensions and rgba hashes" {
     ext.encoded_image_occurrences.push(EncodedImageOccurrence {
         page: 1,
         reference: ObjectRef { object_number: 10, generation: 0 },
+        inline_index: 0,
         transform: matrix_identity(),
         valid_transform: true,
     })
@@ -6921,9 +7216,28 @@ test "inverted gray soft mask supplies decoded alpha" {
     ext.encoded_image_occurrences.push(EncodedImageOccurrence {
         page: 1,
         reference: ObjectRef { object_number: 10, generation: 0 },
+        inline_index: 0,
         transform: matrix_identity(),
         valid_transform: true,
     })
     let hash = extraction_finish_decoded_image_page(ext, 1) ?? ""
     assert hash == "e65e87dfee743e75fafd3678fd1a9c7a77177fdc53de5403f23b00c466d62bb5"
+}
+
+test "inline image abbreviations normalize filters and color spaces" {
+    let entries: Vec<(Vec<u8>, Operand)> = [
+        (std.bytes.of_str("W"), Operand.Number(1.0)),
+        (std.bytes.of_str("H"), Operand.Number(1.0)),
+        (std.bytes.of_str("CS"), Operand.Name(std.bytes.of_str("RGB"))),
+        (std.bytes.of_str("BPC"), Operand.Number(8.0)),
+        (std.bytes.of_str("F"), Operand.Name(std.bytes.of_str("Fl"))),
+    ]
+    let raw = inline_image_pdf_dictionary(move entries) ?? dict_new()
+    let normalized = inline_image_normalized_dictionary(move raw)
+    assert extraction_image_dimension(extraction_new(mock_pdf_empty(), extraction_limits_default()), normalized, std.bytes.of_str("Width"), std.bytes.of_str("W")) == .Some(1)
+    assert extraction_image_color_components(extraction_new(mock_pdf_empty(), extraction_limits_default()), normalized) == 3
+    match dict_get(normalized, std.bytes.of_str("Filter")) {
+        .Some(PdfObj.Name(name)) => assert name == std.bytes.of_str("FlateDecode"),
+        _ => assert false,
+    }
 }
