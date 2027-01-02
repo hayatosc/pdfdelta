@@ -868,6 +868,54 @@ fn strictly_increasing(spine: [(u64, u64)]) -> bool {
     true
 }
 
+fn fill_candidate_move_spine(spine: [(u64, u64)], run_position: u64, run_len: u64, move_old: Span, move_new: Span, mut candidate: Vec<(u64, u64)>) {
+    candidate.clear()
+    let removed: u64 = 0
+    if run_position < spine.len() {
+        removed = std.num.min(run_len, spine.len() - run_position)
+    }
+    let needed = spine.len() - removed + move_old.len()
+    if candidate.cap() < needed {
+        candidate.reserve(needed - candidate.cap())
+    }
+    for i in 0..spine.len() {
+        if !(i >= run_position && i < run_position + run_len) {
+            candidate.push(spine[i])
+        }
+    }
+    for offset in 0..move_old.len() {
+        candidate.push((move_old.start + offset, move_new.start + offset))
+    }
+}
+
+fn candidate_move_spine(spine: [(u64, u64)], run_position: u64, run_len: u64, move_old: Span, move_new: Span) -> Vec<(u64, u64)> {
+    let candidate: Vec<(u64, u64)> = []
+    fill_candidate_move_spine(spine, run_position, run_len, move_old, move_new, mut candidate)
+    candidate.sort()
+    candidate
+}
+
+fn move_spine_bounds_compatible(spine: [(u64, u64)], run_position: u64, run_len: u64, move_old: Span, move_new: Span) -> bool {
+    for i in 0..spine.len() {
+        if i >= run_position && i < run_position + run_len {
+            continue
+        }
+        let old = spine[i].0
+        let new = spine[i].1
+        if old >= move_old.start && old < move_old.end {
+            return false
+        }
+        if old < move_old.start {
+            if new >= move_new.start {
+                return false
+            }
+        } else if new < move_new.end {
+            return false
+        }
+    }
+    true
+}
+
 /// Rewrites one transposition to the explanation that relocates the smaller
 /// structural unit.
 fn try_prefer_smaller_structural_move(
@@ -875,6 +923,7 @@ fn try_prefer_smaller_structural_move(
     spine: [(u64, u64)],
     changes: [Change],
 ) -> Option<(Vec<(u64, u64)>, Vec<Change>)> {
+    let candidate_spine_scratch: Vec<(u64, u64)> = []
     for change_index in 0..changes.len() {
         if changes[change_index] is .Move { old: move_old, new: move_new } {
             let current_blocks = block_span(streams.old, move_old)
@@ -895,24 +944,22 @@ fn try_prefer_smaller_structural_move(
                 {
                     continue
                 }
-                let candidate_spine: Vec<(u64, u64)> = []
-                for i in 0..spine.len() {
-                    if !(i >= run_position && i < run_position + run_old.len()) {
-                        candidate_spine.push(spine[i])
-                    }
-                }
-                for offset in 0..move_old.len() {
-                    candidate_spine.push((move_old.start + offset, move_new.start + offset))
-                }
-                candidate_spine.sort()
-                if !strictly_increasing(candidate_spine) {
+                if !move_spine_bounds_compatible(spine, run_position, run_old.len(), move_old, move_new) {
                     continue
                 }
-                let candidate = changes.to_vec()
-                candidate[change_index] = Change.Move { old: run_old, new: run_new }
-                if verify(streams.old, streams.new, candidate).is_ok() {
-                    return .Some((candidate_spine, candidate))
+                fill_candidate_move_spine(spine, run_position, run_old.len(), move_old, move_new, mut candidate_spine_scratch)
+                candidate_spine_scratch.sort()
+                if !strictly_increasing(candidate_spine_scratch) {
+                    continue
                 }
+                let replacement = Change.Move { old: run_old, new: run_new }
+                if verify_replacing_change(streams.old, streams.new, changes, change_index, replacement).is_err() {
+                    continue
+                }
+                let candidate_spine = std.mem.replace(mut candidate_spine_scratch, [])
+                let candidate = changes.to_vec()
+                candidate[change_index] = replacement
+                return .Some((candidate_spine, candidate))
             }
         }
     }
@@ -1533,6 +1580,56 @@ test "moved run becomes one move" {
             assert d.changes[0].kind() == 3
             assert d.stats().moves.changes == 1
             assert d.stats().equal_tokens == 7
+        }
+    }
+}
+
+test "move spine fast check matches sorted reconstruction" {
+    for case_index in 0..256 {
+        let state = case_index * 1103515245 + 12345
+        let len = case_index % 8
+        let spine: Vec<(u64, u64)> = []
+        let old_cursor: u64 = 0
+        let new_cursor: u64 = 0
+        for _i in 0..len {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            old_cursor += 1 + ((state / 65536) % 3)
+            new_cursor += 1 + ((state / 131072) % 3)
+            spine.push((old_cursor, new_cursor))
+        }
+        state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        let move_len = 1 + ((state / 65536) % 4)
+        let move_old = Span { start: (state / 262144) % 32, end: 0 }
+        move_old.end = move_old.start + move_len
+        let move_new = Span { start: (state / 524288) % 32, end: 0 }
+        move_new.end = move_new.start + move_len
+        let run_position = (state / 1048576) % (len + 1)
+        let run_len = (state / 2097152) % (len + 1)
+        let reference = candidate_move_spine(spine, run_position, run_len, move_old, move_new)
+        assert move_spine_bounds_compatible(spine, run_position, run_len, move_old, move_new) == strictly_increasing(reference)
+    }
+}
+
+test "move spine bounds compatibility never rejects a strict reconstruction" {
+    for case_index in 0..256 {
+        let state = case_index * 1103515245 + 987654321
+        let len = case_index % 8
+        let spine: Vec<(u64, u64)> = []
+        for _i in 0..len {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            spine.push((((state / 65536) % 8), ((state / 524288) % 8)))
+        }
+        state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+        let move_len = 1 + ((state / 65536) % 4)
+        let move_old = Span { start: (state / 262144) % 8, end: 0 }
+        move_old.end = move_old.start + move_len
+        let move_new = Span { start: (state / 2097152) % 8, end: 0 }
+        move_new.end = move_new.start + move_len
+        let run_position = (state / 16777216) % (len + 1)
+        let run_len = (state / 134217728) % (len + 1)
+        let reference = candidate_move_spine(spine, run_position, run_len, move_old, move_new)
+        if strictly_increasing(reference) {
+            assert move_spine_bounds_compatible(spine, run_position, run_len, move_old, move_new)
         }
     }
 }

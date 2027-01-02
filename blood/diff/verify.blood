@@ -33,13 +33,13 @@ pub enum VerifyError {
     NewOutOfPlace
 }
 
-/// Replays `script` against both token sequences.
-pub fn verify(old: [Token], new: [Token], script: [Change]) -> Result<(), VerifyError> {
+fn verify_impl(old: [Token], new: [Token], script: [Change], override_index: u64, replacement: Change, use_override: bool) -> Result<(), VerifyError> {
     let old_covered: Vec<bool> = Vec.filled(old.len(), false)
     let new_covered: Vec<bool> = Vec.filled(new.len(), false)
     let previous_old_end: u64 = 0
     let in_place: Vec<(Span, Span)> = []
-    for change in script {
+    for change_index in 0..script.len() {
+        let change = if use_override && change_index == override_index { replacement } else { script[change_index] }
         let old_range = change.old_range()
         let new_range = change.new_range()
         if old_range.start > old_range.end
@@ -115,6 +115,16 @@ pub fn verify(old: [Token], new: [Token], script: [Change]) -> Result<(), Verify
         previous_new_end = new_range.end
     }
     .Ok(())
+}
+
+/// Replays `script` against both token sequences.
+pub fn verify(old: [Token], new: [Token], script: [Change]) -> Result<(), VerifyError> {
+    verify_impl(old, new, script, 0, Change.Delete { old: Span { start: 0, end: 0 } }, false)
+}
+
+/// Replays `script` as though one entry were replaced, without copying it.
+pub fn verify_replacing_change(old: [Token], new: [Token], script: [Change], change_index: u64, replacement: Change) -> Result<(), VerifyError> {
+    verify_impl(old, new, script, change_index, replacement, true)
 }
 
 fn mark(mut covered: Vec<bool>, range: Span, is_old: bool) -> Result<(), VerifyError> {
