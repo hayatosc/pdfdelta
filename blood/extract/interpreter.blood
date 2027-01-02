@@ -1402,6 +1402,7 @@ pub struct Extraction {
     pub encoded_image_occurrences: Vec<EncodedImageOccurrence>,
     pub encoded_image_unsupported_pages: Vec<u32>,
     pub encoded_image_pages: Vec<(u32, str)>,
+    pub pixel_image_pages: Vec<(u32, str)>,
     pub issues: Vec<ExtractionIssue>,
     /// BTreeSet<PageId> in Rust; sorted Vec here (insertion keeps sort).
     pub glyph_name_identity_pages: Vec<u32>,
@@ -1453,6 +1454,7 @@ pub struct TextExtractionOutcome {
     pub issues: Vec<ExtractionIssue>,
     pub glyph_name_identity_pages: Vec<u32>,
     pub encoded_image_pages: Vec<(u32, str)>,
+    pub pixel_image_pages: Vec<(u32, str)>,
 }
 
 fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extraction {
@@ -1476,6 +1478,7 @@ fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extr
         encoded_image_occurrences: [],
         encoded_image_unsupported_pages: [],
         encoded_image_pages: [],
+        pixel_image_pages: [],
         issues: [],
         glyph_name_identity_pages: [],
         unsupported_clip_reported: [],
@@ -1674,6 +1677,7 @@ fn text_extraction_outcome_new(move document: GlyphDocument, move issues: Vec<Ex
         issues: issues,
         glyph_name_identity_pages: [],
         encoded_image_pages: [],
+        pixel_image_pages: [],
     }
 }
 
@@ -3280,6 +3284,271 @@ fn extraction_encoded_image_mask(ext: Extraction, dictionary: PdfDictPairs) -> b
         },
         .None => false,
     }
+}
+
+
+fn extraction_image_color_components(ext: Extraction, dictionary: PdfDictPairs) -> u64 {
+    let value = dict_get(dictionary, std.bytes.of_str("ColorSpace"))
+    if value.is_none() {
+        value = dict_get(dictionary, std.bytes.of_str("CS"))
+    }
+    if value.is_none() {
+        return 0
+    }
+    let resolved = try { extraction_resolve_value(ext, value ?? return 0)? }
+    match resolved {
+        .Ok(PdfObj.Name(name)) => {
+            if name == std.bytes.of_str("DeviceRGB") {
+                3
+            } else if name == std.bytes.of_str("DeviceGray") || name == std.bytes.of_str("G") {
+                1
+            } else {
+                0
+            }
+        },
+        _ => 0,
+    }
+}
+
+fn extraction_image_decode_mode(ext: Extraction, dictionary: PdfDictPairs, components: u64) -> u8 {
+    let value = match dict_get(dictionary, std.bytes.of_str("Decode")) {
+        .Some(v) => v,
+        .None => return 0,
+    }
+    let resolved = try { extraction_resolve_value(ext, value)? }
+    let values = match resolved {
+        .Ok(PdfObj.Array(items)) => items,
+        _ => return 2,
+    }
+    if values.len() != components * 2 {
+        return 2
+    }
+    let mode: u8 = 0
+    let index: u64 = 0
+    while index < components {
+        let low_result = try { extraction_number_value(ext, values[index * 2].clone())? }
+        let high_result = try { extraction_number_value(ext, values[index * 2 + 1].clone())? }
+        if low_result is .Err(_) || high_result is .Err(_) {
+            return 2
+        }
+        let low = match low_result {
+            .Ok(value) => value,
+            .Err(_) => return 2,
+        }
+        let high = match high_result {
+            .Ok(value) => value,
+            .Err(_) => return 2,
+        }
+        let component_mode: u8 = if low == 0.0 && high == 1.0 {
+            0
+        } else if low == 1.0 && high == 0.0 {
+            1
+        } else {
+            2
+        }
+        if component_mode == 2 {
+            return 2
+        }
+        if index == 0 {
+            mode = component_mode
+        } else if mode != component_mode {
+            return 2
+        }
+        index += 1
+    }
+    mode
+}
+
+fn extraction_invert_bytes(move data: Vec<u8>) -> Vec<u8> {
+    for i in 0..data.len() {
+        data[i] = (255 - data[i].to_u64()).to_u8()
+    }
+    data
+}
+
+fn extraction_decoded_stream_for_image(ext: Extraction, reference: ObjectRef) -> Option<(PdfDictPairs, Vec<u8>)> {
+    let result = try { backend_decoded_stream(ext.pdf, reference)? }
+    match result {
+        .Ok(pair) => .Some(pair),
+        .Err(_) => .None,
+    }
+}
+
+enum DecodedImageAlpha {
+    Absent,
+    Unsupported,
+    Bytes(Vec<u8>),
+}
+
+fn extraction_image_alpha_bytes(
+    ext: Extraction,
+    dictionary: PdfDictPairs,
+    width: u32,
+    height: u32,
+) -> DecodedImageAlpha {
+    match dict_get(dictionary, std.bytes.of_str("Mask")) {
+        .Some(mask_value) => {
+            let is_none = match mask_value.clone() {
+                PdfObj.Name(name) => name == std.bytes.of_str("None"),
+                _ => false,
+            }
+            if !is_none {
+                return DecodedImageAlpha.Unsupported
+            }
+        },
+        .None => {},
+    }
+    let value = match dict_get(dictionary, std.bytes.of_str("SMask")) {
+        .Some(v) => v,
+        .None => return DecodedImageAlpha.Absent,
+    }
+    let reference: Option<ObjectRef> = .None
+    match value.clone() {
+        PdfObj.Reference(object_number, generation) => {
+            reference = .Some(ObjectRef { object_number, generation })
+        },
+        PdfObj.Name(name) => {
+            if name == std.bytes.of_str("None") {
+                return DecodedImageAlpha.Absent
+            }
+        },
+        _ => {},
+    }
+    if reference.is_none() {
+        return DecodedImageAlpha.Unsupported
+    }
+    let pair = extraction_decoded_stream_for_image(ext, reference ?? return DecodedImageAlpha.Unsupported) ?? return DecodedImageAlpha.Unsupported
+    let mask_dict = pair.0
+    let mask_data = pair.1
+    let mask_width = extraction_encoded_dimension(ext, mask_dict, std.bytes.of_str("Width")) ?? return DecodedImageAlpha.Unsupported
+    let mask_height = extraction_encoded_dimension(ext, mask_dict, std.bytes.of_str("Height")) ?? return DecodedImageAlpha.Unsupported
+    if mask_width != width || mask_height != height {
+        return DecodedImageAlpha.Unsupported
+    }
+    if extraction_image_color_components(ext, mask_dict) != 1 {
+        return DecodedImageAlpha.Unsupported
+    }
+    let bpc = extraction_encoded_dimension(ext, mask_dict, std.bytes.of_str("BitsPerComponent")) ?? return DecodedImageAlpha.Unsupported
+    if bpc != 8 {
+        return DecodedImageAlpha.Unsupported
+    }
+    let pixels = width.to_u64() * height.to_u64()
+    if mask_data.len() != pixels {
+        return DecodedImageAlpha.Unsupported
+    }
+    match extraction_image_decode_mode(ext, mask_dict, 1) {
+        0 => return DecodedImageAlpha.Bytes(mask_data),
+        1 => return DecodedImageAlpha.Bytes(extraction_invert_bytes(move mask_data)),
+        _ => return DecodedImageAlpha.Unsupported,
+    }
+}
+
+fn extraction_decoded_image_rgba_hash(ext: Extraction, move pair: (PdfDictPairs, Vec<u8>)) -> Option<str> {
+    let dictionary = pair.0
+    let data = pair.1
+    let width = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Width")) ?? return .None
+    let height = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("Height")) ?? return .None
+    let pixels = width.to_u64() * height.to_u64()
+    if pixels == 0 || pixels > 16000000 {
+        return .None
+    }
+    if extraction_encoded_image_mask(ext, dictionary) {
+        return .None
+    }
+    let components = extraction_image_color_components(ext, dictionary)
+    if components != 1 && components != 3 {
+        return .None
+    }
+    let bpc = extraction_encoded_dimension(ext, dictionary, std.bytes.of_str("BitsPerComponent")) ?? return .None
+    if bpc != 8 {
+        return .None
+    }
+    if data.len() != pixels * components {
+        return .None
+    }
+    match extraction_image_decode_mode(ext, dictionary, components) {
+        0 => {},
+        1 => data = extraction_invert_bytes(move data),
+        _ => return .None,
+    }
+    let alpha = extraction_image_alpha_bytes(ext, dictionary, width, height)
+    let has_alpha = false
+    let alpha_bytes: Vec<u8> = []
+    match alpha {
+        DecodedImageAlpha.Unsupported => return .None,
+        DecodedImageAlpha.Absent => {},
+        DecodedImageAlpha.Bytes(bytes) => {
+            has_alpha = true
+            alpha_bytes = bytes
+        },
+    }
+    let hasher = identityhasher_new()
+    identityhasher_raw(mut hasher, std.bytes.of_str("decoded-rgba8-sha256-v1"))
+    encoded_hasher_u32be(mut hasher, width)
+    encoded_hasher_u32be(mut hasher, height)
+    let pixel: u64 = 0
+    while pixel < pixels {
+        let take = std.num.min(1024, pixels - pixel)
+        let chunk: Vec<u8> = Vec.with_capacity(take * 4)
+        for j in 0..take {
+            let index = pixel + j
+            let base = index * components
+            if components == 3 {
+                chunk.push(data[base])
+                chunk.push(data[base + 1])
+                chunk.push(data[base + 2])
+            } else {
+                chunk.push(data[base])
+                chunk.push(data[base])
+                chunk.push(data[base])
+            }
+            if has_alpha {
+                chunk.push(alpha_bytes[index])
+            } else {
+                chunk.push(255u8)
+            }
+        }
+        identityhasher_raw(mut hasher, chunk)
+        pixel += take
+    }
+    .Some(identityhasher_finish_hex(move hasher))
+}
+
+fn extraction_finish_decoded_image_page(ext: Extraction, page: u32) -> Option<str> {
+    if ext.encoded_image_unsupported_pages.contains(page) {
+        return .None
+    }
+    let occurrences: Vec<EncodedImageOccurrence> = []
+    for occurrence in ext.encoded_image_occurrences {
+        if occurrence.page == page {
+            occurrences.push(occurrence)
+        }
+    }
+    if occurrences.len() == 0 || occurrences.len() > 10000 {
+        return .None
+    }
+    let total_pixels: u64 = 0
+    let hashes: Vec<(u32, u32, str)> = []
+    for occurrence in occurrences {
+        let pair = extraction_decoded_stream_for_image(ext, occurrence.reference) ?? return .None
+        let width = extraction_encoded_dimension(ext, pair.0, std.bytes.of_str("Width")) ?? return .None
+        let height = extraction_encoded_dimension(ext, pair.0, std.bytes.of_str("Height")) ?? return .None
+        let pixels = width.to_u64() * height.to_u64()
+        total_pixels = std.u64.saturating_add(total_pixels, pixels)
+        if pixels == 0 || pixels > 16000000 || total_pixels > 64000000 {
+            return .None
+        }
+        let hash = extraction_decoded_image_rgba_hash(ext, pair) ?? return .None
+        hashes.push((width, height, hash))
+    }
+    let hasher = identityhasher_new()
+    identityhasher_raw(mut hasher, [102, 108, 111, 119, 45, 105, 109, 97, 103, 101, 45, 112, 97, 103, 101, 45, 118, 49, 0])
+    for item in hashes {
+        encoded_hasher_u32be(mut hasher, item.0)
+        encoded_hasher_u32be(mut hasher, item.1)
+        identityhasher_raw(mut hasher, std.bytes.of_str(item.2))
+    }
+    .Some(identityhasher_finish_hex(move hasher))
 }
 
 fn extraction_finish_encoded_image_page(ext: Extraction, page: u32) -> Option<str> {
@@ -5599,6 +5868,9 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
             if extraction_finish_encoded_image_page(ext, page_id) is .Some(hash) {
                 ext.encoded_image_pages.push((page_id, hash))
             }
+            if extraction_finish_decoded_image_page(ext, page_id) is .Some(hash) {
+                ext.pixel_image_pages.push((page_id, hash))
+            }
             let scope = IssueScope.Page(page_id)
             if ext.glyphs.len() != glyph_start {
                 scope = IssueScope.PageGlyphGap(page_id, glyph_start, .None)
@@ -5678,6 +5950,7 @@ pub fn extraction_extract_outcome_inner(
         let encoded_occurrence_start = ext.encoded_image_occurrences.len()
         let encoded_unsupported_start = ext.encoded_image_unsupported_pages.len()
         let encoded_page_start = ext.encoded_image_pages.len()
+        let pixel_page_start = ext.pixel_image_pages.len()
         let page_result = try { extraction_extract_page(mut ext, page, page_id)? }
         match page_result {
             .Err(error) => {
@@ -5692,6 +5965,7 @@ pub fn extraction_extract_outcome_inner(
                 ext.encoded_image_occurrences.truncate(encoded_occurrence_start)
                 ext.encoded_image_unsupported_pages.truncate(encoded_unsupported_start)
                 ext.encoded_image_pages.truncate(encoded_page_start)
+                ext.pixel_image_pages.truncate(pixel_page_start)
                 issues.push(issue)
             },
             .Ok(()) => {},
@@ -5714,6 +5988,7 @@ pub fn extraction_extract_outcome_inner(
     let outcome = text_extraction_outcome_new(move document, move issues)?
     outcome.glyph_name_identity_pages = ext.glyph_name_identity_pages
     outcome.encoded_image_pages = ext.encoded_image_pages
+    outcome.pixel_image_pages = ext.pixel_image_pages
     outcome
 }
 
@@ -6591,4 +6866,64 @@ test "encoded image transform uses render coordinate inversion" {
     assert std.f64.to_bits(transform.d) == 4602318531202457272
     assert std.f64.to_bits(transform.e) == 13756573212086428756
     assert std.f64.to_bits(transform.f) == 13767944188651896832
+}
+
+priv fn mock_rgb_image_dict(width: i64, height: i64) -> PdfDictPairs {
+    let dict = dict_new()
+    dict_set(mut dict, std.bytes.of_str("Width"), PdfObj.Integer(width))
+    dict_set(mut dict, std.bytes.of_str("Height"), PdfObj.Integer(height))
+    dict_set(mut dict, std.bytes.of_str("ColorSpace"), PdfObj.Name(std.bytes.of_str("DeviceRGB")))
+    dict_set(mut dict, std.bytes.of_str("BitsPerComponent"), PdfObj.Integer(8))
+    dict
+}
+
+test "decoded rgba hash matches flow image profile" {
+    let dict = mock_rgb_image_dict(1, 1)
+    let objects: std.Map<u64, PdfObj> = std.Map.new()
+    let pdf = mock_pdf_from_objects(objects)
+    let ext = extraction_new(move pdf, extraction_limits_default())
+    let hash = extraction_decoded_image_rgba_hash(ext, (dict, [255, 0, 0])) ?? ""
+    assert hash == "00130a66f76a930ee572792cd3ba304b08660c2c8645dcc630b0c0ccb09b66c8"
+}
+
+test "decoded image page hash uses dimensions and rgba hashes" {
+    let dict = mock_rgb_image_dict(1, 1)
+    let data: Vec<u8> = [255, 0, 0]
+    let objects: std.Map<u64, PdfObj> = std.Map.new()
+    txt_mock_insert(mut objects, 10, PdfObj.Stream(dict, data, 3))
+    let pdf = mock_pdf_from_objects(objects)
+    let ext = extraction_new(move pdf, extraction_limits_default())
+    ext.encoded_image_occurrences.push(EncodedImageOccurrence {
+        page: 1,
+        reference: ObjectRef { object_number: 10, generation: 0 },
+        transform: matrix_identity(),
+        valid_transform: true,
+    })
+    let hash = extraction_finish_decoded_image_page(ext, 1) ?? ""
+    assert hash == "e65e87dfee743e75fafd3678fd1a9c7a77177fdc53de5403f23b00c466d62bb5"
+}
+
+test "inverted gray soft mask supplies decoded alpha" {
+    let mask_dict = dict_new()
+    dict_set(mut mask_dict, std.bytes.of_str("Width"), PdfObj.Integer(1))
+    dict_set(mut mask_dict, std.bytes.of_str("Height"), PdfObj.Integer(1))
+    dict_set(mut mask_dict, std.bytes.of_str("ColorSpace"), PdfObj.Name(std.bytes.of_str("DeviceGray")))
+    dict_set(mut mask_dict, std.bytes.of_str("BitsPerComponent"), PdfObj.Integer(8))
+    dict_set(mut mask_dict, std.bytes.of_str("Decode"), PdfObj.Array([PdfObj.Integer(1), PdfObj.Integer(0)]))
+    let dict = mock_rgb_image_dict(1, 1)
+    dict_set(mut dict, std.bytes.of_str("SMask"), PdfObj.Reference(11, 0))
+    let data: Vec<u8> = [255, 0, 0]
+    let objects: std.Map<u64, PdfObj> = std.Map.new()
+    txt_mock_insert(mut objects, 10, PdfObj.Stream(dict, data, 3))
+    txt_mock_insert(mut objects, 11, PdfObj.Stream(mask_dict, [0], 1))
+    let pdf = mock_pdf_from_objects(objects)
+    let ext = extraction_new(move pdf, extraction_limits_default())
+    ext.encoded_image_occurrences.push(EncodedImageOccurrence {
+        page: 1,
+        reference: ObjectRef { object_number: 10, generation: 0 },
+        transform: matrix_identity(),
+        valid_transform: true,
+    })
+    let hash = extraction_finish_decoded_image_page(ext, 1) ?? ""
+    assert hash == "e65e87dfee743e75fafd3678fd1a9c7a77177fdc53de5403f23b00c466d62bb5"
 }
