@@ -839,17 +839,20 @@ fn bounded_lcs_with_scratch(
     }
     for i_rev in 0..old_len {
         let i = old_len - 1 - i_rev
+        let row = i * width
+        let next_row = row + width
         for j_rev in 0..new_len {
             let j = new_len - 1 - j_rev
-            let skip = std.num.max(table[(i + 1) * width + j], table[i * width + j + 1])
+            let cell = row + j
+            let skip = std.num.max(table[next_row + j], table[cell + 1])
             if old[i] == new[j] {
                 let take = std.u64.saturating_add(
-                    table[(i + 1) * width + j + 1],
+                    table[next_row + j + 1],
                     token_weight(weights, old[i]),
                 )
-                table[i * width + j] = std.num.max(take, skip)
+                table[cell] = std.num.max(take, skip)
             } else {
-                table[i * width + j] = skip
+                table[cell] = skip
             }
         }
     }

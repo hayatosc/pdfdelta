@@ -6,10 +6,8 @@
 // and the small pieces of crates/pdfdelta-core/src/model.rs it uses
 // (index_glyphs, GlyphIndex, direct_table_width, is_cjk).
 //
-// Layout seam: the Rust code consumes layout::Line/Block. blood/pdflayout.blood is
-// written in parallel, so this file defines local copies NormLineInput/NormBlockInput
-// with exactly the fields normalize uses (matching layout/line.rs, layout/block.rs);
-// the integrator rewires these to the real layout types.
+// The Rust code consumes layout::Line/Block; this port consumes the real layout
+// types defined by extract/layout.blood in the same namespace.
 //
 // Scalar values are u32 (Rust char). Byte strings are Vec<u8>. usize -> u64.
 
@@ -3659,7 +3657,7 @@ pub struct SourceMapEntry {
 @derive(std.Eq)
 pub enum ComparableToken {
     Scalar(u32),
-    Unmapped(Vec<u8>, u16),
+    Unmapped { font_hash: Vec<u8>, glyph_id: u16 },
 }
 
 pub fn comparable_token_cmp(a: ComparableToken, b: ComparableToken) -> std.Ordering {
@@ -3675,13 +3673,13 @@ pub fn comparable_token_cmp(a: ComparableToken, b: ComparableToken) -> std.Order
                     }
                     std.Ordering.Equal
                 },
-                ComparableToken.Unmapped(_, _) => std.Ordering.Less,
+                ComparableToken.Unmapped { .. } => std.Ordering.Less,
             }
         },
-        ComparableToken.Unmapped(h1, g1) => {
+        ComparableToken.Unmapped { font_hash: h1, glyph_id: g1 } => {
             match b {
                 ComparableToken.Scalar(_) => std.Ordering.Greater,
-                ComparableToken.Unmapped(h2, g2) => {
+                ComparableToken.Unmapped { font_hash: h2, glyph_id: g2 } => {
                     let c = std.slice.cmp(h1, h2)
                     if c is std.Ordering.Equal {
                         if g1 < g2 {
@@ -3702,7 +3700,7 @@ pub fn comparable_token_cmp(a: ComparableToken, b: ComparableToken) -> std.Order
 pub fn comparable_token_as_scalar(token: ComparableToken) -> Option<u32> {
     match token {
         ComparableToken.Scalar(scalar) => .Some(scalar),
-        ComparableToken.Unmapped(_, _) => .None,
+        ComparableToken.Unmapped { .. } => .None,
     }
 }
 
@@ -3767,36 +3765,10 @@ pub struct NormalizationIssue {
 // --- layout seam (see file header): local copies of layout::Line/Block fields
 // exactly as normalize/mod.rs consumes them; ids are u64, pages u32 ---
 
-@derive(Copy, std.Eq)
-pub enum NormBlockRole {
-    Body,
-    RepeatedHeader,
-    RepeatedFooter,
-}
-
-@derive(Copy, std.Eq, std.Hash)
-pub struct NormSyntheticSpace {
-    pub preceding: u64,
-    pub following: u64,
-}
-
-pub struct NormLineInput {
-    pub id: u64,
-    pub page: u32,
-    pub glyphs: Vec<u64>,
-    pub synthetic_spaces: Vec<NormSyntheticSpace>,
-}
-
-pub struct NormBlockInput {
-    pub id: u64,
-    pub lines: Vec<u64>,
-    pub role: NormBlockRole,
-}
-
 @derive(std.Eq)
 pub struct BlockText {
     pub block: u64,
-    pub role: NormBlockRole,
+    pub role: BlockRole,
     pub raw: MappedText,
     pub canonical: MappedText,
     pub matching: str,
@@ -3869,7 +3841,7 @@ pub fn mapped_text_comparable_tokens(mt: MappedText) -> Vec<ComparableToken> fai
     for scalar: u32 in mt.text.chars() {
         while unmapped_index < mt.unmapped.len() && mt.unmapped[unmapped_index].scalar_index == index {
             let token = mt.unmapped[unmapped_index]
-            tokens.push(ComparableToken.Unmapped(token.font_hash.clone(), token.glyph_id))
+            tokens.push(ComparableToken.Unmapped { font_hash: token.font_hash.clone(), glyph_id: token.glyph_id })
             unmapped_index += 1
         }
         tokens.push(ComparableToken.Scalar(scalar))
@@ -3877,7 +3849,7 @@ pub fn mapped_text_comparable_tokens(mt: MappedText) -> Vec<ComparableToken> fai
     }
     while unmapped_index < mt.unmapped.len() {
         let token = mt.unmapped[unmapped_index]
-        tokens.push(ComparableToken.Unmapped(token.font_hash.clone(), token.glyph_id))
+        tokens.push(ComparableToken.Unmapped { font_hash: token.font_hash.clone(), glyph_id: token.glyph_id })
         unmapped_index += 1
     }
     tokens
@@ -3893,7 +3865,7 @@ pub fn mapped_text_comparable_tokens_with_sources(mt: MappedText) -> Vec<(Compar
     for scalar: u32 in mt.text.chars() {
         while unmapped_index < mt.unmapped.len() && mt.unmapped[unmapped_index].scalar_index == index {
             let token = mt.unmapped[unmapped_index]
-            tokens.push((ComparableToken.Unmapped(token.font_hash.clone(), token.glyph_id), token.source.clone()))
+            tokens.push((ComparableToken.Unmapped { font_hash: token.font_hash.clone(), glyph_id: token.glyph_id }, token.source.clone()))
             unmapped_index += 1
         }
         while source_index < mt.source_map.len() && mt.source_map[source_index].output_range.end <= index {
@@ -3911,7 +3883,7 @@ pub fn mapped_text_comparable_tokens_with_sources(mt: MappedText) -> Vec<(Compar
     }
     while unmapped_index < mt.unmapped.len() {
         let token = mt.unmapped[unmapped_index]
-        tokens.push((ComparableToken.Unmapped(token.font_hash.clone(), token.glyph_id), token.source.clone()))
+        tokens.push((ComparableToken.Unmapped { font_hash: token.font_hash.clone(), glyph_id: token.glyph_id }, token.source.clone()))
         unmapped_index += 1
     }
     tokens
@@ -4691,7 +4663,7 @@ pub enum NormLineIndex {
     Hashed(std.Map<u64, u64>),
 }
 
-fn norm_line_index_new(lines: [NormLineInput]) -> NormLineIndex fails { PdfError } {
+fn norm_line_index_new(lines: [Line]) -> NormLineIndex fails { PdfError } {
     let max_id: u64 = 0
     let have_any = false
     for line in lines {
@@ -4841,7 +4813,7 @@ pub struct NormRawBlock {
 
 priv struct NormParallelWork {
     id: u64,
-    role: NormBlockRole,
+    role: BlockRole,
     raw: NormRawBlock,
     pages: Vec<u32>,
     result: Option<std.Result<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>), PdfError>>,
@@ -4985,7 +4957,7 @@ fn norm_raw_builder_finish(move b: NormRawBuilder) -> NormRawBlock {
 
 // validate_line — returns (first_glyph, last_glyph); validates synthetic spaces
 // against adjacent pairs and per-glyph page consistency.
-fn norm_validate_line(document: GlyphDocument, glyphs: NormGlyphIndex, line: NormLineInput) -> (u64, u64) fails { PdfError } {
+fn norm_validate_line(document: GlyphDocument, glyphs: NormGlyphIndex, line: Line) -> (u64, u64) fails { PdfError } {
     if line.glyphs.len() == 0 {
         fail PdfError.UnresolvedContent
     }
@@ -5038,8 +5010,8 @@ fn norm_validate_line(document: GlyphDocument, glyphs: NormGlyphIndex, line: Nor
 
 fn norm_build_raw_block(
     document: GlyphDocument,
-    block: NormBlockInput,
-    lines: [NormLineInput],
+    block: Block,
+    lines: [Line],
     line_index: NormLineIndex,
     glyphs: NormGlyphIndex,
     mut assigned_lines: NormSeen,
@@ -5122,7 +5094,7 @@ fn norm_build_raw_block(
     norm_raw_builder_finish(move builder)
 }
 
-fn norm_block_pages(block: NormBlockInput, lines: [NormLineInput], line_index: NormLineIndex) -> Vec<u32> {
+fn norm_block_pages(block: Block, lines: [Line], line_index: NormLineIndex) -> Vec<u32> {
     let pages: Vec<u32> = []
     for line_id in block.lines {
         let li = norm_line_index_get(line_index, line_id) ?? 0
@@ -5154,8 +5126,8 @@ fn norm_block_pages(block: NormBlockInput, lines: [NormLineInput], line_index: N
 // block order before the deferred build error.
 fn norm_normalize_blocks_impl(
     document: GlyphDocument,
-    lines: [NormLineInput],
-    blocks: [NormBlockInput],
+    lines: [Line],
+    blocks: [Block],
     retain_comparison_evidence: bool,
 ) -> Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> fails { PdfError } {
     let glyphs = norm_index_glyphs(document)?
@@ -5183,7 +5155,7 @@ fn norm_normalize_blocks_impl(
     }
 
     let normalized_blocks: Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> = []
-    let raw_chunk: Vec<(u64, NormBlockRole, NormRawBlock, Vec<u32>)> = []
+    let raw_chunk: Vec<(u64, BlockRole, NormRawBlock, Vec<u32>)> = []
     let build_error = for block in blocks {
         if !block_ids.insert(block.id) {
             fail PdfError.UnresolvedContent
@@ -5237,8 +5209,8 @@ fn norm_normalize_blocks_impl(
 
 fn norm_normalize_blocks_impl_parallel(
     document: GlyphDocument,
-    lines: [NormLineInput],
-    blocks: [NormBlockInput],
+    lines: [Line],
+    blocks: [Block],
     retain_comparison_evidence: bool,
 ) -> Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> needs { std.tasks.Tasks } fails { PdfError } {
     let glyphs = norm_index_glyphs(document)?
@@ -5318,8 +5290,8 @@ fn norm_normalize_blocks_impl_parallel(
 
 pub fn normalize_blocks_for_diff_parallel(
     document: GlyphDocument,
-    lines: [NormLineInput],
-    blocks: [NormBlockInput],
+    lines: [Line],
+    blocks: [Block],
 ) -> Vec<ComparableBlock> needs { std.tasks.Tasks } fails { PdfError } {
     let impls = norm_normalize_blocks_impl_parallel(document, lines, blocks, false)?
     let out: Vec<ComparableBlock> = []
@@ -5341,8 +5313,8 @@ pub fn normalize_blocks_for_diff_parallel(
 
 pub fn normalize_blocks(
     document: GlyphDocument,
-    lines: [NormLineInput],
-    blocks: [NormBlockInput],
+    lines: [Line],
+    blocks: [Block],
 ) -> Vec<BlockText> fails { PdfError } {
     let impls = norm_normalize_blocks_impl(document, lines, blocks, false)?
     let out: Vec<BlockText> = []
@@ -5354,8 +5326,8 @@ pub fn normalize_blocks(
 
 pub fn normalize_blocks_for_diff(
     document: GlyphDocument,
-    lines: [NormLineInput],
-    blocks: [NormBlockInput],
+    lines: [Line],
+    blocks: [Block],
 ) -> Vec<ComparableBlock> fails { PdfError } {
     let impls = norm_normalize_blocks_impl(document, lines, blocks, true)?
     let out: Vec<ComparableBlock> = []
@@ -5619,7 +5591,7 @@ fn norm_union_range_many(ranges: [ScalarRange]) -> ScalarRange {
 fn norm_expand_ligatures(move atoms: Vec<NormAtom>) -> Vec<NormAtom> {
     let has_ligature = false
     for atom in atoms {
-        if atom.value is NormAtomValue.Scalar(scalar) && norm_ligature_expansion(scalar).len() > 0 {
+        if atom.value is NormAtomValue.Scalar(scalar) && scalar >= 0xfb00 && scalar <= 0xfb06 {
             has_ligature = true
             break
         }
@@ -6110,14 +6082,28 @@ fn norm_assemble_ascii_canonical(move atoms: Vec<NormAtom>, collect_events: bool
     let scalar_index: u64 = 0
     let index: u64 = 0
     while index < atoms.len() {
-        let scalar = match atoms[index].value {
-            NormAtomValue.Scalar(s) => s,
-            _ => 0,
-        }
         let start = scalar_index
         let raw_range = atoms[index].raw_range
         let kinds = atoms[index].kinds
         let source = std.mem.replace(mut atoms[index].source, text_source_empty())
+        if atoms[index].value is NormAtomValue.Deleted {
+            if collect_events {
+                for kind in norm_kinds_list(kinds) {
+                    events.push(NormalizationEvent {
+                        kind,
+                        raw_range,
+                        canonical_range: ScalarRange { start, end: start },
+                        source: source.clone(),
+                    })
+                }
+            }
+            index += 1
+            continue
+        }
+        let scalar = match atoms[index].value {
+            NormAtomValue.Scalar(s) => s,
+            _ => 0,
+        }
         let carriage_return = scalar == 0x0d && index + 1 < atoms.len() && atoms[index + 1].value is NormAtomValue.Scalar(0x0a)
         if carriage_return {
             let next_range = atoms[index + 1].raw_range
@@ -6541,9 +6527,9 @@ fn norm_compatibility_fold(move tokens: Vec<ComparableToken>) -> Vec<ComparableT
             ComparableToken.Scalar(scalar) => {
                 std.text.push_scalar(mut scalar_run, scalar)
             },
-            ComparableToken.Unmapped(h, g) => {
+            ComparableToken.Unmapped { font_hash: h, glyph_id: g } => {
                 norm_push_compatibility_folded(mut folded, mut scalar_run)
-                folded.push(ComparableToken.Unmapped(h, g))
+                folded.push(ComparableToken.Unmapped { font_hash: h, glyph_id: g })
             },
         }
     }
@@ -6698,6 +6684,19 @@ fn norm_canonical_font_size_signatures(
     let bits_scratch: Vec<u64> = []
     for pair in tokens {
         let source = pair.1
+        if source.atoms is TextSourceAtoms.Single(TextSourceAtom.Glyph(glyph)) {
+            match norm_glyph_index_get(glyphs, glyph) {
+                .Some(gi) => {
+                    let size = document.items[gi].font_size
+                    if !std.f64.is_finite(size) || size <= 0.0 {
+                        fail PdfError.UnresolvedContent
+                    }
+                    signatures.push(FontSizeSignature { first: std.f64.to_bits(size), second: 0, len: 1, extra: [] })
+                },
+                .None => fail PdfError.UnresolvedContent,
+            }
+            continue
+        }
         sizes.truncate(0)
         for atom_index in 0..text_source_atoms_len(source) {
             let atom = text_source_atom_at(source, atom_index) ?? continue
@@ -6804,7 +6803,7 @@ fn norm_raw_token_texts(block: BlockText, tokens: [(ComparableToken, TextSource)
     for pair in tokens {
         let (token, source) = pair
         match token {
-            ComparableToken.Unmapped(_, _) => {
+            ComparableToken.Unmapped { .. } => {
                 ranges.push(.None)
                 continue
             },
@@ -6931,7 +6930,7 @@ fn norm_normalization_masks(tokens: [(ComparableToken, TextSource)], events: [No
 
 fn norm_normalize_block(
     block: u64,
-    role: NormBlockRole,
+    role: BlockRole,
     move raw: NormRawBlock,
     move pages: Vec<u32>,
     document: GlyphDocument,
@@ -6943,14 +6942,35 @@ fn norm_normalize_block(
     let page_break_following_glyphs = raw.page_break_following_glyphs
 
     let any_ligature = false
+    let any_line_feed = false
+    let whitespace_needs_collapse = false
+    let previous_horizontal_whitespace = false
+    let simple_ascii = raw.atoms.len() > 0
     for atom in raw.atoms {
         match atom.value {
             NormAtomValue.Scalar(scalar) => {
-                if norm_ligature_expansion(scalar).len() != 0 {
+                if scalar > 0x7f {
+                    simple_ascii = false
+                }
+                if scalar >= 0xfb00 && scalar <= 0xfb06 {
                     any_ligature = true
                 }
+                if scalar == 0x0a {
+                    any_line_feed = true
+                }
+                if norm_is_horizontal_whitespace(scalar) {
+                    if scalar != 0x20 || previous_horizontal_whitespace {
+                        whitespace_needs_collapse = true
+                    }
+                    previous_horizontal_whitespace = true
+                } else {
+                    previous_horizontal_whitespace = false
+                }
             },
-            _ => (),
+            _ => {
+                simple_ascii = false
+                previous_horizontal_whitespace = false
+            },
         }
     }
     let atoms = if any_ligature {
@@ -6959,9 +6979,13 @@ fn norm_normalize_block(
         raw.atoms
     }
     let issues: Vec<NormalizationIssue> = []
-    norm_resolve_line_breaks(mut atoms, mut issues)
-    norm_collapse_whitespace(mut atoms)
-    let (canonical, events) = if norm_atoms_simple_ascii(atoms) {
+    if any_line_feed {
+        norm_resolve_line_breaks(mut atoms, mut issues)
+    }
+    if whitespace_needs_collapse {
+        norm_collapse_whitespace(mut atoms)
+    }
+    let (canonical, events) = if simple_ascii {
         norm_assemble_ascii_canonical(atoms, true)
     } else {
         let pieces = norm_normalize_nfc(atoms)
@@ -7027,7 +7051,7 @@ priv fn norm_test_block(text: str, move source_map: Vec<SourceMapEntry>, move un
     let canonical = MappedText { text: text.clone(), source_map, unmapped }
     BlockText {
         block: 0,
-        role: NormBlockRole.Body,
+        role: BlockRole.Body,
         raw: canonical.clone(),
         canonical,
         matching: text.clone(),
@@ -7138,7 +7162,7 @@ test "props normalization mask sweep equals brute force" (seed: u64) {
         let scalar_count: u64 = 0
         for i in 0..token_count {
             if prop_rng_below(mut rng, 4) == 0 {
-                tokens.push((ComparableToken.Unmapped(Vec.with_capacity<u8>(0), i.to_u16()), text_source_empty()))
+                tokens.push((ComparableToken.Unmapped { font_hash: Vec.with_capacity<u8>(0), glyph_id: i.to_u16() }, text_source_empty()))
             } else {
                 tokens.push((ComparableToken.Scalar(97 + (i % 20).to_u32()), text_source_empty()))
                 scalar_count += 1
@@ -7180,7 +7204,7 @@ priv fn prop_masks_ignore_zero_width(tokens: [(ComparableToken, TextSource)], ev
     let out = norm_normalization_masks(tokens, events)
     for i in 0..tokens.len() {
         match tokens[i].0 {
-            ComparableToken.Unmapped(_, _) => out[i] = 0,
+            ComparableToken.Unmapped { .. } => out[i] = 0,
             _ => {},
         }
     }
@@ -7193,7 +7217,7 @@ priv fn prop_norm_mask_tape_case(mut t: std.Tape, mutant: bool) -> bool {
     let scalar_count: u64 = 0
     for i in 0..token_count {
         if i == 0 || t.pick(4) == 0 {
-            tokens.push((ComparableToken.Unmapped(Vec.with_capacity<u8>(0), i.to_u16()), text_source_empty()))
+            tokens.push((ComparableToken.Unmapped { font_hash: Vec.with_capacity<u8>(0), glyph_id: i.to_u16() }, text_source_empty()))
         } else {
             tokens.push((ComparableToken.Scalar(97 + (i % 20).to_u32()), text_source_empty()))
             scalar_count += 1

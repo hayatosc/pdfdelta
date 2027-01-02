@@ -8,33 +8,9 @@
 //! types of `pdfmodel.blood`; the two `Rect` definitions would collide inside
 //! `namespace pdfdelta`.
 //!
-//! Seams (owned by parallel workers, mirrored here exactly so integration is a
-//! mechanical swap):
-//! - `Line`/`Block`/`LineOptions`/`BlockOptions` mirror
-//!   `crates/pdfdelta-core/src/layout/{line,block}.rs` and are replaced by
-//!   `pdflayout.blood`. They are unused by the token path itself (layout
-//!   reconstructs them); they exist here only as the integration vocabulary.
-//! - `ComparableBlock`/`ComparableToken`/`TextSource`/`MappedText` and the
-//!   other normalize types mirror `crates/pdfdelta-core/src/normalize/mod.rs`
-//!   and are replaced by `pdfnormalize.blood`. The `MappedText` projection
-//!   methods (`comparable_tokens_with_sources`, validation, referenced-glyph
-//!   traversal) are ported here because `block_tokens` and
-//!   `stream_from_layout` call them; expect duplication with the normalize
-//!   port.
-//! - `tokens()`/`tokens_with_options()` cannot exist until the layout and
-//!   normalize seams land (they call `reconstruct_lines`,
-//!   `reconstruct_blocks` and `normalize_blocks_for_diff`).
-//!   `tokens_from_normalized` below is the exact post-reconstruction half of
-//!   `tokens_with_options`; the integrator wires the reconstruction calls in.
-//!
-//! Evidence intentionally not computed: the Rust `Token` fields `uncertain`,
-//! `font_size`, `raw`, `position` and `normalization` are presentation
-//! evidence that `model.blood`'s `Token` — the diff engine's input type and
-//! the oracle's comparison surface — does not carry. They are pure outputs
-//! that never influence token identity, control flow, or the byte-exact
-//! oracle, so their computations (`token_font_size`, `token_raw_text`,
-//! `source_position`, the normalization mask OR-ing) are omitted. See the
-//! final report for this and other documented deviations.
+//! The token path consumes the real layout and normalize types from the
+//! `pdfdelta` namespace. Its layout mirrors below are retained only for local
+//! fixture-oriented tests and seam compatibility.
 
 // ============================================================================
 // Seam mirror: layout types (layout/line.rs, layout/block.rs).
@@ -104,19 +80,12 @@ priv fn line_options_default() -> LineOptions {
     }
 }
 
-/// Layout mirror of `BlockRole`.
-@derive(Copy, std.Eq)
-pub enum BlockRole {
-    Body,
-    RepeatedHeader,
-    RepeatedFooter,
-}
-
+/// Layout mirror of `pdfdelta.BlockRole`.
 /// Layout mirror of `Block`.
 pub struct Block {
     pub id: u64,
     pub lines: Vec<u64>,
-    pub role: BlockRole,
+    pub role: pdfdelta.BlockRole,
 }
 
 /// Layout mirror of `BlockOptions`.
@@ -163,77 +132,48 @@ priv fn block_options_default() -> BlockOptions {
 
 // ============================================================================
 // Seam mirror: normalize types (normalize/mod.rs).
-// `TextSourceAtoms`' Single/Many representation is allocation detail with no
+// `pdfdelta.TextSourceAtoms`' Single/Many representation is allocation detail with no
 // observable effect, so `atoms` is a plain vector here. `FontProgramHash` and
 // the `GlyphId`/`PageId`/`BlockId`/`LineId` newtypes flatten to `Vec<u8>`,
 // `u64`, `u32`, `u64`, `u64`.
 // ============================================================================
 
-/// Normalize mirror of `ScalarRange` (`usize` halves as `u64`).
-@derive(Copy, std.Eq)
-pub struct ScalarRange {
-    pub start: u64,
-    pub end: u64,
-}
-
-/// Normalize mirror of `TextSourceAtom`; the boxed pair flattens to two ids.
-@derive(Copy)
-pub enum TextSourceAtom {
-    Glyph(u64),
-    SyntheticSpace(u64, u64),
-    LineBreak(u64, u64),
-}
-
-/// Normalize mirror of `TextSourceAtoms`: one atom stays inline and the
+/// Normalize mirror of `pdfdelta.ScalarRange` (`usize` halves as `u64`).
+/// Normalize mirror of `pdfdelta.TextSourceAtom`; the boxed pair flattens to two ids.
+/// Normalize mirror of `pdfdelta.TextSourceAtoms`: one atom stays inline and the
 /// variant distinction remains observable exactly as in Rust.
-pub enum TextSourceAtoms {
-    Single(TextSourceAtom),
-    Many(Vec<TextSourceAtom>),
-}
-
-/// Normalize mirror of `TextSource`.
-pub struct TextSource {
-    pub atoms: TextSourceAtoms,
-}
-
-priv fn text_source_atoms_len(source: TextSource) -> u64 {
+/// Normalize mirror of `pdfdelta.TextSource`.
+priv fn text_source_atoms_len(source: pdfdelta.TextSource) -> u64 {
     match source.atoms {
-        TextSourceAtoms.Single(_) => 1,
-        TextSourceAtoms.Many(atoms) => atoms.len(),
+        pdfdelta.TextSourceAtoms.Single(_) => 1,
+        pdfdelta.TextSourceAtoms.Many(atoms) => atoms.len(),
     }
 }
 
-priv fn text_source_atom_at(source: TextSource, index: u64) -> Option<TextSourceAtom> {
+priv fn text_source_atom_at(source: pdfdelta.TextSource, index: u64) -> Option<pdfdelta.TextSourceAtom> {
     match source.atoms {
-        TextSourceAtoms.Single(atom) => if index == 0 { .Some(atom) } else { .None },
-        TextSourceAtoms.Many(atoms) => if index < atoms.len() { .Some(atoms[index]) } else { .None },
+        pdfdelta.TextSourceAtoms.Single(atom) => if index == 0 { .Some(atom) } else { .None },
+        pdfdelta.TextSourceAtoms.Many(atoms) => if index < atoms.len() { .Some(atoms[index]) } else { .None },
     }
 }
 
-priv fn text_source_from_vec(move atoms: Vec<TextSourceAtom>) -> TextSource {
+priv fn text_source_from_vec(move atoms: Vec<pdfdelta.TextSourceAtom>) -> pdfdelta.TextSource {
     if atoms.len() == 1 {
-        TextSource { atoms: TextSourceAtoms.Single(atoms[0]) }
+        pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(atoms[0]) }
     } else {
-        TextSource { atoms: TextSourceAtoms.Many(atoms) }
+        pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many(atoms) }
     }
 }
 
-/// `TextSource::default()`: empty atoms.
-priv fn text_source_empty() -> TextSource {
-    TextSource { atoms: TextSourceAtoms.Many([]) }
+/// `pdfdelta.TextSource::default()`: empty atoms.
+priv fn text_source_empty() -> pdfdelta.TextSource {
+    pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many([]) }
 }
 
-/// Normalize mirror of `FontSizeSignature`: sorted, deduplicated IEEE-754 bit
+/// Normalize mirror of `pdfdelta.FontSizeSignature`: sorted, deduplicated IEEE-754 bit
 /// patterns, never empty when constructed through `font_size_signature_new`.
-pub struct FontSizeSignature {
-    pub first: u64,
-    pub second: u64,
-    pub len: u8,
-    pub extra: Vec<u64>,
-}
-
-/// `FontSizeSignature::new`: positive finite sizes only, else none.
-priv fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
+/// `pdfdelta.FontSizeSignature::new`: positive finite sizes only, else none.
+priv fn font_size_signature_new(sizes: [f64]) -> Option<pdfdelta.FontSizeSignature> {
     if sizes.len() == 0 {
         return .None
     }
@@ -254,17 +194,17 @@ priv fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
         }
     }
     if deduped.len() == 1 {
-        .Some(FontSizeSignature { first: deduped[0], second: 0, len: 1, extra: [] })
+        .Some(pdfdelta.FontSizeSignature { first: deduped[0], second: 0, len: 1, extra: [] })
     } else if deduped.len() == 2 {
-        .Some(FontSizeSignature { first: deduped[0], second: deduped[1], len: 2, extra: [] })
+        .Some(pdfdelta.FontSizeSignature { first: deduped[0], second: deduped[1], len: 2, extra: [] })
     } else {
-        .Some(FontSizeSignature { first: deduped[0], second: deduped[1], len: deduped.len().to_u8(), extra: deduped })
+        .Some(pdfdelta.FontSizeSignature { first: deduped[0], second: deduped[1], len: deduped.len().to_u8(), extra: deduped })
     }
 }
 
-priv fn font_signature_len(sig: FontSizeSignature) -> u64 { sig.len.to_u64() }
+priv fn font_signature_len(sig: pdfdelta.FontSizeSignature) -> u64 { sig.len.to_u64() }
 
-priv fn font_signature_bit(sig: FontSizeSignature, index: u64) -> u64 {
+priv fn font_signature_bit(sig: pdfdelta.FontSizeSignature, index: u64) -> u64 {
     if sig.len <= 2 {
         if index == 0 { sig.first } else { sig.second }
     } else {
@@ -272,15 +212,7 @@ priv fn font_signature_bit(sig: FontSizeSignature, index: u64) -> u64 {
     }
 }
 
-/// Normalize mirror of `PositionSignature` (exact bit-pattern geometry).
-@derive(Copy, std.Eq)
-pub struct PositionSignature {
-    pub baseline_x: u64,
-    pub baseline_y: u64,
-    pub direction_x: u64,
-    pub direction_y: u64,
-}
-
+/// Normalize mirror of `pdfdelta.PositionSignature` (exact bit-pattern geometry).
 priv fn canonical_f64_bits(value: f64) -> u64 {
     if value == 0.0 {
         std.f64.to_bits(0.0)
@@ -289,15 +221,15 @@ priv fn canonical_f64_bits(value: f64) -> u64 {
     }
 }
 
-/// `PositionSignature::new`: finite geometry and a non-zero direction, else
+/// `pdfdelta.PositionSignature::new`: finite geometry and a non-zero direction, else
 /// none. Zero-bit canonicalization maps `-0.0` to `+0.0` exactly like Rust.
-priv fn position_signature_new(baseline: Vec2, direction: Vec2) -> Option<PositionSignature> {
+priv fn position_signature_new(baseline: Vec2, direction: Vec2) -> Option<pdfdelta.PositionSignature> {
     if !std.f64.is_finite(baseline.x) || !std.f64.is_finite(baseline.y)
         || !std.f64.is_finite(direction.x) || !std.f64.is_finite(direction.y)
         || (direction.x == 0.0 && direction.y == 0.0) {
         return .None
     }
-    .Some(PositionSignature {
+    .Some(pdfdelta.PositionSignature {
         baseline_x: canonical_f64_bits(baseline.x),
         baseline_y: canonical_f64_bits(baseline.y),
         direction_x: canonical_f64_bits(direction.x),
@@ -306,103 +238,30 @@ priv fn position_signature_new(baseline: Vec2, direction: Vec2) -> Option<Positi
 }
 
 /// The normalized-page baseline represented by this signature.
-priv fn position_signature_baseline(s: PositionSignature) -> Vec2 {
+priv fn position_signature_baseline(s: pdfdelta.PositionSignature) -> Vec2 {
     Vec2 { x: std.f64.from_bits(s.baseline_x), y: std.f64.from_bits(s.baseline_y) }
 }
 
 /// The text direction represented by this signature.
-priv fn position_signature_direction(s: PositionSignature) -> Vec2 {
+priv fn position_signature_direction(s: pdfdelta.PositionSignature) -> Vec2 {
     Vec2 { x: std.f64.from_bits(s.direction_x), y: std.f64.from_bits(s.direction_y) }
 }
 
-/// Normalize mirror of `ComparableToken`. The scalar is a Unicode scalar
+/// Normalize mirror of `pdfdelta.ComparableToken`. The scalar is a Unicode scalar
 /// value as `u32` (Rust `char`).
-pub enum ComparableToken {
-    Scalar(u32),
-    Unmapped { font_hash: Vec<u8>, glyph_id: u16 },
-}
-
-/// Normalize mirror of `UnmappedToken`.
-pub struct UnmappedToken {
-    pub scalar_index: u64,
-    pub font_hash: Vec<u8>,
-    pub glyph_id: u16,
-    pub source: TextSource,
-}
-
-/// Normalize mirror of `SourceMapEntry`.
-pub struct SourceMapEntry {
-    pub output_range: ScalarRange,
-    pub source: TextSource,
-}
-
-/// Normalize mirror of `MappedText`.
-pub struct MappedText {
-    pub text: str,
-    pub source_map: Vec<SourceMapEntry>,
-    pub unmapped: Vec<UnmappedToken>,
-}
-
-/// Normalize mirror of `NormalizationKind` (bit positions matter downstream).
-@derive(Copy, std.Eq)
-pub enum NormalizationKind {
-    Nfc,
-    SoftLineBreak,
-    WhitespaceCollapse,
-    HyphenationJoin,
-    LigatureExpansion,
-}
-
-/// Normalize mirror of `NormalizationEvent`.
-pub struct NormalizationEvent {
-    pub kind: NormalizationKind,
-    pub raw_range: ScalarRange,
-    pub canonical_range: ScalarRange,
-    pub source: TextSource,
-}
-
-/// Normalize mirror of `NormalizationIssueKind`.
-@derive(Copy, std.Eq)
-pub enum NormalizationIssueKind {
-    AmbiguousLineBreak,
-}
-
-/// Normalize mirror of `NormalizationIssue`.
-pub struct NormalizationIssue {
-    pub kind: NormalizationIssueKind,
-    pub raw_range: ScalarRange,
-    pub source: TextSource,
-}
-
-/// Normalize mirror of `BlockText`.
-pub struct BlockText {
-    pub block: u64,
-    pub role: BlockRole,
-    pub raw: MappedText,
-    pub canonical: MappedText,
-    pub matching: str,
-    pub matching_tokens: Vec<ComparableToken>,
-    pub numeric_mask_applied: bool,
-    pub normalization_events: Vec<NormalizationEvent>,
-    pub issues: Vec<NormalizationIssue>,
-    pub pages: Vec<u32>,
-    pub font_size_signatures: Option<Vec<FontSizeSignature>>,
-    pub position_signatures: Option<Vec<PositionSignature>>,
-    pub line_breaks: Option<Vec<u64>>,
-    pub page_breaks: Option<Vec<u64>>,
-}
-
-/// Normalize mirror of `ComparableBlock`.
-pub struct ComparableBlock {
-    pub text: BlockText,
-    pub raw_tokens: Vec<Option<str>>,
-    pub normalization: Vec<u8>,
-}
-
-/// `MappedText::validated_token_counts`. Error precedence matches Rust: the
+/// Normalize mirror of `pdfdelta.UnmappedToken`.
+/// Normalize mirror of `pdfdelta.SourceMapEntry`.
+/// Normalize mirror of `pdfdelta.MappedText`.
+/// Normalize mirror of `pdfdelta.NormalizationKind` (bit positions matter downstream).
+/// Normalize mirror of `pdfdelta.NormalizationEvent`.
+/// Normalize mirror of `pdfdelta.NormalizationIssueKind`.
+/// Normalize mirror of `pdfdelta.NormalizationIssue`.
+/// Normalize mirror of `pdfdelta.BlockText`.
+/// Normalize mirror of `pdfdelta.ComparableBlock`.
+/// `pdfdelta.MappedText::validated_token_counts`. Error precedence matches Rust: the
 /// unresolved-index check runs before the count-overflow check. The overflow
 /// limit error maps to `LimitContentOperators` (the generic limit fallback).
-priv fn validated_token_counts(m: MappedText) -> (u64, u64) fails { pdfdelta.PdfError } {
+priv fn validated_token_counts(m: pdfdelta.MappedText) -> (u64, u64) fails { pdfdelta.PdfError } {
     let scalar_count = std.text.char_count(m.text)
     let previous_index: u64 = 0
     for i in 0..m.unmapped.len() {
@@ -418,8 +277,8 @@ priv fn validated_token_counts(m: MappedText) -> (u64, u64) fails { pdfdelta.Pdf
     (scalar_count, scalar_count + m.unmapped.len())
 }
 
-/// `MappedText::validate_source_map`.
-priv fn validate_source_map(m: MappedText, scalar_count: u64) fails { pdfdelta.PdfError } {
+/// `pdfdelta.MappedText::validate_source_map`.
+priv fn validate_source_map(m: pdfdelta.MappedText, scalar_count: u64) fails { pdfdelta.PdfError } {
     let previous_end: u64 = 0
     for i in 0..m.source_map.len() {
         let range = m.source_map[i].output_range
@@ -430,44 +289,44 @@ priv fn validate_source_map(m: MappedText, scalar_count: u64) fails { pdfdelta.P
     }
 }
 
-priv fn clone_text_source_atom(a: TextSourceAtom) -> TextSourceAtom {
+priv fn clone_text_source_atom(a: pdfdelta.TextSourceAtom) -> pdfdelta.TextSourceAtom {
     match a {
-        .Glyph(id) => TextSourceAtom.Glyph(id),
-        .SyntheticSpace(x, y) => TextSourceAtom.SyntheticSpace(x, y),
-        .LineBreak(x, y) => TextSourceAtom.LineBreak(x, y),
+        .Glyph(id) => pdfdelta.TextSourceAtom.Glyph(id),
+        .SyntheticSpace(x, y) => pdfdelta.TextSourceAtom.SyntheticSpace(x, y),
+        .LineBreak(x, y) => pdfdelta.TextSourceAtom.LineBreak(x, y),
     }
 }
 
-priv fn clone_text_source(s: TextSource) -> TextSource {
+priv fn clone_text_source(s: pdfdelta.TextSource) -> pdfdelta.TextSource {
     match s.atoms {
-        TextSourceAtoms.Single(atom) => TextSource { atoms: TextSourceAtoms.Single(clone_text_source_atom(atom)) },
-        TextSourceAtoms.Many(list) => {
-            let atoms: Vec<TextSourceAtom> = []
+        pdfdelta.TextSourceAtoms.Single(atom) => pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(clone_text_source_atom(atom)) },
+        pdfdelta.TextSourceAtoms.Many(list) => {
+            let atoms: Vec<pdfdelta.TextSourceAtom> = []
             for atom in list {
                 atoms.push(clone_text_source_atom(atom))
             }
-            TextSource { atoms: TextSourceAtoms.Many(atoms) }
+            pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many(atoms) }
         },
     }
 }
 
-/// `MappedText::comparable_tokens_with_sources`: comparable tokens paired
+/// `pdfdelta.MappedText::comparable_tokens_with_sources`: comparable tokens paired
 /// with their source evidence in canonical order.
 priv fn comparable_tokens_with_sources(
-    m: MappedText,
-) -> Vec<(ComparableToken, TextSource)> fails { pdfdelta.PdfError } {
+    m: pdfdelta.MappedText,
+) -> Vec<(pdfdelta.ComparableToken, pdfdelta.TextSource)> fails { pdfdelta.PdfError } {
     let counts = validated_token_counts(m)?
     let scalar_count = counts.0
     let token_count = counts.1
     validate_source_map(m, scalar_count)?
-    let tokens: Vec<(ComparableToken, TextSource)> = Vec.with_capacity(token_count)
+    let tokens: Vec<(pdfdelta.ComparableToken, pdfdelta.TextSource)> = Vec.with_capacity(token_count)
     let unmapped_index: u64 = 0
     let source_index: u64 = 0
     let index: u64 = 0
     for scalar in m.text.chars() {
         while unmapped_index < m.unmapped.len() && m.unmapped[unmapped_index].scalar_index == index {
             tokens.push((
-                ComparableToken.Unmapped {
+                pdfdelta.ComparableToken.Unmapped {
                     font_hash: m.unmapped[unmapped_index].font_hash.clone(),
                     glyph_id: m.unmapped[unmapped_index].glyph_id,
                 },
@@ -486,12 +345,12 @@ priv fn comparable_tokens_with_sources(
             }
         }
         let su: u32 = scalar
-        tokens.push((ComparableToken.Scalar(su), source))
+        tokens.push((pdfdelta.ComparableToken.Scalar(su), source))
         index += 1
     }
     while unmapped_index < m.unmapped.len() {
         tokens.push((
-            ComparableToken.Unmapped {
+            pdfdelta.ComparableToken.Unmapped {
                 font_hash: m.unmapped[unmapped_index].font_hash.clone(),
                 glyph_id: m.unmapped[unmapped_index].glyph_id,
             },
@@ -502,9 +361,9 @@ priv fn comparable_tokens_with_sources(
     tokens
 }
 
-priv fn visit_source_glyphs(source: TextSource, mut out: Vec<u64>) {
+priv fn visit_source_glyphs(source: pdfdelta.TextSource, mut out: Vec<u64>) {
     for i in 0..text_source_atoms_len(source) {
-        match text_source_atom_at(source, i) ?? TextSourceAtom.Glyph(0) {
+        match text_source_atom_at(source, i) ?? pdfdelta.TextSourceAtom.Glyph(0) {
             .Glyph(id) => out.push(id),
             .SyntheticSpace(x, y) => {
                 out.push(x)
@@ -518,10 +377,10 @@ priv fn visit_source_glyphs(source: TextSource, mut out: Vec<u64>) {
     }
 }
 
-/// `MappedText::for_each_referenced_glyph` specialized for the
+/// `pdfdelta.MappedText::for_each_referenced_glyph` specialized for the
 /// `ReferencedGlyphs` membership set: visits exactly the same ids in the same
 /// order (the order is unobservable through a membership set, but preserved).
-priv fn mark_referenced_glyphs(m: MappedText, mut r: ReferencedGlyphs) {
+priv fn mark_referenced_glyphs(m: pdfdelta.MappedText, mut r: ReferencedGlyphs) {
     let scalar_count = std.text.char_count(m.text)
     for i in 0..m.source_map.len() {
         // Source entries are non-empty and end at or before the scalar count,
@@ -991,7 +850,7 @@ priv fn referenced_contains(r: ReferencedGlyphs, id: u64) -> bool {
 /// `normalize_blocks_for_diff` -> `tokens_from_normalized`.
 pub fn tokens_from_normalized(
     move document: GlyphDocument,
-    blocks: [ComparableBlock],
+    blocks: [pdfdelta.ComparableBlock],
 ) -> TokenStream fails { pdfdelta.PdfError } {
     let visible = visible_document(move document)
     let glyphs = glyph_lookup_new(visible.items)
@@ -1007,7 +866,7 @@ priv fn stream_from_layout(
     visible: GlyphDocument,
     glyphs: GlyphLookup,
     conservation: Conservation,
-    blocks: [ComparableBlock],
+    blocks: [pdfdelta.ComparableBlock],
     strip_furniture: bool,
     retain_sources: bool,
 ) -> TokenStream fails { pdfdelta.PdfError } {
@@ -1224,7 +1083,7 @@ priv fn emit_fallback_tokens(glyph: Glyph, block: u64, mut out: Vec<(pdfdelta.To
     }
 }
 
-priv fn token_position_of(p: PositionSignature) -> pdfdelta.TokenPosition {
+priv fn token_position_of(p: pdfdelta.PositionSignature) -> pdfdelta.TokenPosition {
     pdfdelta.TokenPosition {
         baseline_x: p.baseline_x,
         baseline_y: p.baseline_y,
@@ -1233,7 +1092,7 @@ priv fn token_position_of(p: PositionSignature) -> pdfdelta.TokenPosition {
     }
 }
 
-priv fn token_font_size(signatures: Option<Vec<FontSizeSignature>>, start: u64, end: u64) -> Option<f64> {
+priv fn token_font_size(signatures: Option<Vec<pdfdelta.FontSizeSignature>>, start: u64, end: u64) -> Option<f64> {
     if signatures is .None {
         return .None
     }
@@ -1277,11 +1136,11 @@ priv fn token_raw_text(raw_tokens: Vec<Option<str>>, start: u64, end: u64) -> Op
     .Some(raw)
 }
 
-priv fn source_position(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.TokenPosition> {
+priv fn source_position(source: pdfdelta.TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.TokenPosition> {
     if text_source_atoms_len(source) == 0 {
         return .None
     }
-    let glyph_id: Option<u64> = match text_source_atom_at(source, 0) ?? TextSourceAtom.Glyph(0) {
+    let glyph_id: Option<u64> = match text_source_atom_at(source, 0) ?? pdfdelta.TextSourceAtom.Glyph(0) {
         .Glyph(id) => .Some(id),
         .SyntheticSpace(first, _second) => .Some(first),
         .LineBreak(first, _second) => .Some(first),
@@ -1300,7 +1159,7 @@ priv fn source_position(source: TextSource, glyphs: GlyphLookup, items: [Glyph])
     }
 }
 
-priv fn indexed_position(positions: Option<Vec<PositionSignature>>, index: u64) -> Option<pdfdelta.TokenPosition> {
+priv fn indexed_position(positions: Option<Vec<pdfdelta.PositionSignature>>, index: u64) -> Option<pdfdelta.TokenPosition> {
     if positions is .Some(list) {
         if index < list.len() {
             return .Some(token_position_of(list[index]))
@@ -1340,7 +1199,7 @@ priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str,
 /// `block_tokens`: builds the tokens of one normalized block.
 priv fn block_tokens(
     block_index: u64,
-    block: ComparableBlock,
+    block: pdfdelta.ComparableBlock,
     glyphs: GlyphLookup,
     items: [Glyph],
     retain_sources: bool,
@@ -1448,9 +1307,9 @@ priv fn block_tokens(
 
 /// `collect_source_glyphs`: exact source glyph ids of one canonical token,
 /// preserving atom order and removing duplicates.
-priv fn collect_source_glyphs(source: TextSource, mut out: Vec<u64>) {
+priv fn collect_source_glyphs(source: pdfdelta.TextSource, mut out: Vec<u64>) {
     for i in 0..text_source_atoms_len(source) {
-        if text_source_atom_at(source, i) is .Some(TextSourceAtom.Glyph(id)) {
+        if text_source_atom_at(source, i) is .Some(pdfdelta.TextSourceAtom.Glyph(id)) {
             if !out.contains(id) {
                 out.push(id)
             }
@@ -1461,7 +1320,7 @@ priv fn collect_source_glyphs(source: TextSource, mut out: Vec<u64>) {
 /// `break_flags` with the option folded in: `None` offsets behave exactly
 /// like an empty slice here, so this wrapper is transparent.
 priv fn break_flags_option(
-    tokens: [(ComparableToken, TextSource)],
+    tokens: [(pdfdelta.ComparableToken, pdfdelta.TextSource)],
     offsets: Option<Vec<u64>>,
 ) -> Vec<bool> {
     let flags = Vec.filled(tokens.len(), false)
@@ -1485,9 +1344,9 @@ priv fn break_flags_option(
 }
 
 /// `source_page`: the page of the first source glyph atom that resolves.
-priv fn source_page(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<u32> {
+priv fn source_page(source: pdfdelta.TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<u32> {
     for i in 0..text_source_atoms_len(source) {
-        if text_source_atom_at(source, i) is .Some(TextSourceAtom.Glyph(id)) {
+        if text_source_atom_at(source, i) is .Some(pdfdelta.TextSourceAtom.Glyph(id)) {
             let found = glyph_lookup_get(glyphs, id)
             if found is .Some(idx) {
                 return .Some(items[idx].page)
@@ -1498,10 +1357,10 @@ priv fn source_page(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> 
 }
 
 /// `source_bounds`: union of the source glyph bounding boxes.
-priv fn source_bounds(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.EvidenceRect> {
+priv fn source_bounds(source: pdfdelta.TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.EvidenceRect> {
     let bounds: Option<pdfdelta.EvidenceRect> = .None
     for i in 0..text_source_atoms_len(source) {
-        if text_source_atom_at(source, i) is .Some(TextSourceAtom.Glyph(id)) {
+        if text_source_atom_at(source, i) is .Some(pdfdelta.TextSourceAtom.Glyph(id)) {
             let found = glyph_lookup_get(glyphs, id)
             if found is .Some(idx) {
                 let bbox = items[idx].bbox
@@ -2687,28 +2546,28 @@ priv fn fixture_unmapped_glyph(id: u64, page: u32, x: f64, y: f64, width: f64, h
 }
 
 /// A simple canonical text whose scalar `i` is sourced from glyph `i + 1`.
-priv fn simple_mapped_text(text: str, glyphs: u64) -> MappedText {
-    let entries: Vec<SourceMapEntry> = []
+priv fn simple_mapped_text(text: str, glyphs: u64) -> pdfdelta.MappedText {
+    let entries: Vec<pdfdelta.SourceMapEntry> = []
     for i in 0..glyphs {
-        entries.push(SourceMapEntry {
-            output_range: ScalarRange { start: i, end: i + 1 },
-            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(i + 1)) },
+        entries.push(pdfdelta.SourceMapEntry {
+            output_range: pdfdelta.ScalarRange { start: i, end: i + 1 },
+            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(i + 1)) },
         })
     }
-    MappedText { text: text.clone(), source_map: entries, unmapped: [] }
+    pdfdelta.MappedText { text: text.clone(), source_map: entries, unmapped: [] }
 }
 
-priv fn simple_block(canonical: str, glyphs: u64, pages: [u32]) -> ComparableBlock {
+priv fn simple_block(canonical: str, glyphs: u64, pages: [u32]) -> pdfdelta.ComparableBlock {
     let canonical_text = simple_mapped_text(canonical, glyphs)
     let raw_text = simple_mapped_text(canonical, glyphs)
     let page_vec: Vec<u32> = []
     for p in pages {
         page_vec.push(p)
     }
-    ComparableBlock {
-        text: BlockText {
+    pdfdelta.ComparableBlock {
+        text: pdfdelta.BlockText {
             block: 0,
-            role: BlockRole.Body,
+            role: pdfdelta.BlockRole.Body,
             raw: raw_text,
             canonical: canonical_text,
             matching: "",
@@ -2761,11 +2620,11 @@ test "block tokens retain formatting evidence without changing token identity" {
     let glyphs = fixture_glyphs_for(3, 0)
     let lookup = glyph_lookup_new(glyphs)
     let block = simple_block("abc", 3, [0])
-    let signature = font_size_signature_new([12.0]) ?? FontSizeSignature { first: 0, second: 0, len: 0, extra: [] }
+    let signature = font_size_signature_new([12.0]) ?? pdfdelta.FontSizeSignature { first: 0, second: 0, len: 0, extra: [] }
     block.text.font_size_signatures = .Some([signature.clone(), signature.clone(), signature])
-    let pos0 = position_signature_new(Vec2 { x: 0.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
-    let pos1 = position_signature_new(Vec2 { x: 6.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
-    let pos2 = position_signature_new(Vec2 { x: 12.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+    let pos0 = position_signature_new(Vec2 { x: 0.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? pdfdelta.PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+    let pos1 = position_signature_new(Vec2 { x: 6.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? pdfdelta.PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+    let pos2 = position_signature_new(Vec2 { x: 12.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? pdfdelta.PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
     block.text.position_signatures = .Some([pos0, pos1, pos2])
     block.raw_tokens = [.Some("a-"), .Some("b-"), .Some("c")]
     block.normalization = [1, 2, 4]
@@ -2828,11 +2687,11 @@ test "unmapped tokens keep identity text and glyph bounds" {
     let hash: Vec<u8> = []
     hash.push(2)
     hash.push(171)
-    canonical.unmapped = [UnmappedToken {
+    canonical.unmapped = [pdfdelta.UnmappedToken {
         scalar_index: 1,
         font_hash: hash,
         glyph_id: 7,
-        source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(2)) },
+        source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(2)) },
     }]
     let block = simple_block("a", 1, [0])
     block.text.canonical = canonical
@@ -2853,8 +2712,8 @@ test "comparable tokens reject unordered scalar indexes" {
     let m = simple_mapped_text("ab", 2)
     let hash: Vec<u8> = []
     hash.push(1)
-    let trailing = UnmappedToken { scalar_index: 0, font_hash: clone_bytes(hash), glyph_id: 1, source: text_source_empty() }
-    let earlier = UnmappedToken { scalar_index: 1, font_hash: clone_bytes(hash), glyph_id: 2, source: text_source_empty() }
+    let trailing = pdfdelta.UnmappedToken { scalar_index: 0, font_hash: clone_bytes(hash), glyph_id: 1, source: text_source_empty() }
+    let earlier = pdfdelta.UnmappedToken { scalar_index: 1, font_hash: clone_bytes(hash), glyph_id: 2, source: text_source_empty() }
     m.unmapped = [earlier, trailing]
     let outcome = try {
         let _t = comparable_tokens_with_sources(m)?
@@ -2870,7 +2729,7 @@ test "comparable tokens reject out of range scalar indexes" {
     let m = simple_mapped_text("ab", 2)
     let hash: Vec<u8> = []
     hash.push(1)
-    m.unmapped = [UnmappedToken { scalar_index: 3, font_hash: clone_bytes(hash), glyph_id: 1, source: text_source_empty() }]
+    m.unmapped = [pdfdelta.UnmappedToken { scalar_index: 3, font_hash: clone_bytes(hash), glyph_id: 1, source: text_source_empty() }]
     let outcome = try {
         let _t = comparable_tokens_with_sources(m)?
         false
@@ -2884,8 +2743,8 @@ test "comparable tokens reject out of range scalar indexes" {
 test "comparable tokens reject overlapping source ranges" {
     let m = simple_mapped_text("ab", 2)
     m.source_map = [
-        SourceMapEntry { output_range: ScalarRange { start: 0, end: 2 }, source: text_source_empty() },
-        SourceMapEntry { output_range: ScalarRange { start: 1, end: 2 }, source: text_source_empty() },
+        pdfdelta.SourceMapEntry { output_range: pdfdelta.ScalarRange { start: 0, end: 2 }, source: text_source_empty() },
+        pdfdelta.SourceMapEntry { output_range: pdfdelta.ScalarRange { start: 1, end: 2 }, source: text_source_empty() },
     ]
     let outcome = try {
         let _t = comparable_tokens_with_sources(m)?
@@ -2923,11 +2782,11 @@ test "stream from layout marks page breaks between blocks" {
     let first = simple_block("abc", 3, [0])
     let second = simple_block("def", 3, [1])
     // second block references glyph ids 7..10 on page 1
-    let entries: Vec<SourceMapEntry> = []
+    let entries: Vec<pdfdelta.SourceMapEntry> = []
     for i in 0..3 {
-        entries.push(SourceMapEntry {
-            output_range: ScalarRange { start: i, end: i + 1 },
-            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(i + 7)) },
+        entries.push(pdfdelta.SourceMapEntry {
+            output_range: pdfdelta.ScalarRange { start: i, end: i + 1 },
+            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(i + 7)) },
         })
     }
     second.text.canonical.source_map = entries
@@ -3341,11 +3200,11 @@ priv fn oracle_font_hash(seed_state: u64, kind: u64) -> (u64, Vec<u8>) {
 
 /// Mirrors the Rust oracle generator draw-for-draw. Returns the visible-input
 /// document plus the normalized blocks.
-priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
+priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<pdfdelta.ComparableBlock>) {
     let alpha: Vec<str> = ["a", "b", "c", "x", "y", "z", "0", "1", "2", "日", "本", "語"]
     let punct: Vec<str> = [",", ".", "!", "?"]
     let glyphs: Vec<Glyph> = []
-    let blocks: Vec<ComparableBlock> = []
+    let blocks: Vec<pdfdelta.ComparableBlock> = []
     let next_id: u64 = 1
     let state = seed
     let r_np = lcg_below(state, 4)
@@ -3356,8 +3215,8 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
     let num_blocks = 1 + r_nb.1
     for b in 0..num_blocks {
         let text = ""
-        let source_map: Vec<SourceMapEntry> = []
-        let unmapped: Vec<UnmappedToken> = []
+        let source_map: Vec<pdfdelta.SourceMapEntry> = []
+        let unmapped: Vec<pdfdelta.UnmappedToken> = []
         let line_breaks: Vec<u64> = []
         let page_breaks: Vec<u64> = []
         let pages: Vec<u32> = []
@@ -3396,9 +3255,9 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
                     next_id += 1
                     glyphs.push(oracle_gen_glyph(id, DecodedText.Mapped(" "), page, x, y))
                     x += 6.0
-                    source_map.push(SourceMapEntry {
-                        output_range: ScalarRange { start: scalar_count, end: scalar_count + 1 },
-                        source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(id)) },
+                    source_map.push(pdfdelta.SourceMapEntry {
+                        output_range: pdfdelta.ScalarRange { start: scalar_count, end: scalar_count + 1 },
+                        source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(id)) },
                     })
                     text.push(" ")
                     scalar_count += 1
@@ -3423,11 +3282,11 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
                         let glyph_id = r_gid.1.to_u16()
                         glyphs.push(oracle_gen_glyph(id, DecodedText.Unmapped(hash.clone(), glyph_id), page, x, y))
                         x += 6.0
-                        unmapped.push(UnmappedToken {
+                        unmapped.push(pdfdelta.UnmappedToken {
                             scalar_index: scalar_count,
                             font_hash: hash,
                             glyph_id,
-                            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(id)) },
+                            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(id)) },
                         })
                         token_count += 1
                     } else {
@@ -3444,9 +3303,9 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
                         }
                         glyphs.push(oracle_gen_glyph(id, DecodedText.Mapped(c.clone()), page, x, y))
                         x += 6.0
-                        source_map.push(SourceMapEntry {
-                            output_range: ScalarRange { start: scalar_count, end: scalar_count + 1 },
-                            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(id)) },
+                        source_map.push(pdfdelta.SourceMapEntry {
+                            output_range: pdfdelta.ScalarRange { start: scalar_count, end: scalar_count + 1 },
+                            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(id)) },
                         })
                         text.push(c)
                         scalar_count += 1
@@ -3467,12 +3326,12 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
         let raw_tokens: Vec<Option<str>> = Vec.filled(token_count, Option.None)
         let normalization: Vec<u8> = Vec.filled(token_count, 0u8)
         let raw_text = text.clone()
-        blocks.push(ComparableBlock {
-            text: BlockText {
+        blocks.push(pdfdelta.ComparableBlock {
+            text: pdfdelta.BlockText {
                 block: b,
-                role: BlockRole.Body,
-                raw: MappedText { text: raw_text, source_map: [], unmapped: [] },
-                canonical: MappedText { text, source_map, unmapped },
+                role: pdfdelta.BlockRole.Body,
+                raw: pdfdelta.MappedText { text: raw_text, source_map: [], unmapped: [] },
+                canonical: pdfdelta.MappedText { text, source_map, unmapped },
                 matching: "",
                 matching_tokens: [],
                 numeric_mask_applied: false,
@@ -3710,185 +3569,13 @@ test "constant furniture digits are compared literally" {
     assert added_found
 }
 
-// ---------------------------------------------------------------------------
-// Normalize-seam conversion + end-to-end driver. `normalize_blocks_for_diff`
-// lives in the `pdfdelta` namespace with its own structurally identical type
-// family; these converters deep-copy its output into this file's family.
-// ---------------------------------------------------------------------------
-
-priv fn conv_scalar_range(r: pdfdelta.ScalarRange) -> ScalarRange {
-    ScalarRange { start: r.start, end: r.end }
-}
-
-priv fn conv_text_source_atom(a: pdfdelta.TextSourceAtom) -> TextSourceAtom {
-    match a {
-        pdfdelta.TextSourceAtom.Glyph(id) => TextSourceAtom.Glyph(id),
-        pdfdelta.TextSourceAtom.SyntheticSpace(lo, hi) => TextSourceAtom.SyntheticSpace(lo, hi),
-        pdfdelta.TextSourceAtom.LineBreak(lo, hi) => TextSourceAtom.LineBreak(lo, hi),
-    }
-}
-
-priv fn conv_text_source(move s: pdfdelta.TextSource) -> TextSource {
-    match move s.atoms {
-        pdfdelta.TextSourceAtoms.Single(atom) => TextSource { atoms: TextSourceAtoms.Single(conv_text_source_atom(atom)) },
-        pdfdelta.TextSourceAtoms.Many(atoms) => {
-            let out: Vec<TextSourceAtom> = Vec.with_capacity(atoms.len())
-            for a in move atoms {
-                out.push(conv_text_source_atom(a))
-            }
-            TextSource { atoms: text_source_atoms_from_vec_local(move out) }
-        },
-    }
-}
-
-priv fn text_source_atoms_from_vec_local(move atoms: Vec<TextSourceAtom>) -> TextSourceAtoms {
-    if atoms.len() == 1 {
-        return TextSourceAtoms.Single(atoms[0])
-    }
-    TextSourceAtoms.Many(atoms)
-}
-
-priv fn conv_source_map_entry(move e: pdfdelta.SourceMapEntry) -> SourceMapEntry {
-    SourceMapEntry { output_range: conv_scalar_range(e.output_range), source: conv_text_source(move e.source) }
-}
-
-priv fn conv_unmapped_token(move u: pdfdelta.UnmappedToken) -> UnmappedToken {
-    UnmappedToken {
-        scalar_index: u.scalar_index,
-        font_hash: move u.font_hash,
-        glyph_id: u.glyph_id,
-        source: conv_text_source(move u.source),
-    }
-}
-
-priv fn conv_mapped_text(move m: pdfdelta.MappedText) -> MappedText {
-    let sm: Vec<SourceMapEntry> = Vec.with_capacity(m.source_map.len())
-    for e in move m.source_map {
-        sm.push(conv_source_map_entry(move e))
-    }
-    let un: Vec<UnmappedToken> = Vec.with_capacity(m.unmapped.len())
-    for u in move m.unmapped {
-        un.push(conv_unmapped_token(move u))
-    }
-    MappedText { text: move m.text, source_map: sm, unmapped: un }
-}
-
-priv fn conv_comparable_token(move t: pdfdelta.ComparableToken) -> ComparableToken {
-    match move t {
-        pdfdelta.ComparableToken.Scalar(c) => ComparableToken.Scalar(c),
-        pdfdelta.ComparableToken.Unmapped(hash, glyph_id) => ComparableToken.Unmapped { font_hash: move hash, glyph_id: glyph_id },
-    }
-}
-
-priv fn conv_normalization_kind(k: pdfdelta.NormalizationKind) -> NormalizationKind {
-    match k {
-        pdfdelta.NormalizationKind.Nfc => NormalizationKind.Nfc,
-        pdfdelta.NormalizationKind.SoftLineBreak => NormalizationKind.SoftLineBreak,
-        pdfdelta.NormalizationKind.WhitespaceCollapse => NormalizationKind.WhitespaceCollapse,
-        pdfdelta.NormalizationKind.HyphenationJoin => NormalizationKind.HyphenationJoin,
-        pdfdelta.NormalizationKind.LigatureExpansion => NormalizationKind.LigatureExpansion,
-    }
-}
-
-priv fn conv_normalization_event(move e: pdfdelta.NormalizationEvent) -> NormalizationEvent {
-    NormalizationEvent {
-        kind: conv_normalization_kind(e.kind),
-        raw_range: conv_scalar_range(e.raw_range),
-        canonical_range: conv_scalar_range(e.canonical_range),
-        source: conv_text_source(move e.source),
-    }
-}
-
-priv fn conv_normalization_issue(move i: pdfdelta.NormalizationIssue) -> NormalizationIssue {
-    let kind = match i.kind {
-        pdfdelta.NormalizationIssueKind.AmbiguousLineBreak => NormalizationIssueKind.AmbiguousLineBreak,
-    }
-    NormalizationIssue { kind: kind, raw_range: conv_scalar_range(i.raw_range), source: conv_text_source(move i.source) }
-}
-
-priv fn conv_font_size_signature(move s: pdfdelta.FontSizeSignature) -> FontSizeSignature {
-    FontSizeSignature { first: s.first, second: s.second, len: s.len, extra: move s.extra }
-}
-
-priv fn conv_position_signature(p: pdfdelta.PositionSignature) -> PositionSignature {
-    PositionSignature {
-        baseline_x: p.baseline_x,
-        baseline_y: p.baseline_y,
-        direction_x: p.direction_x,
-        direction_y: p.direction_y,
-    }
-}
-
-priv fn conv_block_role(r: pdfdelta.NormBlockRole) -> BlockRole {
-    match r {
-        pdfdelta.NormBlockRole.Body => BlockRole.Body,
-        pdfdelta.NormBlockRole.RepeatedHeader => BlockRole.RepeatedHeader,
-        pdfdelta.NormBlockRole.RepeatedFooter => BlockRole.RepeatedFooter,
-    }
-}
-
-priv fn conv_block_text(move t: pdfdelta.BlockText) -> BlockText {
-    let mt: Vec<ComparableToken> = Vec.with_capacity(t.matching_tokens.len())
-    for tok in move t.matching_tokens {
-        mt.push(conv_comparable_token(move tok))
-    }
-    let events: Vec<NormalizationEvent> = Vec.with_capacity(t.normalization_events.len())
-    for e in move t.normalization_events {
-        events.push(conv_normalization_event(move e))
-    }
-    let issues: Vec<NormalizationIssue> = Vec.with_capacity(t.issues.len())
-    for i in move t.issues {
-        issues.push(conv_normalization_issue(move i))
-    }
-    let font_sizes: Option<Vec<FontSizeSignature>> = match move t.font_size_signatures {
-        .Some(list) => {
-            let out: Vec<FontSizeSignature> = Vec.with_capacity(list.len())
-            for sig in move list {
-                out.push(conv_font_size_signature(move sig))
-            }
-            .Some(out)
-        },
-        .None => .None,
-    }
-    let positions: Option<Vec<PositionSignature>> = match move t.position_signatures {
-        .Some(list) => {
-            let out: Vec<PositionSignature> = Vec.with_capacity(list.len())
-            for pos in move list {
-                out.push(conv_position_signature(pos))
-            }
-            .Some(out)
-        },
-        .None => .None,
-    }
-    BlockText {
-        block: t.block,
-        role: conv_block_role(t.role),
-        raw: conv_mapped_text(move t.raw),
-        canonical: conv_mapped_text(move t.canonical),
-        matching: move t.matching,
-        matching_tokens: mt,
-        numeric_mask_applied: t.numeric_mask_applied,
-        normalization_events: events,
-        issues: issues,
-        pages: move t.pages,
-        font_size_signatures: font_sizes,
-        position_signatures: positions,
-        line_breaks: move t.line_breaks,
-        page_breaks: move t.page_breaks,
-    }
-}
-
-priv fn conv_comparable_block(move b: pdfdelta.ComparableBlock) -> ComparableBlock {
-    ComparableBlock { text: conv_block_text(move b.text), raw_tokens: move b.raw_tokens, normalization: move b.normalization }
-}
-
 /// `tokens_with_options` with default options, end to end: visible glyphs ->
 /// line reconstruction -> block reconstruction -> normalization -> token
 /// stream with furniture stripping.
 fn token_stream_from_normalized_inputs_options(
     move visible: GlyphDocument,
-    norm_lines: Vec<pdfdelta.NormLineInput>,
-    norm_blocks: Vec<pdfdelta.NormBlockInput>,
+    norm_lines: [pdfdelta.Line],
+    norm_blocks: [pdfdelta.Block],
     parallel: bool,
     strip_furniture: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
@@ -3897,58 +3584,29 @@ fn token_stream_from_normalized_inputs_options(
     } else {
         pdfdelta.normalize_blocks_for_diff(visible, norm_lines, norm_blocks)?
     }
-    let converted: Vec<ComparableBlock> = []
-    for cb in move comparable {
-        converted.push(conv_comparable_block(move cb))
-    }
     let filtered = visible_document(move visible)
     let glyphs = glyph_lookup_new(filtered.items)
     let conservation = conservation_of(filtered)
-    stream_from_layout(filtered, glyphs, conservation, converted, strip_furniture, false)?
+    stream_from_layout(filtered, glyphs, conservation, comparable, strip_furniture, false)?
 }
 
 fn token_stream_from_normalized_inputs(
     move visible: GlyphDocument,
-    norm_lines: Vec<pdfdelta.NormLineInput>,
-    norm_blocks: Vec<pdfdelta.NormBlockInput>,
+    norm_lines: [pdfdelta.Line],
+    norm_blocks: [pdfdelta.Block],
     parallel: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
     token_stream_from_normalized_inputs_options(move visible, norm_lines, norm_blocks, parallel, true)?
 }
 
-fn token_layout_inputs(lines: [pdfdelta.Line], layout_blocks: [pdfdelta.Block]) -> (Vec<pdfdelta.NormLineInput>, Vec<pdfdelta.NormBlockInput>) {
-    let norm_lines: Vec<pdfdelta.NormLineInput> = []
-    for line in lines {
-        let spaces: Vec<pdfdelta.NormSyntheticSpace> = []
-        for space in line.synthetic_spaces {
-            spaces.push(pdfdelta.NormSyntheticSpace { preceding: space.preceding, following: space.following })
-        }
-        norm_lines.push(pdfdelta.NormLineInput { id: line.id, page: line.page, glyphs: line.glyphs.clone(), synthetic_spaces: spaces })
-    }
-    let norm_blocks: Vec<pdfdelta.NormBlockInput> = []
-    for block in layout_blocks {
-        let role = match block.role {
-            pdfdelta.BlockRole.Body => pdfdelta.NormBlockRole.Body,
-            pdfdelta.BlockRole.RepeatedHeader => pdfdelta.NormBlockRole.RepeatedHeader,
-            pdfdelta.BlockRole.RepeatedFooter => pdfdelta.NormBlockRole.RepeatedFooter,
-        }
-        norm_blocks.push(pdfdelta.NormBlockInput { id: block.id, lines: block.lines.clone(), role: role })
-    }
-    (norm_lines, norm_blocks)
-}
 
 pub fn token_stream_from_layout_inputs(
     move visible: GlyphDocument,
     lines: [pdfdelta.Line],
     layout_blocks: [pdfdelta.Block],
 ) -> TokenStream fails { pdfdelta.PdfError } {
-    let inputs = token_layout_inputs(lines, layout_blocks)
-    let comparable = pdfdelta.normalize_blocks_for_diff(visible, inputs.0, inputs.1)?
-    let converted: Vec<ComparableBlock> = []
-    for cb in move comparable {
-        converted.push(conv_comparable_block(move cb))
-    }
-    tokens_from_normalized(move visible, converted)?
+    let comparable = pdfdelta.normalize_blocks_for_diff(visible, lines, layout_blocks)?
+    tokens_from_normalized(move visible, comparable)?
 }
 
 pub fn token_stream_from_layout_inputs_parallel(
@@ -3956,8 +3614,7 @@ pub fn token_stream_from_layout_inputs_parallel(
     lines: [pdfdelta.Line],
     layout_blocks: [pdfdelta.Block],
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
-    let inputs = token_layout_inputs(lines, layout_blocks)
-    token_stream_from_normalized_inputs(move visible, inputs.0, inputs.1, true)?
+    token_stream_from_normalized_inputs(move visible, lines, layout_blocks, true)?
 }
 
 
@@ -3967,15 +3624,10 @@ pub fn token_stream_from_visible_layout_inputs_parallel_options(
     layout_blocks: [pdfdelta.Block],
     strip_furniture: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
-    let inputs = token_layout_inputs(lines, layout_blocks)
-    let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, inputs.0, inputs.1)?
-    let converted: Vec<ComparableBlock> = []
-    for cb in move comparable {
-        converted.push(conv_comparable_block(move cb))
-    }
+    let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, lines, layout_blocks)?
     let glyphs = glyph_lookup_new(visible.items)
     let conservation = conservation_of(visible)
-    stream_from_layout(visible, glyphs, conservation, converted, strip_furniture, false)?
+    stream_from_layout(visible, glyphs, conservation, comparable, strip_furniture, false)?
 }
 
 pub fn token_stream_from_layout_inputs_parallel_options(
@@ -3984,8 +3636,7 @@ pub fn token_stream_from_layout_inputs_parallel_options(
     layout_blocks: [pdfdelta.Block],
     strip_furniture: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
-    let inputs = token_layout_inputs(lines, layout_blocks)
-    token_stream_from_normalized_inputs_options(move visible, inputs.0, inputs.1, true, strip_furniture)?
+    token_stream_from_normalized_inputs_options(move visible, lines, layout_blocks, true, strip_furniture)?
 }
 
 priv fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
