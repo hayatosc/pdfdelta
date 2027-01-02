@@ -4912,9 +4912,14 @@ fn norm_seen_len(seen: NormSeen) -> u64 {
 // build_raw_block / validate_line / RawBuilder
 // ============================================================================
 
+pub struct NormUnmappedAtom {
+    pub font_hash: Vec<u8>,
+    pub glyph_id: u16,
+}
+
 pub enum NormAtomValue {
     Scalar(u32),
-    Unmapped(Vec<u8>, u16),
+    Unmapped(Box<NormUnmappedAtom>),
     Deleted,
 }
 
@@ -5036,7 +5041,7 @@ fn norm_raw_builder_push_glyph(mut b: NormRawBuilder, glyph: Glyph) -> u64 fails
                 source: source.clone(),
             })
             b.atoms.push(NormAtom {
-                value: NormAtomValue.Unmapped(font_hash.clone(), glyph_id),
+                value: NormAtomValue.Unmapped(Box.new(NormUnmappedAtom { font_hash: font_hash.clone(), glyph_id })),
                 raw_range: ScalarRange { start: b.scalar_index, end: b.scalar_index },
                 source,
                 kinds: 0,
@@ -6339,10 +6344,10 @@ fn norm_normalize_nfc(move atoms: Vec<NormAtom>) -> Vec<NormFinalPiece> {
             continue
         }
         match atom.value.clone() {
-            NormAtomValue.Unmapped(font_hash, glyph_id) => {
+            NormAtomValue.Unmapped(unmapped) => {
                 norm_flush_nfc_run(mut mapped_run, mut pieces)
                 pieces.push(NormFinalPiece {
-                    value: NormFinalValue.FUnmapped(font_hash, glyph_id),
+                    value: NormFinalValue.FUnmapped(unmapped.view().font_hash.clone(), unmapped.view().glyph_id),
                     raw_range: atom.raw_range,
                     source: atom.source,
                     kinds: atom.kinds,

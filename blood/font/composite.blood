@@ -2219,9 +2219,9 @@ pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_o
             raw_code: raw_glyph_code_new(source)?,
             mapping: mapping,
             glyph_id: placeholder_id,
-            identity: identity,
+            identity: match identity { .Some(hash) => .Some(Box.new(hash)), .None => .None },
             width_1000_em: width_1000_em,
-            vertical: vertical,
+            vertical: match vertical { .Some(metrics) => .Some(Box.new(metrics)), .None => .None },
         })
     }
     glyphs
@@ -2928,9 +2928,9 @@ test "composite decodes identity v with default vertical metrics" {
     let glyphs = composite_decode(loaded.decoder, [0, 1], 1, 18446744073709551615)?
     assert composite_writing_mode(loaded.decoder) is WritingMode.Vertical
     let .Some(vertical) = glyphs[0].vertical else { assert false }
-    assert vertical.displacement_y_1000_em == 0.0 - 1000.0
-    assert vertical.origin_x_1000_em == 450.0
-    assert vertical.origin_y_1000_em == 880.0
+    assert vertical.view().displacement_y_1000_em == 0.0 - 1000.0
+    assert vertical.view().origin_x_1000_em == 450.0
+    assert vertical.view().origin_y_1000_em == 880.0
 }
 
 test "composite decodes identity v per cid vertical metrics" {
@@ -2964,9 +2964,9 @@ test "composite decodes identity v per cid vertical metrics" {
     for glyph in glyphs {
         let (dy, x, y) = expected[i]
         let .Some(vertical) = glyph.vertical else { assert false }
-        assert vertical.displacement_y_1000_em == dy
-        assert vertical.origin_x_1000_em == x
-        assert vertical.origin_y_1000_em == y
+        assert vertical.view().displacement_y_1000_em == dy
+        assert vertical.view().origin_x_1000_em == x
+        assert vertical.view().origin_y_1000_em == y
         i = i + 1
     }
 }
@@ -3079,9 +3079,9 @@ test "composite vertical metrics resolve indirect entries and preserve downward 
         assert displacement < 0
         let glyphs = composite_decode(result.decoder, [0, 1], 1, 18446744073709551615)?
         let .Some(vertical) = glyphs[0].vertical else { assert false }
-        assert vertical.displacement_y_1000_em == 0.0 - 900.0
-        assert vertical.origin_x_1000_em == 0.0 - 20.0
-        assert vertical.origin_y_1000_em == 850.0
+        assert vertical.view().displacement_y_1000_em == 0.0 - 900.0
+        assert vertical.view().origin_x_1000_em == 0.0 - 20.0
+        assert vertical.view().origin_y_1000_em == 850.0
     }
 }
 
@@ -3091,7 +3091,7 @@ test "composite empty vertical table uses defaults and horizontal fonts ignore i
     assert loaded.cid_width_entries == 0
     let glyphs = composite_decode(loaded.decoder, [0, 1], 1, 18446744073709551615)?
     let .Some(vertical) = glyphs[0].vertical else { assert false }
-    assert vertical.origin_x_1000_em == 450.0
+    assert vertical.view().origin_x_1000_em == 450.0
     let (pdf2, font2) = ctest_vertical_fixture(PdfObj.Integer(1))
     dict_set(mut font2, std.bytes.of_str("Encoding"), PdfObj.Name(std.bytes.of_str("Identity-H")))
     let loaded2 = ctest_load(pdf2, font2, ctest_limits())?

@@ -5106,7 +5106,7 @@ fn extraction_emit_glyph(
             let identity_hash: Vec<u8> = []
             let have_identity = false
             if glyph.identity is .Some(hash) {
-                identity_hash = hash.clone()
+                identity_hash = hash.view().to_owned()
                 have_identity = true
             } else if font_hash is .Some(hash) {
                 identity_hash = hash.clone()
@@ -5138,10 +5138,11 @@ fn extraction_emit_glyph(
     let direction_x: f64 = 0.0
     let direction_y: f64 = 0.0
     if glyph.vertical is .Some(vertical) {
-        left = neg_f64(vertical.origin_x_1000_em) / 1000.0
-        bottom = (descent - vertical.origin_y_1000_em) / 1000.0
-        right = (glyph.width_1000_em - vertical.origin_x_1000_em) / 1000.0
-        top = (ascent - vertical.origin_y_1000_em) / 1000.0
+        let metrics = vertical.view()
+        left = neg_f64(metrics.origin_x_1000_em) / 1000.0
+        bottom = (descent - metrics.origin_y_1000_em) / 1000.0
+        right = (glyph.width_1000_em - metrics.origin_x_1000_em) / 1000.0
+        top = (ascent - metrics.origin_y_1000_em) / 1000.0
         direction_x = 0.0
         direction_y = 0.0 - 1.0
     } else {
@@ -5272,7 +5273,7 @@ fn extraction_emit_glyph(
     let advance_y: f64 = 0.0
     if glyph.vertical is .Some(vertical) {
         advance_x = 0.0
-        advance_y = (vertical.displacement_y_1000_em / 1000.0) * state.graphics.font_size
+        advance_y = (vertical.view().displacement_y_1000_em / 1000.0) * state.graphics.font_size
             + state.graphics.character_spacing + word_spacing
     } else {
         advance_x = ((glyph.width_1000_em / 1000.0) * state.graphics.font_size
@@ -5446,7 +5447,7 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
                     needs_program_identity = true
                 }
                 if glyph.identity is .Some(hash) {
-                    if font_hash_identity_source(hash) == GlyphIdentitySource.Name {
+                    if font_hash_identity_source(hash.view().view_of()) == GlyphIdentitySource.Name {
                         glyph_name_identity = true
                     }
                 }
@@ -6756,7 +6757,7 @@ pub struct ExtractionOptions {
 
 
 fn extraction_reserve_next_page(mut ext: Extraction, completed_pages: u64, total_pages: u64) {
-    if completed_pages == 0 {
+    if completed_pages < 32 {
         return
     }
     let average_glyphs = (ext.glyphs.len() + completed_pages - 1) / completed_pages

@@ -69,9 +69,9 @@ pub struct DecodedGlyph {
     pub raw_code: RawGlyphCode,
     pub mapping: UnicodeMapping,
     pub glyph_id: u16,
-    pub identity: Option<Vec<u8>>,
+    pub identity: Option<Box<Vec<u8>>>,
     pub width_1000_em: f64,
-    pub vertical: Option<VerticalGlyphMetrics>,
+    pub vertical: Option<Box<VerticalGlyphMetrics>>,
 }
 
 // ---------------------------------------------------------------------------

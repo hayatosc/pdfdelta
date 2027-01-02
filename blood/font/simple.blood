@@ -1950,7 +1950,7 @@ priv fn decoded_glyph(dec: SimpleFontDecoder, code: u8, move mapping: UnicodeMap
         raw_code: raw_glyph_code_new([code])?,
         mapping: mapping,
         glyph_id: glyph_id,
-        identity: identity,
+        identity: match identity { .Some(hash) => .Some(Box.new(hash)), .None => .None },
         width_1000_em: simple_width(dec, code),
         vertical: .None,
     }
@@ -8242,8 +8242,9 @@ priv fn identity_of(pdf: ParsedPdfDoc, move object: PdfObj, limits: FontDecoderL
     let glyph = decoded[0]
     assert glyph.mapping is UnicodeMapping.Unmapped
     let identity = glyph.identity ?? fail PdfError.UnresolvedContent
-    assert font_hash_identity_source(identity) is GlyphIdentitySource.Name
-    (identity.clone(), glyph.glyph_id)
+    let identity_vec = identity.view().to_owned()
+    assert font_hash_identity_source(identity_vec) is GlyphIdentitySource.Name
+    (identity_vec, glyph.glyph_id)
 }
 
 priv fn font_with_differences_named(program: u32, base_font: str, diff_name: str) -> PdfObj fails { PdfError } {
@@ -8404,8 +8405,9 @@ priv fn cleartext_identity_of(fixture: (ParsedPdfDoc, PdfObj), limits: FontDecod
     let glyph = glyphs[0]
     assert glyph.mapping is UnicodeMapping.Unmapped
     let identity = glyph.identity ?? fail PdfError.UnresolvedContent
-    assert font_hash_identity_source(identity) is GlyphIdentitySource.Name
-    (identity.clone(), glyph.glyph_id)
+    let identity_vec = identity.view().to_owned()
+    assert font_hash_identity_source(identity_vec) is GlyphIdentitySource.Name
+    (identity_vec, glyph.glyph_id)
 }
 
 test "glyph_name_identity_reads_type1_builtin_encoding_across_subsets" {
