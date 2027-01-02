@@ -2022,7 +2022,7 @@ priv fn line_records(tokens: [pdfdelta.Token], bands: Map<u32, Vec<(f64, f64)>>)
     for li in 0..lines.len() {
         let line = lines[li]
         let page = tokens[line.start].page
-        let band = band_index(bands.lookup(page), tokens[line.start])
+        let band = band_index(bands, page, tokens[line.start])
         let key = (page, band)
         if extents.lookup(key) is .None {
             continue
@@ -2325,7 +2325,7 @@ priv fn banded_extents(
     for i in 0..tokens.len() {
         if pdfdelta.token_bounds(tokens[i]) is .Some(bounds) {
             let center = f64_midpoint(bounds.y0, bounds.y1)
-            let band = band_index(bands.lookup(tokens[i].page), tokens[i])
+            let band = band_index(bands, tokens[i].page, tokens[i])
             let key = (tokens[i].page, band)
             let entry = extents.lookup(key) ?? (std.f64.INFINITY, std.f64.NEG_INFINITY)
             extents.insert(key, (std.f64.min(entry.0, center), std.f64.max(entry.1, center)))
@@ -2335,11 +2335,12 @@ priv fn banded_extents(
 }
 
 /// Index of the band containing a token's vertical center.
-priv fn band_index(bands: Option<Vec<(f64, f64)>>, token: pdfdelta.Token) -> u64 {
-    if bands is .None {
+priv fn band_index(bands: Map<u32, Vec<(f64, f64)>>, page: u32, token: pdfdelta.Token) -> u64 {
+    let bands_opt = bands.get_view(page)
+    if bands_opt is .None {
         return 0
     }
-    if bands is .Some(band_list) {
+    if bands_opt is .Some(band_list) {
         let y = if pdfdelta.token_bounds(token) is .Some(bounds) {
             f64_midpoint(bounds.y0, bounds.y1)
         } else {

@@ -275,7 +275,7 @@ fn apply_moves(context: ScriptContext, mut changes: Vec<GapChange>, moves: [Move
 }
 
 fn push_span(mut map: Map<u64, Vec<MoveSpan>>, key: u64, span: MoveSpan) {
-    let list = map.lookup(key).unwrap_or([])
+    let list = map.remove(key) ?? []
     list.push(span)
     map.insert(key, list)
 }
@@ -801,11 +801,11 @@ fn detect_moves(context: ScriptContext, changes: [GapChange], rule: MoveRule) ->
             }
             for offset in 0..(len - MOVE_GRAM + 1) {
                 let key = gram_key(context.old_ids, range.start + offset)
-                let candidates = index.lookup(key).unwrap_or([])
+                let candidates = index.remove(key) ?? []
                 if candidates.len() < MAX_CANDIDATES_PER_GRAM {
                     candidates.push((change_index, offset))
-                    index.insert(key, candidates)
                 }
+                index.insert(key, candidates)
             }
         }
     }
@@ -828,7 +828,7 @@ fn detect_moves(context: ScriptContext, changes: [GapChange], rule: MoveRule) ->
             }
             for offset in 0..(new_len - MOVE_GRAM + 1) {
                 let key = gram_key(context.new_ids, new_range.start + offset)
-                let matches_opt = index.lookup(key)
+                let matches_opt = index.get_view(key)
                 if matches_opt is .None {
                     continue
                 }
@@ -1049,4 +1049,27 @@ test "moves are detected across gaps" {
     assert script[0].kind() == 3
     assert script[0].old_range() == Span { start: 1, end: 6 }
     assert script[0].new_range() == Span { start: 2, end: 7 }
+}
+
+test "saturated move gram candidates remain indexed" {
+    let old_ids: Vec<u32> = Vec.filled((MAX_CANDIDATES_PER_GRAM + 1) * MOVE_GRAM, 1)
+    let new_ids: Vec<u32> = Vec.filled(MOVE_GRAM, 1)
+    let changes: Vec<GapChange> = []
+    for change_index in 0..(MAX_CANDIDATES_PER_GRAM + 1) {
+        let start = change_index * MOVE_GRAM
+        changes.push(GapChange { gap: 0, change: .Delete { old: Span { start, end: start + MOVE_GRAM } } })
+    }
+    changes.push(GapChange { gap: 0, change: .Insert { new: Span { start: 0, end: MOVE_GRAM } } })
+    let empty_old: Vec<Token> = []
+    let empty_new: Vec<Token> = []
+    let context = ScriptContext {
+        old: empty_old,
+        new: empty_new,
+        old_ids,
+        new_ids,
+        weights: [0, 2],
+        dot_leaders: DotLeaderCache.new(empty_old, empty_new),
+    }
+    let moves = detect_moves(context, changes, MoveRule { allow_same_page: true, min_information: MOVE_MIN_INFORMATION_WEIGHT })
+    assert moves.len() > 0
 }

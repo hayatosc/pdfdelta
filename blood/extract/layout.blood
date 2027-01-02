@@ -811,7 +811,7 @@ fn cross_axis_update(mut index: CrossAxisIndex, lines: [WorkingLine], line: u64)
     while bucket <= new_high {
         let already = old_low <= old_high && bucket >= old_low && bucket <= old_high
         if !already {
-            let entries = index.groups[group_index].buckets.lookup(bucket) ?? []
+            let entries = index.groups[group_index].buckets.remove(bucket) ?? []
             entries.push(line)
             index.groups[group_index].buckets.insert(bucket, move entries)
         }
@@ -870,11 +870,12 @@ fn cross_axis_candidates_into(
         }
         let bucket = low
         while bucket <= high {
-            let entries = index.groups[gi].buckets.lookup(bucket) ?? []
-            for member in entries {
-                if index.seen[member] != stamp {
-                    index.seen[member] = stamp
-                    out.push(member)
+            if index.groups[gi].buckets.get_view(bucket) is .Some(entries) {
+                for member in entries {
+                    if index.seen[member] != stamp {
+                        index.seen[member] = stamp
+                        out.push(member)
+                    }
                 }
             }
             bucket += 1
@@ -977,7 +978,7 @@ fn reconstruct_spaces(
     direction: Vec2,
     options: LineOptions,
 ) -> Vec<SyntheticSpace> {
-    let advances: Vec<f64> = []
+    let advances: Vec<f64> = Vec.with_capacity(glyph_indices.len())
     for glyph_index in glyph_indices {
         let glyph = items[glyph_index]
         if !decoded_is_whitespace(glyph.text) {
@@ -1064,7 +1065,7 @@ fn working_line_finish(move line: WorkingLine, items: [Glyph], id: u64, options:
         }
     }
     let baseline = items[anchor_index].baseline
-    let glyph_ids: Vec<u64> = []
+    let glyph_ids: Vec<u64> = Vec.with_capacity(sorted_glyph_indices.len())
     for glyph_index in sorted_glyph_indices {
         glyph_ids.push(items[glyph_index].id)
     }
@@ -1548,7 +1549,7 @@ fn trusted_run_provenance(
     let region_ids_by_line: std.Map<u64, Vec<u64>> = std.Map.new()
     for reg in regions {
         for line_id in reg.line_ids {
-            let ids = region_ids_by_line.lookup(line_id) ?? []
+            let ids = region_ids_by_line.remove(line_id) ?? []
             ids.push(reg.id)
             region_ids_by_line.insert(line_id, move ids)
         }
@@ -1569,7 +1570,7 @@ fn trusted_run_provenance(
             if line.page != page {
                 fail PdfError.UnresolvedContent
             }
-            let region_ids = region_ids_by_line.lookup(line_id) ?? fail PdfError.UnresolvedContent
+            let region_ids = region_ids_by_line.get_view(line_id) ?? fail PdfError.UnresolvedContent
             for region_id in region_ids {
                 if seen_region_ids.insert(region_id) {
                     source_region_ids.push(region_id)
@@ -3434,7 +3435,7 @@ fn line_stats_new(
     if line.glyphs.len() == 0 {
         fail PdfError.UnresolvedContent
     }
-    let glyph_indices: Vec<u64> = []
+    let glyph_indices: Vec<u64> = Vec.with_capacity(line.glyphs.len())
     for glyph_id in line.glyphs {
         let item_index = glyph_index_get(glyph_index, glyph_id) ?? fail PdfError.UnresolvedContent
         if !assigned_glyphs.insert(glyph_id) {
@@ -3460,15 +3461,17 @@ fn line_stats_new(
     {
         fail PdfError.UnresolvedContent
     }
-    let heights: Vec<f64> = []
-    let sizes: Vec<f64> = []
+    let heights: Vec<f64> = Vec.with_capacity(glyph_indices.len())
+    let sizes: Vec<f64> = Vec.with_capacity(glyph_indices.len())
     for glyph_index_i in glyph_indices {
         let glyph = items[glyph_index_i]
         heights.push(glyph.bbox.max.y - glyph.bbox.min.y)
         sizes.push(glyph.font_size)
     }
-    let median_height = median_sorted_copy(heights) ?? fail PdfError.UnresolvedContent
-    let median_font_size = median_sorted_copy(sizes) ?? fail PdfError.UnresolvedContent
+    heights.sort_by { a, b => f64_total_cmp(a, b) }
+    sizes.sort_by { a, b => f64_total_cmp(a, b) }
+    let median_height = sorted_median(heights) ?? fail PdfError.UnresolvedContent
+    let median_font_size = sorted_median(sizes) ?? fail PdfError.UnresolvedContent
     if !std.f64.is_finite(median_height) || !std.f64.is_finite(median_font_size) {
         fail PdfError.UnresolvedContent
     }

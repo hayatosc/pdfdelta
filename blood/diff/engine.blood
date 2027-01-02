@@ -721,7 +721,7 @@ fn try_rotate_spine_run(
     for index in 0..changes.len() {
         if changes[index] is .Insert { new: range } {
             let key = rotation_key(new, range)
-            let list = inserts_by_text.lookup(key).unwrap_or([])
+            let list = inserts_by_text.remove(key) ?? []
             list.push(index)
             inserts_by_text.insert(key, list)
         }
@@ -732,7 +732,7 @@ fn try_rotate_spine_run(
                 continue
             }
             let key = rotation_key(old, deleted)
-            let candidates_opt = inserts_by_text.lookup(key)
+            let candidates_opt = inserts_by_text.get_view(key)
             if candidates_opt is .None {
                 continue
             }
@@ -1135,7 +1135,8 @@ fn visual_line_from_tokens(tokens: [Token], start: u64, end: u64) -> Option<Visu
 /// Source-backed visual lines of a document, grouped by page and sorted from
 /// bottom to top.
 fn visual_lines(tokens: [Token]) -> Map<u32, Vec<VisualLine>> {
-    let pages: Map<u32, Vec<VisualLine>> = Map.new()
+    let grouped: Vec<(u32, Vec<VisualLine>)> = []
+    let current_group: Option<u64> = .None
     let start: u64 = 0
     for index in 0..tokens.len() {
         let token = tokens[index]
@@ -1145,12 +1146,31 @@ fn visual_lines(tokens: [Token]) -> Map<u32, Vec<VisualLine>> {
         if closes {
             let line_opt = visual_line_from_tokens(tokens, start, index + 1)
             if line_opt is .Some(line) {
-                let list = pages.lookup(line.page).unwrap_or([])
-                list.push(line)
-                pages.insert(line.page, list)
+                let group_index: Option<u64> = .None
+                if current_group is .Some(gi) && grouped[gi].0 == line.page {
+                    group_index = .Some(gi)
+                } else {
+                    for gi in 0..grouped.len() {
+                        if grouped[gi].0 == line.page {
+                            group_index = .Some(gi)
+                            break
+                        }
+                    }
+                }
+                if group_index is .Some(gi) {
+                    grouped[gi].1.push(line)
+                    current_group = .Some(gi)
+                } else {
+                    grouped.push((line.page, [line]))
+                    current_group = .Some(grouped.len() - 1)
+                }
             }
             start = index + 1
         }
+    }
+    let pages: Map<u32, Vec<VisualLine>> = Map.new()
+    for group in move grouped {
+        pages.insert(group.0, move group.1)
     }
     let values = pages.values_view_mut()
     for lines in mut values {
@@ -1327,7 +1347,7 @@ fn expand_visual_cell(
     for step in 0..READING_ORDER_CELL_STEPS {
         let added: Vec<VisualLine> = []
         for line in current {
-            let page_opt = pages.lookup(line.page)
+            let page_opt = pages.get_view(line.page)
             if page_opt is .None {
                 continue
             }

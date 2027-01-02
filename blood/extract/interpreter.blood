@@ -749,19 +749,63 @@ pub fn number_operands(operation: Operation, n: u64) -> Vec<f64> fails { PdfErro
     values
 }
 
-fn one_number(operation: Operation) -> f64 fails { PdfError } {
-    let values = number_operands(operation, 1)?
-    values[0]
+fn number_operand_at(operation: Operation, index: u64) -> f64 fails { PdfError } {
+    match operation.operands[index] {
+        Operand.Number(number) => {
+            if !std.f64.is_finite(number) {
+                fail PdfError.UnresolvedContent
+            }
+            number
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
 }
 
-fn one_name(operation: Operation) -> Vec<u8> fails { PdfError } {
+fn require_number_operand_count(operation: Operation, n: u64) fails { PdfError } {
+    if operation.operands.len() != n {
+        fail PdfError.UnresolvedContent
+    }
+}
+
+fn number_operands2(operation: Operation) -> [f64; 2] fails { PdfError } {
+    require_number_operand_count(operation, 2)?
+    [number_operand_at(operation, 0)?, number_operand_at(operation, 1)?]
+}
+
+fn number_operands4(operation: Operation) -> [f64; 4] fails { PdfError } {
+    require_number_operand_count(operation, 4)?
+    [number_operand_at(operation, 0)?, number_operand_at(operation, 1)?, number_operand_at(operation, 2)?, number_operand_at(operation, 3)?]
+}
+
+fn number_operands6(operation: Operation) -> [f64; 6] fails { PdfError } {
+    require_number_operand_count(operation, 6)?
+    [
+        number_operand_at(operation, 0)?,
+        number_operand_at(operation, 1)?,
+        number_operand_at(operation, 2)?,
+        number_operand_at(operation, 3)?,
+        number_operand_at(operation, 4)?,
+        number_operand_at(operation, 5)?,
+    ]
+}
+
+fn one_number(operation: Operation) -> f64 fails { PdfError } {
+    require_number_operand_count(operation, 1)?
+    number_operand_at(operation, 0)?
+}
+
+fn one_name_view(operation: Operation) -> [u8] fails { PdfError } {
     if operation.operands.len() == 1 {
-        match operation.operands[0].clone() {
+        match operation.operands[0] {
             Operand.Name(name) => return name,
             _ => {},
         }
     }
     fail PdfError.UnresolvedContent
+}
+
+fn one_name(operation: Operation) -> Vec<u8> fails { PdfError } {
+    std.slice.to_vec(one_name_view(operation)?)
 }
 
 pub fn one_string(operation: Operation) -> Vec<u8> fails { PdfError } {
@@ -2445,7 +2489,7 @@ fn extraction_apply_operation(
     if op_eq(operator, "Tm") {
         require_text_object(operation, state)?
         extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 6)?
+        let numbers = number_operands6(operation)?
         let matrix = matrix_new(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5])?
         state.text_matrix = matrix
         state.text_line_matrix = matrix
@@ -2454,14 +2498,14 @@ fn extraction_apply_operation(
     if op_eq(operator, "Td") {
         require_text_object(operation, state)?
         extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 2)?
+        let numbers = number_operands2(operation)?
         move_text_line(mut state, numbers[0], numbers[1])?
         return
     }
     if op_eq(operator, "TD") {
         require_text_object(operation, state)?
         extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 2)?
+        let numbers = number_operands2(operation)?
         state.graphics.leading = neg_f64(numbers[1])
         move_text_line(mut state, numbers[0], numbers[1])?
         return
@@ -2579,7 +2623,7 @@ fn extraction_apply_operation(
     }
     if op_eq(operator, "cm") {
         extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 6)?
+        let numbers = number_operands6(operation)?
         let matrix = matrix_new(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5])?
         state.graphics.ctm = matrix_concatenate(state.graphics.ctm, matrix)?
         state.graphics.paint_ctm = matrixbounds_then(state.graphics.paint_ctm, matrixbounds_from(matrix))
@@ -2610,14 +2654,14 @@ fn extraction_apply_operation(
         return
     }
     if op_eq(operator, "m") {
-        let numbers = number_operands(operation, 2)?
+        let numbers = number_operands2(operation)?
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
         let point = path_point(page_geometry, state.graphics.ctm, numbers[0], numbers[1])?
         currentpath_move_to(mut state.current_path, point)
         return
     }
     if op_eq(operator, "l") {
-        let numbers = number_operands(operation, 2)?
+        let numbers = number_operands2(operation)?
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
         let point = path_point(page_geometry, state.graphics.ctm, numbers[0], numbers[1])?
         extraction_ensure_path_segment_capacity(ext, state, 1)?
@@ -2625,7 +2669,7 @@ fn extraction_apply_operation(
         return
     }
     if op_eq(operator, "c") {
-        let numbers = number_operands(operation, 6)?
+        let numbers = number_operands6(operation)?
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[2], numbers[3]))
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[4], numbers[5]))
@@ -2637,7 +2681,7 @@ fn extraction_apply_operation(
         return
     }
     if op_in(operator, ["v", "y"]) {
-        let numbers = number_operands(operation, 4)?
+        let numbers = number_operands4(operation)?
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1]))
         bounds_include(mut state.current_path.paint_bounds, paintbounds_point_bounds_combined(state.graphics.combined_paint_ctm, numbers[2], numbers[3]))
         let point = path_point(page_geometry, state.graphics.ctm, numbers[2], numbers[3])?
@@ -2661,7 +2705,7 @@ fn extraction_apply_operation(
         return
     }
     if op_eq(operator, "re") {
-        let numbers = number_operands(operation, 4)?
+        let numbers = number_operands4(operation)?
         bounds_include(mut state.current_path.paint_bounds, paintbounds_rectangle_bounds_combined(state.graphics.combined_paint_ctm, numbers[0], numbers[1], numbers[2], numbers[3]))
         let rect_result = transformed_rectangle_path(page_geometry, state.graphics.ctm, numbers[0], numbers[1], numbers[2], numbers[3])?
         extraction_ensure_path_segment_capacity(ext, state, 4)?
@@ -2700,7 +2744,7 @@ fn extraction_apply_operation(
         return
     }
     if op_eq(operator, "Do") {
-        let name = one_name(operation)?
+        let name = one_name_view(operation)?
         extraction_start_text_run(mut ext, mut state)
         let glyph_start = ext.glyphs.len()
         let vector_line_start = ext.vector_lines.len()
@@ -4526,7 +4570,7 @@ fn extraction_finish_encoded_image_page(ext: Extraction, page: u32) -> Option<st
 
 /// shading_paint_data_identity (lines 2017-2030).
 fn extraction_shading_paint_data_identity(ext: Extraction, resources: Resources, operation: Operation) -> Option<Vec<u8>> fails { PdfError } {
-    let name = one_name(operation) ?? return .None
+    let name = one_name_view(operation) ?? return .None
     let shading = scoped_map_get(resources.shadings, name) ?? return .None
     let hasher = identityhasher_new()
     identityhasher_raw(mut hasher, std.bytes.of_str("shading-paint-v1"))
@@ -5630,9 +5674,9 @@ fn extraction_apply_ext_gstate(
     page: u32,
     mut state: InterpreterState,
 ) fails { PdfError } {
-    let name = one_name(operation)?
+    let name = one_name_view(operation)?
     let resource = scoped_map_get(resources.ext_gstates, name) ?? fail PdfError.UnresolvedContent
-    let key: ExtGStateKey = ExtGStateKey.Direct(resources.ext_gstates.scope_id, name.clone())
+    let key: ExtGStateKey = ExtGStateKey.Direct(resources.ext_gstates.scope_id, std.slice.to_vec(name))
     match resource {
         PdfObj.Reference(num, gen) => {
             key = ExtGStateKey.Reference(backend_terminal_reference(ext.pdf, ObjectRef { object_number: num, generation: gen })?)

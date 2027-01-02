@@ -7189,12 +7189,22 @@ fn norm_evidence_breaks(set: CanonEvidenceSet, following_glyphs: [u64]) -> Optio
 // raw_token_texts / normalization_masks
 // ============================================================================
 fn norm_evidence_raw_token_texts(block: BlockText, set: CanonEvidenceSet) -> Vec<Option<str>> {
-    let offsets: Vec<u64> = Vec.with_capacity(block.raw.text.len() + 1)
-    for pair in std.text.char_indices(block.raw.text) {
-        offsets.push(pair.0)
+    let raw_ascii = true
+    for scalar: u32 in block.raw.text.chars() {
+        if scalar >= 128 {
+            raw_ascii = false
+            break
+        }
     }
-    offsets.push(block.raw.text.len())
-    let raw_len = offsets.len() - 1
+    let offsets: Vec<u64> = []
+    if !raw_ascii {
+        offsets.reserve(std.text.char_count(block.raw.text) + 1)
+        for pair in std.text.char_indices(block.raw.text) {
+            offsets.push(pair.0)
+        }
+        offsets.push(block.raw.text.len())
+    }
+    let raw_len = if raw_ascii { block.raw.text.len() } else { offsets.len() - 1 }
     let ranges: Vec<Option<(u64, u64)>> = Vec.with_capacity(set.tokens.len())
     let entry_index: u64 = 0
     for pair in set.tokens {
@@ -7248,8 +7258,10 @@ fn norm_evidence_raw_token_texts(block: BlockText, set: CanonEvidenceSet) -> Vec
     for range in ranges {
         match range {
             .Some((start, end)) => {
+                let byte_start = if raw_ascii { start } else { offsets[start] }
+                let byte_end = if raw_ascii { end } else { offsets[end] }
                 let owned = ""
-                owned.push(block.raw.text[offsets[start]..offsets[end]])
+                owned.push(block.raw.text[byte_start..byte_end])
                 out.push(.Some(owned))
             },
             .None => out.push(.None),

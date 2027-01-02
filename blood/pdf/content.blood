@@ -426,7 +426,7 @@ fn parse_string_escape(limits: ContentLimits, mut lx: Lexer, mut value: Vec<u8>)
 
 fn parse_lit_string_op(limits: ContentLimits, mut lx: Lexer, base_depth: u64) -> Vec<u8> fails { PdfError } {
     lx.position += 1
-    let value: Vec<u8> = []
+    let value: Vec<u8> = Vec.with_capacity(4)
     let parentheses: u64 = 1
     loop {
         match lx_take(mut lx) {
@@ -451,7 +451,7 @@ fn parse_lit_string_op(limits: ContentLimits, mut lx: Lexer, base_depth: u64) ->
 
 fn parse_hex_string_op(limits: ContentLimits, mut lx: Lexer) -> Vec<u8> fails { PdfError } {
     lx.position += 1
-    let value: Vec<u8> = []
+    let value: Vec<u8> = Vec.with_capacity(4)
     let high_nibble: std.Option<u8> = .None
     loop {
         let byte = lx_take(mut lx) ?? fail content_unresolved(lx.position, "unterminated hexadecimal string")

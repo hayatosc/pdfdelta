@@ -418,7 +418,7 @@ priv fn inflate_raw(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } 
 /// inflated so far stay in `out` (flate2 partial-output leniency hook).
 pub fn inflate_raw_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { InflateError } {
     let fast_failed = try {
-        let options = std.compress.deflate.Options { max_out, max_blocks: 18446744073709551615, size_hint: std.num.min(max_out, data.len() + data.len()) }
+        let options = std.compress.deflate.Options { max_out, max_blocks: 18446744073709551615, size_hint: std.num.min(max_out, data.len() * 4) }
         let _ = std.compress.deflate.inflate_consumed_into(data, options, 32768, mut out)?
         false
     } catch {
@@ -449,7 +449,7 @@ pub fn inflate_zlib_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { Inf
         fail InflateError.EmptyPayload
     }
     let fast_failed = try {
-        let options = std.compress.deflate.Options { max_out, max_blocks: 18446744073709551615, size_hint: std.num.min(max_out, data.len() + data.len()) }
+        let options = std.compress.deflate.Options { max_out, max_blocks: 18446744073709551615, size_hint: std.num.min(max_out, data.len() * 4) }
         let _ = std.compress.deflate.inflate_zlib_consumed_into(data, options, mut out)?
         false
     } catch {
