@@ -1221,7 +1221,7 @@ priv fn token_position_of(p: pdfdelta.PositionSignature) -> pdfdelta.TokenPositi
     }
 }
 
-priv fn token_font_size(signatures: Option<Vec<pdfdelta.FontSizeSignature>>, start: u64, end: u64) -> Option<f64> {
+priv fn token_font_size(signatures: Option<Vec<pdfdelta.FontSizeTokenKey>>, start: u64, end: u64) -> Option<f64> {
     if signatures is .None {
         return .None
     }
@@ -1232,13 +1232,13 @@ priv fn token_font_size(signatures: Option<Vec<pdfdelta.FontSizeSignature>>, sta
         let size_bits: Option<u64> = .None
         let i = start
         while i < end {
-            for bit_index in 0..font_signature_len(list[i]) {
-                let bits = font_signature_bit(list[i], bit_index)
-                if size_bits is .None {
-                    size_bits = .Some(bits)
-                } else if (size_bits ?? 0) != bits {
-                    return .None
-                }
+            if !list[i].uniform {
+                return .None
+            }
+            if size_bits is .None {
+                size_bits = .Some(list[i].first)
+            } else if (size_bits ?? 0) != list[i].first {
+                return .None
             }
             i += 1
         }
@@ -2083,15 +2083,7 @@ priv fn apply_plan(
     move furniture: Vec<FurnitureLine>,
 ) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
     if furniture.len() == 0 {
-        let out_tokens: Vec<pdfdelta.Token> = []
-        for i in 0..tokens.len() {
-            out_tokens.push(clone_token(tokens[i]))
-        }
-        let out_sources: Vec<Vec<u64>> = []
-        for i in 0..source_glyphs.len() {
-            out_sources.push(clone_glyph_ids(source_glyphs[i]))
-        }
-        return (out_tokens, out_sources, [])
+        return (move tokens, move source_glyphs, [])
     }
     // Rust uses sort_unstable keyed by text only; for equal texts the exact
     // pdqsort permutation is engine-specific. Inputs arrive in a fixed order
@@ -2750,8 +2742,8 @@ test "block tokens retain formatting evidence without changing token identity" {
     let glyphs = fixture_glyphs_for(3, 0)
     let lookup = glyph_lookup_new(glyphs)
     let block = simple_block("abc", 3, [0])
-    let signature = font_size_signature_new([12.0]) ?? pdfdelta.FontSizeSignature { first: 0, second: 0, len: 0, extra: [] }
-    block.text.font_size_signatures = .Some([signature.clone(), signature.clone(), signature])
+    let signature = pdfdelta.FontSizeTokenKey { first: std.f64.to_bits(12.0), uniform: true }
+    block.text.font_size_signatures = .Some([signature, signature, signature])
     let pos0 = position_signature_new(Vec2 { x: 0.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? pdfdelta.PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
     let pos1 = position_signature_new(Vec2 { x: 6.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? pdfdelta.PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
     let pos2 = position_signature_new(Vec2 { x: 12.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? pdfdelta.PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
@@ -2774,6 +2766,18 @@ test "block tokens retain formatting evidence without changing token identity" {
         assert position.baseline_x == pos0.baseline_x
         assert position.direction_x == pos0.direction_x
     }
+}
+
+test "block tokens omit mixed font size evidence" {
+    let glyphs = fixture_glyphs_for(2, 0)
+    let lookup = glyph_lookup_new(glyphs)
+    let block = simple_block("ab", 2, [0])
+    let twelve = pdfdelta.FontSizeTokenKey { first: std.f64.to_bits(12.0), uniform: true }
+    let ten = pdfdelta.FontSizeTokenKey { first: std.f64.to_bits(10.0), uniform: true }
+    block.text.font_size_signatures = .Some([twelve, ten])
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert bt.0.len() == 1
+    assert bt.0[0].font_size.is_none()
 }
 
 test "cjk text is tokenised per scalar" {

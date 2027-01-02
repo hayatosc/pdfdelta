@@ -1444,6 +1444,9 @@ pub struct Extraction {
     /// A present key with empty Vec marks a computed-None (failed proof).
     pub orthogonal_proof_cache: std.Map<u64, Vec<OrthogonalGrid>>,
     pub next_orthogonal_cache_id: u64,
+    pub page_ctm_cache_valid: bool,
+    pub page_ctm_cache_key: [u64; 6],
+    pub page_ctm_cache_value: Matrix,
     /// External font identities of ExternalFontIdentities: sorted (base_font,
     /// hash) pairs; present only when constructed with them.
     pub external_font_identities: Vec<(Vec<u8>, Vec<u8>)>,
@@ -1509,6 +1512,9 @@ fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extr
         render_order: 0,
         orthogonal_proof_cache: std.Map.new(),
         next_orthogonal_cache_id: 0,
+        page_ctm_cache_valid: false,
+        page_ctm_cache_key: [0, 0, 0, 0, 0, 0],
+        page_ctm_cache_value: matrix_identity(),
         external_font_identities: [],
     }
 }
@@ -1958,6 +1964,32 @@ fn op_in(op: [u8], names: [str]) -> bool {
     false
 }
 
+fn op_is_path_terminator(op: [u8]) -> bool {
+    if op.len() == 1 {
+        let b = op[0]
+        return b == 110 || b == 83 || b == 115 || b == 66 || b == 98 || b == 102 || b == 70
+    }
+    if op.len() == 2 {
+        return (op[0] == 66 || op[0] == 98 || op[0] == 102) && op[1] == 42
+    }
+    false
+}
+
+fn op_is_path_start(op: [u8]) -> bool {
+    (op.len() == 1 && op[0] == 109) || (op.len() == 2 && op[0] == 114 && op[1] == 101)
+}
+
+fn op_is_path_part(op: [u8]) -> bool {
+    if op.len() == 1 {
+        let b = op[0]
+        return b == 109 || b == 108 || b == 99 || b == 118 || b == 121 || b == 104 || b == 87
+    }
+    if op.len() == 2 {
+        return (op[0] == 114 && op[1] == 101) || (op[0] == 87 && op[1] == 42)
+    }
+    false
+}
+
 /// FrozenPath::validation_work is part of the clipping engine; the exact
 /// formula lives in pdftextstubs.blood for now.
 /// interpret_stream (lines 1107-1222).
@@ -1984,16 +2016,16 @@ fn extraction_interpret_stream(
     let index: u64 = 0
     while index < operations.len() {
         let operator = operations[index].operator.view_of()
-        let terminates = op_in(operator, ["n", "S", "s", "B", "B*", "b", "b*", "f", "F", "f*"])
+        let terminates = op_is_path_terminator(operator)
         let run_empty = run.len() == 0
-        if op_in(operator, ["m", "re"]) && run_empty
+        if op_is_path_start(operator) && run_empty
             && state.current_path.drawn_subpaths == 0
             && state.current_path.segments.len() == 0
             && !state.current_path.has_unsupported_segments
             && !state.current_path.clip_pending
         {
             run.push((index, state.graphics.ctm))
-        } else if !op_in(operator, ["m", "l", "c", "v", "y", "h", "re", "W", "W*"]) && !terminates {
+        } else if !op_is_path_part(operator) && !terminates {
             run.clear()
         }
         // Witness-source freezing gate, in the exact Rust condition order.
@@ -2068,14 +2100,9 @@ fn extraction_interpret_stream(
             ri = ri + 1
         }
         released = keep_from
-        let operation_arg = if run.len() == 0 {
-            std.mem.replace(mut operations[index], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None, inline_image: .None })
-        } else {
-            operations[index].clone()
-        }
         extraction_apply_operation(
             mut ext,
-            operation_arg,
+            operations[index],
             stream,
             page,
             page_geometry,
@@ -2267,7 +2294,7 @@ fn extraction_open_marked_content(mut ext: Extraction, operation: Operation, mut
 /// preserved. `operation` is cloned by the caller.
 fn extraction_apply_operation(
     mut ext: Extraction,
-    move operation: Operation,
+    operation: Operation,
     stream: ObjectRef,
     page: u32,
     page_geometry: PageGeometry,
@@ -5034,6 +5061,22 @@ fn extraction_show_text_array(
     }
 }
 
+fn extraction_cached_page_ctm(mut ext: Extraction, page_transform: Matrix, ctm: Matrix) -> Matrix fails { PdfError } {
+    let key = [
+        std.f64.to_bits(ctm.a), std.f64.to_bits(ctm.b),
+        std.f64.to_bits(ctm.c), std.f64.to_bits(ctm.d),
+        std.f64.to_bits(ctm.e), std.f64.to_bits(ctm.f),
+    ]
+    if ext.page_ctm_cache_valid && ext.page_ctm_cache_key == key {
+        return ext.page_ctm_cache_value
+    }
+    let value = matrix_concatenate(page_transform, ctm)?
+    ext.page_ctm_cache_key = key
+    ext.page_ctm_cache_value = value
+    ext.page_ctm_cache_valid = true
+    value
+}
+
 /// emit_glyph (lines 2616-2894).
 fn extraction_emit_glyph(
     mut ext: Extraction,
@@ -5079,11 +5122,9 @@ fn extraction_emit_glyph(
         0.0,
         state.graphics.rise,
     )?
+    let page_ctm = extraction_cached_page_ctm(mut ext, page_geometry.transform, state.graphics.ctm)?
     let text_rendering = matrix_concatenate(
-        matrix_concatenate(
-            matrix_concatenate(page_geometry.transform, state.graphics.ctm)?,
-            state.text_matrix,
-        )?,
+        matrix_concatenate(page_ctm, state.text_matrix)?,
         scale,
     )?
     let left: f64 = 0.0
@@ -5705,10 +5746,6 @@ fn extraction_invoke_xobject(
     // The closure body: errors here retain the computed bounds.
     let closure_error: Vec<PdfError> = []
     // form_resources = local or inherited.
-    let form_resources = resources.clone()
-    if local_resources.len() == 1 {
-        form_resources = local_resources[0].clone()
-    }
     let form_state = state.clone()
     form_state.marked_stack = []
     form_state.marked_overflow = 0
@@ -5796,8 +5833,14 @@ fn extraction_invoke_xobject(
                             form_state.compatibility_depth = 0
                             let initial_text_state = form_state.in_text
                             let parser = extraction_new_parser(ext)
-                            let interpret_result = try {
-                                extraction_interpret_stream(mut ext, terminal_reference, page, page_geometry, form_resources, mut form_state, mut parser, form_depth + 1)?
+                            let interpret_result = if local_resources.len() == 1 {
+                                try {
+                                    extraction_interpret_stream(mut ext, terminal_reference, page, page_geometry, local_resources[0], mut form_state, mut parser, form_depth + 1)?
+                                }
+                            } else {
+                                try {
+                                    extraction_interpret_stream(mut ext, terminal_reference, page, page_geometry, resources, mut form_state, mut parser, form_depth + 1)?
+                                }
                             }
                             extraction_sync_budgets(mut ext, parser)
                             match interpret_result {
@@ -6633,6 +6676,7 @@ fn extraction_finish_marked_content(mut ext: Extraction, state: InterpreterState
 /// extract_page (lines 975-1049).
 fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) fails { PdfError } {
     ext.page_convex_clip_work = 0
+    ext.page_ctm_cache_valid = false
     ext.page_has_unexamined_image = false
     let glyph_start = ext.glyphs.len()
     let snapshot = backend_page_snapshot(mut ext.pdf, page)?

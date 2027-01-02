@@ -4658,7 +4658,13 @@ fn prepare_block_inputs(
     for i in 0..lines.len() {
         page_pairs.push((lines[i].page, i))
     }
-    page_pairs.sort_by { a, b => cmp_u32_layout(a.0, b.0) }
+    page_pairs.sort_by { a, b =>
+        match cmp_u32_layout(a.0, b.0) {
+            .Less => .Less,
+            .Greater => .Greater,
+            .Equal => cmp_u64_layout(a.1, b.1),
+        }
+    }
     let page_groups_input: Vec<(u32, Vec<u64>)> = []
     for pair in page_pairs {
         if page_groups_input.len() > 0 {
@@ -4679,9 +4685,13 @@ fn partition_block_page(
     group: (u32, Vec<u64>),
 ) -> (u32, u64, RegionPartition) fails { PdfError } {
     let page = group.0
-    let page_lines: Vec<Line> = []
-    for line_index in group.1 {
-        page_lines.push(line_clone(lines[line_index]))
+    let contiguous = group.1.len() > 0
+    if contiguous {
+        for i in 1..group.1.len() {
+            if group.1[i] != group.1[i - 1] + 1 {
+                contiguous = false
+            }
+        }
     }
     let page_vector_lines: Vec<VectorLine> = []
     for vector_line in document.vector_lines {
@@ -4689,7 +4699,21 @@ fn partition_block_page(
             page_vector_lines.push(vector_line)
         }
     }
-    let page_line_count = page_lines.len()
+    let page_line_count = group.1.len()
+    if contiguous {
+        let first = group.1[0]
+        let partition = partition_regions_from_lines(
+            page,
+            lines[first..first + group.1.len()],
+            page_vector_lines,
+            region_options_default(),
+        )?
+        return (page, page_line_count, partition)
+    }
+    let page_lines: Vec<Line> = []
+    for line_index in group.1 {
+        page_lines.push(line_clone(lines[line_index]))
+    }
     let partition = partition_regions_from_lines(
         page,
         page_lines,

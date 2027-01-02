@@ -3613,6 +3613,12 @@ pub fn font_size_signature_values(sig: FontSizeSignature) -> Vec<f64> {
     out
 }
 
+@derive(Copy, std.Eq)
+pub struct FontSizeTokenKey {
+    pub first: u64,
+    pub uniform: bool,
+}
+
 // Exact baseline and text direction of a canonical token's first source glyph.
 @derive(Copy, std.Eq)
 pub struct PositionSignature {
@@ -3777,7 +3783,7 @@ pub struct BlockText {
     pub normalization_events: Vec<NormalizationEvent>,
     pub issues: Vec<NormalizationIssue>,
     pub pages: Vec<u32>,
-    pub font_size_signatures: Option<Vec<FontSizeSignature>>,
+    pub font_size_signatures: Option<Vec<FontSizeTokenKey>>,
     pub position_signatures: Option<Vec<PositionSignature>>,
     pub line_breaks: Option<Vec<u64>>,
     pub page_breaks: Option<Vec<u64>>,
@@ -6646,21 +6652,7 @@ fn norm_build_matching(canonical: MappedText, max_numeric_mask_ratio: f64) -> No
 // canonical signatures / breaks
 // ============================================================================
 
-fn norm_push_font_size(mut sizes: Vec<f64>, glyph_id: u64, document: GlyphDocument, glyphs: NormGlyphIndex) -> u64 fails { PdfError } {
-    match norm_glyph_index_get(glyphs, glyph_id) {
-        .Some(gi) => {
-            let glyph = document.items[gi]
-            if !std.f64.is_finite(glyph.font_size) || glyph.font_size <= 0.0 {
-                fail PdfError.UnresolvedContent
-            }
-            sizes.push(glyph.font_size)
-            0
-        },
-        .None => fail PdfError.UnresolvedContent,
-    }
-}
-
-fn norm_optional_font_signatures_valid(signatures: Option<Vec<FontSizeSignature>>, expected: u64) -> bool {
+fn norm_optional_font_signatures_valid(signatures: Option<Vec<FontSizeTokenKey>>, expected: u64) -> bool {
     match signatures {
         .Some(list) => list.len() == expected,
         .None => true,
@@ -6674,50 +6666,59 @@ fn norm_optional_position_signatures_valid(signatures: Option<Vec<PositionSignat
     }
 }
 
+fn norm_font_size_bits(glyph_id: u64, document: GlyphDocument, glyphs: NormGlyphIndex) -> u64 fails { PdfError } {
+    match norm_glyph_index_get(glyphs, glyph_id) {
+        .Some(gi) => {
+            let size = document.items[gi].font_size
+            if !std.f64.is_finite(size) || size <= 0.0 {
+                fail PdfError.UnresolvedContent
+            }
+            std.f64.to_bits(size)
+        },
+        .None => fail PdfError.UnresolvedContent,
+    }
+}
+
 fn norm_canonical_font_size_signatures(
     tokens: [(ComparableToken, TextSource)],
     document: GlyphDocument,
     glyphs: NormGlyphIndex,
-) -> Option<Vec<FontSizeSignature>> fails { PdfError } ensures { r => norm_optional_font_signatures_valid(r, tokens.len()) } {
-    let signatures: Vec<FontSizeSignature> = Vec.with_capacity(tokens.len())
-    let sizes: Vec<f64> = []
-    let bits_scratch: Vec<u64> = []
+) -> Option<Vec<FontSizeTokenKey>> fails { PdfError } ensures { r => norm_optional_font_signatures_valid(r, tokens.len()) } {
+    let signatures: Vec<FontSizeTokenKey> = Vec.with_capacity(tokens.len())
     for pair in tokens {
         let source = pair.1
         if source.atoms is TextSourceAtoms.Single(TextSourceAtom.Glyph(glyph)) {
-            match norm_glyph_index_get(glyphs, glyph) {
-                .Some(gi) => {
-                    let size = document.items[gi].font_size
-                    if !std.f64.is_finite(size) || size <= 0.0 {
-                        fail PdfError.UnresolvedContent
-                    }
-                    signatures.push(FontSizeSignature { first: std.f64.to_bits(size), second: 0, len: 1, extra: [] })
-                },
-                .None => fail PdfError.UnresolvedContent,
-            }
+            signatures.push(FontSizeTokenKey { first: norm_font_size_bits(glyph, document, glyphs)?, uniform: true })
             continue
         }
-        sizes.truncate(0)
+        let first: u64 = 0
+        let seen = false
+        let uniform = true
         for atom_index in 0..text_source_atoms_len(source) {
             let atom = text_source_atom_at(source, atom_index) ?? continue
-            match atom {
-                TextSourceAtom.Glyph(glyph) => {
-                    norm_push_font_size(mut sizes, glyph, document, glyphs)?
-                },
-                TextSourceAtom.SyntheticSpace(a, b) => {
-                    norm_push_font_size(mut sizes, a, document, glyphs)?
-                    norm_push_font_size(mut sizes, b, document, glyphs)?
-                },
-                TextSourceAtom.LineBreak(a, b) => {
-                    norm_push_font_size(mut sizes, a, document, glyphs)?
-                    norm_push_font_size(mut sizes, b, document, glyphs)?
-                },
+            let atom_width: u64 = match atom {
+                TextSourceAtom.Glyph(_) => 1,
+                _ => 2,
+            }
+            for part in 0..atom_width {
+                let glyph = match atom {
+                    TextSourceAtom.Glyph(g) => g,
+                    TextSourceAtom.SyntheticSpace(a, b) => if part == 0 { a } else { b },
+                    TextSourceAtom.LineBreak(a, b) => if part == 0 { a } else { b },
+                }
+                let bits = norm_font_size_bits(glyph, document, glyphs)?
+                if !seen {
+                    first = bits
+                    seen = true
+                } else if first != bits {
+                    uniform = false
+                }
             }
         }
-        match font_size_signature_fill(std.Vec.view_of(sizes), mut bits_scratch) {
-            .Some(sig) => signatures.push(sig),
-            .None => return .None,
+        if !seen {
+            return .None
         }
+        signatures.push(FontSizeTokenKey { first, uniform })
     }
     .Some(signatures)
 }
@@ -6757,6 +6758,10 @@ fn norm_canonical_breaks(tokens: [(ComparableToken, TextSource)], following_glyp
     if following_glyphs.len() == 0 {
         return .Some([])
     }
+    let wanted: std.Set<u64> = std.Set.new()
+    for following in following_glyphs {
+        let _ = wanted.insert(following)
+    }
     let glyph_offsets: std.Map<u64, u64> = std.Map.new()
     for offset in 0..tokens.len() {
         let source = tokens[offset].1
@@ -6764,7 +6769,7 @@ fn norm_canonical_breaks(tokens: [(ComparableToken, TextSource)], following_glyp
             let atom = text_source_atom_at(source, atom_index) ?? continue
             match atom {
                 TextSourceAtom.Glyph(glyph) => {
-                    if !glyph_offsets.contains(glyph) {
+                    if wanted.contains(glyph) && !glyph_offsets.contains(glyph) {
                         glyph_offsets.insert(glyph, offset)
                     }
                 },
