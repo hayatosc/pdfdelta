@@ -144,6 +144,7 @@ fn budget_reserve(mut b: Budget) fails { PdfError } {
 pub struct ContentParser {
     limits: ContentLimits,
     pending_operands: Vec<Operand>,
+    operand_pool: Vec<Vec<Operand>>,
     pending_fragment: Vec<u8>,
     operator_budget: Budget,
     operand_budget: Budget,
@@ -155,12 +156,37 @@ pub fn content_parser_new(move limits: ContentLimits, max_operators: u64, max_op
     ContentParser {
         limits,
         pending_operands: [],
+        operand_pool: [],
         pending_fragment: [],
         operator_budget: Budget { limit: max_operators, remaining: max_operators },
         operand_budget: Budget { limit: max_operand_nodes, remaining: max_operand_nodes },
         max_inline_image_pixels: 0,
         operator_count: 0,
     }
+}
+
+fn content_parser_operand_vector(mut cp: ContentParser) -> Vec<Operand> {
+    let out: Vec<Operand> = []
+    if cp.operand_pool.len() > 0 {
+        out = cp.operand_pool.pop() ?? []
+    }
+    out
+}
+
+pub fn content_parser_recycle_operand_vector(mut cp: ContentParser, move operands: Vec<Operand>) {
+    if cp.operand_pool.len() >= 16384 || operands.cap() > 16 {
+        return
+    }
+    operands.clear()
+    cp.operand_pool.push(move operands)
+}
+
+pub fn content_parser_take_operand_pool(mut cp: ContentParser) -> Vec<Vec<Operand>> {
+    std.mem.replace(mut cp.operand_pool, [])
+}
+
+pub fn content_parser_set_operand_pool(mut cp: ContentParser, move pool: Vec<Vec<Operand>>) {
+    cp.operand_pool = move pool
 }
 
 @derive(Copy)
@@ -661,7 +687,6 @@ fn skip_inline_image(limits: ContentLimits, mut lx: Lexer, mut operand_budget: B
 }
 
 pub struct ParsedFragment {
-    operations: Vec<Operation>,
     incomplete_operand_start: std.Option<u64>,
     max_inline_image_pixels: u64,
 }
@@ -669,6 +694,13 @@ pub struct ParsedFragment {
 /// Parses one content-stream fragment, appending operations to the parser's
 /// pending operands. Mirrors `ContentParser::parse_fragment`.
 pub fn parse_fragment(mut cp: ContentParser, input: [u8]) -> Vec<Operation> fails { PdfError } {
+    let operations: Vec<Operation> = []
+    parse_fragment_into(mut cp, input, mut operations)?
+    operations
+}
+
+pub fn parse_fragment_into(mut cp: ContentParser, input: [u8], mut operations: Vec<Operation>) fails { PdfError } {
+    operations.clear()
     let retrying = !cp.pending_fragment.is_empty()
     let buffered: Vec<u8> = if retrying {
         let b = std.mem.take(mut cp.pending_fragment)
@@ -682,7 +714,7 @@ pub fn parse_fragment(mut cp: ContentParser, input: [u8]) -> Vec<Operation> fail
     }
     let effective: [u8] = if retrying { std.Vec.view_of(buffered) } else { input }
     let lx = Lexer { input: effective, position: 0, incomplete_dictionary: false }
-    let parsed = parse_fragment_inner(mut cp, mut lx)?
+    let parsed = parse_fragment_inner(mut cp, mut lx, mut operations)?
     cp.max_inline_image_pixels = std.num.max(cp.max_inline_image_pixels, parsed.max_inline_image_pixels)
     match parsed.incomplete_operand_start {
         .Some(start) => {
@@ -695,11 +727,9 @@ pub fn parse_fragment(mut cp: ContentParser, input: [u8]) -> Vec<Operation> fail
         },
         .None => {},
     }
-    parsed.operations
 }
 
-fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment fails { PdfError } {
-    let operations: Vec<Operation> = []
+fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer, mut operations: Vec<Operation>) -> ParsedFragment fails { PdfError } {
     let max_inline_image_pixels: u64 = 0
     loop {
         lx_skip_space_and_comments(mut lx)
@@ -718,7 +748,6 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                             let _p = cp.pending_operands.pop() ?? Operand.Null
                         }
                         return ParsedFragment {
-                            operations,
                             incomplete_operand_start: .Some(checkpoint_pos),
                             max_inline_image_pixels,
                         }
@@ -732,7 +761,6 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                             let _p = cp.pending_operands.pop() ?? Operand.Null
                         }
                         return ParsedFragment {
-                            operations,
                             incomplete_operand_start: .Some(checkpoint_pos),
                             max_inline_image_pixels,
                         }
@@ -775,7 +803,8 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                 let index = cp.operator_count.to_u32()
                 cp.operator_count += 1
                 if std.slice.eq(token, [66, 73]) {
-                    cp.pending_operands = []
+                    let pending = std.mem.replace(mut cp.pending_operands, [])
+                    content_parser_recycle_operand_vector(mut cp, move pending)
                     let operator_token = operator_bytes_new(token)
                     let (digest, pixels, inline_image) = skip_inline_image(cp.limits, mut lx, mut cp.operand_budget)?
                     match pixels {
@@ -791,8 +820,9 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                     })
                     continue
                 }
+                let replacement = content_parser_operand_vector(mut cp)
                 operations.push(Operation {
-                    operands: std.mem.replace(mut cp.pending_operands, []),
+                    operands: std.mem.replace(mut cp.pending_operands, move replacement),
                     operator: operator_bytes_new(token),
                     index,
                     inline_image_digest: .None,
@@ -802,7 +832,6 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
         }
     }
     ParsedFragment {
-        operations,
         incomplete_operand_start: .None,
         max_inline_image_pixels,
     }

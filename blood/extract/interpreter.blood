@@ -1449,6 +1449,8 @@ pub struct Extraction {
     pub cid_width_entries: u64,
     pub font_decoder_cache: FontDecoderCache,
     pub decoded_glyph_scratch: Vec<DecodedGlyph>,
+    pub operand_pool: Vec<Vec<Operand>>,
+    pub operations_scratch: Vec<Operation>,
     pub next_font_id: u32,
     pub next_scope_id: u64,
     pub render_order: u32,
@@ -1520,6 +1522,8 @@ fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extr
         cid_width_entries: 0,
         font_decoder_cache: fontdecodercache_new(),
         decoded_glyph_scratch: [],
+        operand_pool: [],
+        operations_scratch: [],
         next_font_id: 0,
         next_scope_id: 0,
         render_order: 0,
@@ -2042,9 +2046,12 @@ fn extraction_interpret_stream(
     let bytes = extraction_decoded_stream_bytes(mut ext, stream)?
     // parse_fragment mutates the shared budgets even when it fails; sync
     // them back in both outcomes.
-    let parse_result = try { parse_fragment(mut parser, bytes)? }
+    let operations_scratch = std.mem.replace(mut ext.operations_scratch, [])
+    let parse_result = try { parse_fragment_into(mut parser, bytes, mut operations_scratch)? }
     extraction_sync_budgets(mut ext, parser)
-    let operations = parse_result?
+    parse_result?
+    let operations = operations_scratch
+    let recycled_operand_vecs: Vec<Vec<Operand>> = []
     let run: Vec<(u64, Matrix)> = []
     let released: u64 = 0
     let invocation = ext.stream_invocations
@@ -2130,7 +2137,7 @@ fn extraction_interpret_stream(
         let keep_from = if run.len() == 1 { run[0].0 } else { index }
         let ri = released
         while ri < keep_from {
-            operations[ri].operands = []
+            recycled_operand_vecs.push(std.mem.replace(mut operations[ri].operands, []))
             operations[ri].operator = operator_bytes_empty()
             ri = ri + 1
         }
@@ -2151,7 +2158,7 @@ fn extraction_interpret_stream(
         if run.len() == 0 {
             let ei = released
             while ei <= index {
-                operations[ei].operands = []
+                recycled_operand_vecs.push(std.mem.replace(mut operations[ei].operands, []))
                 operations[ei].operator = operator_bytes_empty()
                 ei = ei + 1
             }
@@ -2159,6 +2166,11 @@ fn extraction_interpret_stream(
         }
         index = index + 1
     }
+    for operands in move recycled_operand_vecs {
+        content_parser_recycle_operand_vector(mut parser, move operands)
+    }
+    operations.clear()
+    ext.operations_scratch = operations
 }
 
 /// freeze_path_source (lines 1230-1274). `first..end` is the Rust range.
@@ -6751,6 +6763,7 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
     let state = interpreterstate_default()
     state.graphics.combined_paint_ctm = matrixbounds_then(matrixbounds_from(page_geometry.transform), state.graphics.paint_ctm)
     let parser = extraction_new_parser(ext)
+    content_parser_set_operand_pool(mut parser, std.mem.replace(mut ext.operand_pool, []))
     for stream in streams {
         let interpret_result = try {
             extraction_interpret_stream(mut ext, stream, page_id, page_geometry, resources, mut state, mut parser, 0)?
@@ -6760,6 +6773,7 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
     }
     let finish_result = try { content_finish(parser)? }
     extraction_sync_budgets(mut ext, parser)
+    ext.operand_pool = content_parser_take_operand_pool(mut parser)
     finish_result?
 
     extraction_finish_marked_content(mut ext, state)
