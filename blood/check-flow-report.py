@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 import gzip
 import os
+import re
 import subprocess
 import tempfile
 from pathlib import Path
@@ -37,6 +38,10 @@ def write_pdf(path: Path, lines):
         out += f"{offsets[number]:010d} 00000 n \n".encode()
     out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
     path.write_bytes(out)
+
+
+def normalize_trace(payload: bytes) -> bytes:
+    return re.sub(rb'"duration_us": [0-9]+', b'"duration_us": 0', payload)
 
 
 def run(binary, args):
@@ -116,6 +121,24 @@ def compare_case(work: Path, name: str, old_lines, new_lines, shift_new=False):
         blood_sidecar = work / f"{name}-blood.flow.json.{side}-tokens.jsonl"
         if rust_sidecar.read_bytes() != blood_sidecar.read_bytes():
             raise AssertionError(f"{name}: {side} token sidecar differs")
+
+    rust_trace = work / f"{name}-rust.trace.json"
+    blood_trace = work / f"{name}-blood.trace.json"
+    rust_trace_report = run(RUST, ["flow", "--trace-json", rust_trace, old, new, "--quiet"])
+    blood_trace_report = run(BLOOD, ["flow", "--trace-json", blood_trace, old, new, "--quiet"])
+    if rust_trace_report != blood_trace_report:
+        raise AssertionError(f"{name}: trace command result differs")
+    if normalize_trace(rust_trace.read_bytes()) != normalize_trace(blood_trace.read_bytes()):
+        raise AssertionError(f"{name}: trace JSON differs")
+
+    rust_trace_gz = work / f"{name}-rust.trace.json.gz"
+    blood_trace_gz = work / f"{name}-blood.trace.json.gz"
+    rust_trace_gz_report = run(RUST, ["flow", "--trace-json", rust_trace_gz, old, new, "--quiet"])
+    blood_trace_gz_report = run(BLOOD, ["flow", "--trace-json", blood_trace_gz, old, new, "--quiet"])
+    if rust_trace_gz_report != blood_trace_gz_report:
+        raise AssertionError(f"{name}: gzip trace command result differs")
+    if normalize_trace(gzip.decompress(rust_trace_gz.read_bytes())) != normalize_trace(gzip.decompress(blood_trace_gz.read_bytes())):
+        raise AssertionError(f"{name}: gzip trace JSON payload differs")
 
     rust_flow_gz = work / f"{name}-rust.flow.json.gz"
     blood_flow_gz = work / f"{name}-blood.flow.json.gz"

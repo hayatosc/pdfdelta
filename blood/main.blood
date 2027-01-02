@@ -719,6 +719,10 @@ fn flow_retained_image_issues(move issues: Vec<ExtractionIssue>, resolved: [u32]
 
 struct FlowPairResult {
     pair: OrderPair,
+    old_trace: FlowSideTrace,
+    new_trace: FlowSideTrace,
+    ordered_old_tokens: u64,
+    ordered_new_tokens: u64,
     old_issues: Vec<ExtractionIssue>,
     new_issues: Vec<ExtractionIssue>,
     old_paint_issues: u64,
@@ -753,8 +757,25 @@ fn flow_extract_stream_password(data: [u8], password: Option<str>, move identiti
 
 
 
+struct FlowSideTrace {
+    input_bytes: u64 = 0,
+    input_us: u64 = 0,
+    pages: u64 = 0,
+    parse_us: u64 = 0,
+    glyphs: u64 = 0,
+    extraction_issues: u64 = 0,
+    unresolved_issues: u64 = 0,
+    unsupported_issues: u64 = 0,
+    first_issue_kind: u8 = 0,
+    first_issue_description: str = "",
+    glyph_us: u64 = 0,
+    candidate_tokens: u64 = 0,
+    tokenization_us: u64 = 0,
+}
+
 struct FlowExtractedSide {
     side: SideCandidates,
+    trace: FlowSideTrace,
     issues: Vec<ExtractionIssue>,
     glyph_name_identity_pages: Vec<u32>,
     image_issue_pages: Vec<u32>,
@@ -763,12 +784,55 @@ struct FlowExtractedSide {
     source_document: Option<GlyphDocument>,
 }
 
-fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64, retain_sources: bool) -> FlowExtractedSide needs { std.tasks.Tasks } fails { PdfError } {
-    let outcome = flow_extract_outcome_password(data, password, move identities, limit_scale)?
+fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64, retain_sources: bool) -> FlowExtractedSide needs { std.tasks.Tasks, std.sys.Clock } fails { PdfError } {
+    let input_bytes = data.len()
+    let parse_timer = std.time.Timer.start()
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    let parse_us = parse_timer.elapsed_ns() / 1000
+    let pages = pdf.pages.len()
+    let glyph_timer = std.time.Timer.start()
+    let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
+    let glyph_us = glyph_timer.elapsed_ns() / 1000
+    let glyphs = outcome.document.items.len()
+    let extraction_issues = outcome.issues.len()
+    let unsupported_issues: u64 = 0
+    let unresolved_issues: u64 = 0
+    let first_issue_kind: u8 = 0
+    let first_issue_description = ""
+    if outcome.issues.len() > 0 {
+        first_issue_kind = match outcome.issues[0].kind {
+            IssueKind.Unsupported => 1,
+            IssueKind.Unresolved => 2,
+        }
+        first_issue_description = outcome.issues[0].description.clone()
+    }
+    for issue in outcome.issues {
+        match issue.kind {
+            IssueKind.Unsupported => unsupported_issues += 1,
+            IssueKind.Unresolved => unresolved_issues += 1,
+        }
+    }
     let source_document: Option<GlyphDocument> = if retain_sources { .Some(copy_glyph_document(outcome.document.items)) } else { .None }
+    let tokenization_timer = std.time.Timer.start()
     let side = order_candidates_for_document_retention(move outcome.document, retain_sources)?
+    let tokenization_us = tokenization_timer.elapsed_ns() / 1000
+    let trace = FlowSideTrace {
+        input_bytes,
+        pages,
+        parse_us,
+        glyphs,
+        extraction_issues,
+        unresolved_issues,
+        unsupported_issues,
+        first_issue_kind,
+        first_issue_description,
+        glyph_us,
+        candidate_tokens: side.candidates.layout.tokens.len(),
+        tokenization_us,
+    }
     FlowExtractedSide {
         side,
+        trace,
         image_issue_pages: flow_image_issue_pages(outcome.issues),
         encoded_image_pages: outcome.encoded_image_pages.clone(),
         pixel_image_pages: outcome.pixel_image_pages.clone(),
@@ -795,7 +859,7 @@ fn flow_extract_order_pair(
     move new_identities: Vec<(Vec<u8>, Vec<u8>)>,
     limit_scale: f64,
     retain_sources: bool,
-) -> FlowPairResult needs { std.tasks.Tasks } fails { PdfError } {
+) -> FlowPairResult needs { std.tasks.Tasks, std.sys.Clock } fails { PdfError } {
     let extraction_indices: Vec<u64> = [0, 1]
     let extraction_results = std.tasks.par_map(extraction_indices.view_of()) { index: u64 =>
         if index == 0 {
@@ -820,6 +884,8 @@ fn flow_extract_order_pair(
     let old_paint_count = if paint.0.len() > 0 { 1 } else { 0 }
     let new_paint_count = if paint.1.len() > 0 { 1 } else { 0 }
     let pair = order_pair_from_sides(move old_extracted.side, move new_extracted.side)?
+    let ordered_old_tokens = pair.old.tokens.len()
+    let ordered_new_tokens = pair.new.tokens.len()
     flow_insert_image_tokens(mut pair.old, images.old_tokens)
     flow_insert_image_tokens(mut pair.new, images.new_tokens)
     let old_base_issues = flow_retained_image_issues(move old_extracted.issues, images.old_resolved)
@@ -834,6 +900,10 @@ fn flow_extract_order_pair(
     }
     FlowPairResult {
         pair,
+        old_trace: old_extracted.trace,
+        new_trace: new_extracted.trace,
+        ordered_old_tokens,
+        ordered_new_tokens,
         old_issues: append_extraction_issues(old_base_issues, paint.0),
         new_issues: append_extraction_issues(new_base_issues, paint.1),
         old_paint_issues: old_paint_count,
@@ -896,7 +966,7 @@ fn optional_password(args: Vec<str>, index: u64) -> Option<str> {
     .None
 }
 
-pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
     std.sys.Process.ignore_sigpipe()
     let args = cli_args()
     if args.len() == 2 && args[0] == "inflate" {
@@ -1104,6 +1174,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
         return try {
             let json_path: Option<str> = .None
             let flow_json_path: Option<str> = .None
+            let trace_json_path: Option<str> = .None
             let output_path: Option<str> = .None
             let quiet = false
             let include_tokens = false
@@ -1136,6 +1207,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     i += 1
                 } else if arg == "--flow-json" && i + 1 < args.len() {
                     flow_json_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--trace-json" && i + 1 < args.len() {
+                    trace_json_path = .Some(args[i + 1].clone())
                     i += 1
                 } else if arg == "--tokens" {
                     include_tokens = true
@@ -1181,6 +1255,32 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 write_stderr("cannot read both OLD_PDF and NEW_PDF from standard input\n")
                 return 2
             }
+            if trace_json_path is .Some(trace_path) {
+                if cli_paths_refer_to_same_file(trace_path, old_path) {
+                    write_stderr("refusing trace output ${trace_path} because it refers to the old PDF ${old_path}\n")
+                    return 2
+                }
+                if cli_paths_refer_to_same_file(trace_path, new_path) {
+                    write_stderr("refusing trace output ${trace_path} because it refers to the new PDF ${new_path}\n")
+                    return 2
+                }
+                if json_path is .Some(json_report_path) {
+                    if cli_paths_refer_to_same_file(trace_path, json_report_path) {
+                        write_stderr("refusing trace output ${trace_path} because it refers to the JSON report ${json_report_path}\n")
+                        return 2
+                    }
+                }
+                if output_path is .Some(text_report_path) {
+                    if cli_paths_refer_to_same_file(trace_path, text_report_path) {
+                        write_stderr("refusing trace output ${trace_path} because it refers to the text report ${text_report_path}\n")
+                        return 2
+                    }
+                }
+                if cli_output_exists(trace_path) {
+                    write_stderr("refusing to overwrite existing flow trace report ${trace_path}: output path already exists\n")
+                    return 2
+                }
+            }
             if output_path is .Some(report_path) {
                 if json_path is .Some(json_report_path) {
                     if cli_paths_refer_to_same_file(report_path, json_report_path) {
@@ -1216,6 +1316,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 let collision_others: Vec<str> = []
                 if json_path is .Some(path) { collision_others.push(path.clone()) }
                 if output_path is .Some(path) { collision_others.push(path.clone()) }
+                if trace_json_path is .Some(path) { collision_others.push(path.clone()) }
                 if old_password_file is .Some(path) { collision_others.push(path.clone()) }
                 if new_password_file is .Some(path) { collision_others.push(path.clone()) }
                 collision_others.push(old_path.clone())
@@ -1236,10 +1337,73 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     collision_others.push(flow_output.clone())
                 }
             }
-            let old_password = cli_read_optional_password_file(old_password_file)?
-            let new_password = cli_read_optional_password_file(new_password_file)?
+            let old_password: Option<str> = match old_password_file {
+                .Some(password_path) => {
+                    let loaded_password: Option<str> = try {
+                        std.Option.Some(cli_read_password_file(password_path)?)
+                    } catch {
+                        std.sys.IoError { kind, path: error_path } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": ")
+                            write_cannot_open(std.sys.io(kind, error_path))
+                            return 2
+                        },
+                        std.Malformed { .. } => {
+                            write_stderr("password file ")
+                            write_stderr(password_path)
+                            write_stderr(" is not valid UTF-8\n")
+                            return 2
+                        },
+                        PdfError.InvalidConfiguration { .. } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": standard input is reserved for PDF input\n")
+                            return 2
+                        },
+                        e => fail e,
+                    }
+                    loaded_password
+                },
+                .None => std.Option.None,
+            }
+            let new_password: Option<str> = match new_password_file {
+                .Some(password_path) => {
+                    let loaded_password: Option<str> = try {
+                        std.Option.Some(cli_read_password_file(password_path)?)
+                    } catch {
+                        std.sys.IoError { kind, path: error_path } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": ")
+                            write_cannot_open(std.sys.io(kind, error_path))
+                            return 2
+                        },
+                        std.Malformed { .. } => {
+                            write_stderr("password file ")
+                            write_stderr(password_path)
+                            write_stderr(" is not valid UTF-8\n")
+                            return 2
+                        },
+                        PdfError.InvalidConfiguration { .. } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": standard input is reserved for PDF input\n")
+                            return 2
+                        },
+                        e => fail e,
+                    }
+                    loaded_password
+                },
+                .None => std.Option.None,
+            }
+            let old_input_timer = std.time.Timer.start()
             let old_bytes = cli_read_input(old_path)?
+            let old_input_us = old_input_timer.elapsed_ns() / 1000
+            let new_input_timer = std.time.Timer.start()
             let new_bytes = cli_read_input(new_path)?
+            let new_input_us = new_input_timer.elapsed_ns() / 1000
+            let furniture_timer = std.time.Timer.start()
             let result = provide { std.tasks.PoolTasks } {
                 let extracted_pair = flow_extract_order_pair(
                     std.bytes.Bytes.view_of(old_bytes),
@@ -1251,21 +1415,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     limit_scale,
                     full_json,
                 )?
+                let diff_timer = std.time.Timer.start()
                 let diff_result = diff(extracted_pair.pair.old.tokens, extracted_pair.pair.new.tokens)
-                (extracted_pair, diff_result)
+                let diff_us = diff_timer.elapsed_ns() / 1000
+                (extracted_pair, diff_result, diff_us)
             }
+            let furniture_us = furniture_timer.elapsed_ns() / 1000
             match result.1 {
                 .Err(_error) => {
                     write_stderr("error: diff failed self-verification\n")
                     3
                 },
                 .Ok(d) => {
+                    let assessment_timer = std.time.Timer.start()
                     let assessments = assess_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d, order_uncertain_pages(result.0.pair.old_pages), order_uncertain_pages(result.0.pair.new_pages))
                     let formatting = formatting_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d.spine)
+                    let assessment_us = assessment_timer.elapsed_ns() / 1000
                     let stats = d.stats()
                     let detected = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes > 0
                     let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone(), image_identity_pages: result.0.old_image_identity_pages.clone(), image_identity_rules: result.0.old_image_identity_rules.clone() }
                     let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone(), image_identity_pages: result.0.new_image_identity_pages.clone(), image_identity_rules: result.0.new_image_identity_rules.clone() }
+                    let report_timer = std.time.Timer.start()
                     if json_path is .Some(report_path) {
                         let json_kind = if full_json { "full flow JSON report" } else { "native flow JSON report" }
                         if cli_refuse_existing_output(report_path, json_kind) {
@@ -1339,7 +1509,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     }
                     let broken = side_broken(old_report_side, result.0.pair.old) || side_broken(new_report_side, result.0.pair.new)
                     let unexamined = old_report_side.paint_issues + new_report_side.paint_issues > 0
-                    if broken {
+                    let exit_code: u64 = if broken {
                         3
                     } else if detected {
                         1
@@ -1348,16 +1518,93 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     } else {
                         0
                     }
+                    if trace_json_path is .Some(trace_path) {
+                        let old_incomplete_conservation = if result.0.pair.old.conservation.used == result.0.pair.old.conservation.visible { 0 } else { 1 }
+                        let new_incomplete_conservation = if result.0.pair.new.conservation.used == result.0.pair.new.conservation.visible { 0 } else { 1 }
+                        let uncertain_pages: u64 = 0
+                        for page in result.0.pair.old_pages {
+                            if page.uncertain { uncertain_pages += 1 }
+                        }
+                        for page in result.0.pair.new_pages {
+                            if page.uncertain { uncertain_pages += 1 }
+                        }
+                        let ambiguous: u64 = 0
+                        for assessment in assessments {
+                            if assessment.ambiguity.len() > 0 { ambiguous += 1 }
+                        }
+                        let trace_data = FlowTraceData {
+                            old_path: old_path.clone(),
+                            new_path: new_path.clone(),
+                            limit_scale,
+                            old: FlowTraceSideData {
+                                input_bytes: old_bytes.len(),
+                                input_us: old_input_us,
+                                pages: result.0.old_trace.pages,
+                                parse_us: result.0.old_trace.parse_us,
+                                glyphs: result.0.old_trace.glyphs,
+                                extraction_issues: result.0.old_trace.extraction_issues,
+                                unresolved_issues: result.0.old_trace.unresolved_issues,
+                                unsupported_issues: result.0.old_trace.unsupported_issues,
+                                first_issue_kind: result.0.old_trace.first_issue_kind,
+                                first_issue_description: result.0.old_trace.first_issue_description.clone(),
+                                glyph_us: result.0.old_trace.glyph_us,
+                                candidate_tokens: result.0.old_trace.candidate_tokens,
+                                conservation_incomplete: old_incomplete_conservation,
+                                tokenization_us: result.0.old_trace.tokenization_us,
+                            },
+                            new: FlowTraceSideData {
+                                input_bytes: new_bytes.len(),
+                                input_us: new_input_us,
+                                pages: result.0.new_trace.pages,
+                                parse_us: result.0.new_trace.parse_us,
+                                glyphs: result.0.new_trace.glyphs,
+                                extraction_issues: result.0.new_trace.extraction_issues,
+                                unresolved_issues: result.0.new_trace.unresolved_issues,
+                                unsupported_issues: result.0.new_trace.unsupported_issues,
+                                first_issue_kind: result.0.new_trace.first_issue_kind,
+                                first_issue_description: result.0.new_trace.first_issue_description.clone(),
+                                glyph_us: result.0.new_trace.glyph_us,
+                                candidate_tokens: result.0.new_trace.candidate_tokens,
+                                conservation_incomplete: new_incomplete_conservation,
+                                tokenization_us: result.0.new_trace.tokenization_us,
+                            },
+                            furniture_lines: result.0.pair.old.furniture.len() + result.0.pair.new.furniture.len(),
+                            new_tokens: result.0.ordered_new_tokens,
+                            old_tokens: result.0.ordered_old_tokens,
+                            uncertain_pages,
+                            furniture_us,
+                            changes: d.changes.len(),
+                            delete_changes: stats.delete.changes,
+                            insert_changes: stats.insert.changes,
+                            replace_changes: stats.replace.changes,
+                            move_changes: stats.moves.changes,
+                            layout_only_changes: stats.layout_only.changes,
+                            diff_us: result.2,
+                            ambiguous_assessments: ambiguous,
+                            assessments: assessments.len(),
+                            formatting_entries: formatting.len(),
+                            assessment_us,
+                            text_bytes: human_out.len(),
+                            json: if json_path is .Some(_) { 1 } else { 0 },
+                            full_json: if full_json { 1 } else { 0 },
+                            report_us: report_timer.elapsed_ns() / 1000,
+                            exit_code,
+                            incomplete: !side_complete(old_report_side, result.0.pair.old) || !side_complete(new_report_side, result.0.pair.new),
+                        }
+                        let trace_bytes = std.bytes.of_str(flow_trace_json(trace_data))
+                        if cli_path_is_gz(trace_path) {
+                            std.sys.Fs.write_atomic(trace_path, std.compress.gzip.compress(trace_bytes))?
+                        } else {
+                            std.sys.Fs.write_atomic(trace_path, trace_bytes)?
+                        }
+                    }
+                    exit_code.to_u8()
                 },
             }
         } catch {
             std.sys.IoError { kind, path } => {
                 write_stderr("error: ")
                 write_cannot_open(std.sys.io(kind, path))
-                2
-            },
-            std.Malformed { .. } => {
-                write_stderr("error: malformed input\n")
                 2
             },
             e => {
