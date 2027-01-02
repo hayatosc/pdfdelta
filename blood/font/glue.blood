@@ -10,7 +10,7 @@ namespace pdfdelta
 // Checked/saturating u64 helpers shared by the interpreter's budget paths.
 // ---------------------------------------------------------------------------
 
-pub fn txt_saturating_mul_u64(a: u64, b: u64) -> u64 {
+priv fn txt_saturating_mul_u64(a: u64, b: u64) -> u64 {
     if a != 0 && b > 18446744073709551615 / a {
         return 18446744073709551615
     }
@@ -24,7 +24,7 @@ pub fn txt_saturating_add_u64(a: u64, b: u64) -> u64 {
     a + b
 }
 
-pub fn txt_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
+priv fn txt_checked_mul_u64(a: u64, b: u64) -> Option<u64> {
     if a != 0 && b > 18446744073709551615 / a {
         return .None
     }

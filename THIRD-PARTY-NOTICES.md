@@ -27,6 +27,14 @@ LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
 
+## MyHypot4 hypot algorithm
+
+`blood/extract/hypot.blood` and the deterministic hypot helper in
+`crates/pdfdelta-core/src/model.rs` implement the corrected-fused MyHypot4
+algorithm published in Carlos F. Borges, "An Improved Algorithm for hypot(a,b)"
+(<https://arxiv.org/abs/1904.09481>). Only the published mathematical algorithm
+is used; no glibc source or license applies.
+
 ## lopdf 0.45.0
 
 The Blood PDF object lexer, cross-reference parser, document loader, and parser
@@ -123,20 +131,6 @@ CAUSED AND ON ANY THEORY OF LIABILITY, WHETHER IN CONTRACT, STRICT LIABILITY,
 OR TORT (INCLUDING NEGLIGENCE OR OTHERWISE) ARISING IN ANY WAY OUT OF THE USE
 OF THIS SOFTWARE, EVEN IF ADVISED OF THE POSSIBILITY OF SUCH DAMAGE.
 
-
-## glibc hypot
-
-`blood/extract/hypot.blood` is derived from glibc
-`sysdeps/ieee754/dbl-64/e_hypot.c`, which implements a variant of the MyHypot3
-correction published in Carlos F. Borges, "An Improved Algorithm for
-hypot(a,b)" (<https://arxiv.org/abs/1904.09481>).
-
-Source: <https://sourceware.org/git/?p=glibc.git;a=blob;f=sysdeps/ieee754/dbl-64/e_hypot.c>
-
-Copyright (C) 2021-2027 Free Software Foundation, Inc.
-
-This portion is licensed under the GNU Lesser General Public License, version
-2.1 or later. The license text is in `licenses/LGPL-2.1-or-later.txt`.
 
 ## Adobe Glyph List 2.0
 

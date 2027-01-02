@@ -97,11 +97,33 @@ pub fn dict_type_is(d: PdfDictPairs, type_name: [u8]) -> bool {
     }
 }
 
+
+/// Builds a copyable diagnostic payload. Diagnostics longer than 255 bytes are
+/// truncated; extraction diagnostics in the Rust implementation are short.
+pub fn pdf_error_message(kind: u8, text: str) -> PdfError {
+    let source = std.bytes.of_str(text)
+    let len = std.num.min(source.len(), 255)
+    let bytes: [u8; 256] = [0u8; 256]
+    for i in 0..len {
+        bytes[i] = source[i]
+    }
+    PdfError.Message { kind: kind, len: len.to_u8(), bytes: bytes }
+}
+
+pub fn pdf_error_message_text(len: u8, bytes: [u8; 256]) -> str {
+    let raw: Vec<u8> = []
+    for i in 0..len.to_u64() {
+        raw.push(bytes[i])
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
 /// Errors of the object/xref layer. Every malformed input fails loudly.
 @derive(Copy)
 pub enum PdfError {
     InvalidHeader,
     InvalidXref,
+    MissingXrefEntry,
     InvalidTrailer,
     InvalidOffset,
     XrefStart,
@@ -132,6 +154,9 @@ pub enum PdfError {
     LimitContentNodes,
     LimitContentOperators,
     LimitGlyphs,
+    LimitDecodedSimpleFontGlyphs { limit: u64 },
+    LimitDecodedCompositeFontGlyphs { limit: u64 },
+    LimitDecodedUnicodeTextBytes { limit: u64 },
     LimitFormDepth,
     LimitStreamInvocations,
     LimitTotalDecodedBytes,
@@ -139,12 +164,23 @@ pub enum PdfError {
     LimitCmapEntries,
     LimitCidWidthEntries,
     LimitVectorLines,
+    FlateStageEmpty { stage: u64 },
+    FlateStageBadHeader { stage: u64 },
+    FlateStageTruncated { stage: u64 },
+    FlateStageMalformed { stage: u64 },
+    FlateStreamMalformed { object_number: u32, generation: u16, stage: u64, detail: u8 },
+    ResolveObjectNotFound { object_number: u32, generation: u16 },
+    ResolveObjectReferenceCycle { object_number: u32, generation: u16 },
+    BackendContextObjectNotFound { context: u8, object_number: u32, generation: u16 },
+    UnsupportedStreamDecode,
+    Message { kind: u8, len: u8, bytes: [u8; 256] },
 }
 
 pub const MAX_BRACKET_DEPTH: u64 = 100
 pub const MAX_NESTING_DEPTH: u64 = 100
 
 /// Byte cursor over the PDF buffer.
+@derive(Copy)
 pub struct Cursor {
     data: [u8],
     pos: u64,
@@ -713,10 +749,11 @@ pub struct Xref {
     ids: Vec<u32>,
     entries: Vec<XrefEntry>,
     size: u32,
+    invalid_entry_type: bool,
 }
 
 pub fn xref_new(size: u32) -> Xref {
-    Xref { ids: [], entries: [], size }
+    Xref { ids: [], entries: [], size, invalid_entry_type: false }
 }
 
 /// Inserts or overwrites `id` (used while parsing one section).
@@ -751,6 +788,19 @@ pub fn xref_merge(mut x: Xref, other: Xref) {
             xref_insert(mut x, other.ids[i], other.entries[i])
         }
     }
+}
+
+
+pub fn xref_shape_valid(x: Xref) -> bool {
+    if x.ids.len() != x.entries.len() {
+        return false
+    }
+    for i in 1..x.ids.len() {
+        if x.ids[i - 1] >= x.ids[i] {
+            return false
+        }
+    }
+    true
 }
 
 pub fn xref_lookup(x: Xref, id: u32) -> Option<XrefEntry> {
@@ -924,7 +974,7 @@ fn read_be(data: [u8], mut pos: u64, width: u64) -> u64 fails { PdfError } {
 pub fn decode_xref_stream(
     dict: PdfDictPairs,
     content: [u8],
-) -> Xref fails { PdfError } {
+) -> Xref fails { PdfError } ensures { r => xref_shape_valid(r) } {
     let size = match dict_get(dict, [83, 105, 122, 101]) {
         .Some(PdfObj.Integer(v)) => v,
         _ => fail PdfError.InvalidXref,
@@ -1008,6 +1058,8 @@ pub fn decode_xref_stream(
                 let container = read_be32(content, mut pos, w1)?
                 let index = read_be32(content, mut pos, w2)?
                 xref_insert(mut xref, id, XrefEntry.Compressed(container, (index % 65536).to_u16()))
+            } else {
+                xref.invalid_entry_type = true
             }
         }
     }
@@ -1167,7 +1219,7 @@ struct PropRng {
     state: u64,
 }
 
-fn prop_rng_new(seed: u64, stream: u64) -> PropRng {
+priv fn prop_rng_new(seed: u64, stream: u64) -> PropRng {
     // xor/shift-only mixing: u64 multiply overflow traps in blood.
     let mixed = prop_xs_step(seed ^ (stream << 32) ^ (stream << 1))
     PropRng { state: mixed | 1 }
@@ -1185,11 +1237,11 @@ fn prop_rng_next(mut r: PropRng) -> u64 {
     r.state
 }
 
-fn prop_rng_byte(mut r: PropRng) -> u8 {
+priv fn prop_rng_byte(mut r: PropRng) -> u8 {
     (prop_rng_next(mut r) & 255).to_u8()
 }
 
-fn prop_rng_below(mut r: PropRng, limit: u64) -> u64 {
+priv fn prop_rng_below(mut r: PropRng, limit: u64) -> u64 {
     prop_rng_next(mut r) % limit
 }
 
@@ -1214,7 +1266,7 @@ fn prop_u64_bytes(v0: u64) -> Vec<u8> {
     out
 }
 
-fn prop_u64_bytes_pad10(v: u64) -> Vec<u8> {
+priv fn prop_u64_bytes_pad10(v: u64) -> Vec<u8> {
     let digits = prop_u64_bytes(v)
     let out: Vec<u8> = []
     let i: u64 = digits.len()
@@ -1226,7 +1278,7 @@ fn prop_u64_bytes_pad10(v: u64) -> Vec<u8> {
     out
 }
 
-fn prop_i64_bytes(v: i64) -> Vec<u8> {
+priv fn prop_i64_bytes(v: i64) -> Vec<u8> {
     if v < 0 {
         let out: Vec<u8> = b"-".to_vec()
         out.push_bytes(prop_u64_bytes((0 - v).to_u64()))
@@ -1236,12 +1288,12 @@ fn prop_i64_bytes(v: i64) -> Vec<u8> {
     }
 }
 
-fn prop_hex_byte(b: u8) -> (u8, u8) {
+priv fn prop_hex_byte(b: u8) -> (u8, u8) {
     let digits = b"0123456789ABCDEF"
     (digits[b.to_u64() / 16], digits[b.to_u64() % 16])
 }
 
-fn prop_adler32(data: [u8]) -> u32 {
+priv fn prop_adler32(data: [u8]) -> u32 {
     let a: u32 = 1
     let b: u32 = 0
     for byte in data {
@@ -1255,7 +1307,7 @@ fn prop_adler32(data: [u8]) -> u32 {
 
 const PROP_NAME_ALPHABET: [u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
 
-fn prop_gen_object(mut rng: PropRng, depth: u64) -> PdfObj {
+priv fn prop_gen_object(mut rng: PropRng, depth: u64) -> PdfObj {
     let kinds = if depth >= 4 { 5 } else { 7 }
     let kind = prop_rng_below(mut rng, kinds)
     if kind == 0 {
@@ -1313,7 +1365,7 @@ fn prop_gen_object(mut rng: PropRng, depth: u64) -> PdfObj {
 
 /// Prints an object as space-joined tokens; separators are re-souped per
 /// test. Real and Stream never appear (never generated).
-fn prop_print_tokens(obj: PdfObj, mut tokens: Vec<Vec<u8>>) {
+priv fn prop_print_tokens(obj: PdfObj, mut tokens: Vec<Vec<u8>>) {
     match obj {
         PdfObj.Null => tokens.push(b"null".to_vec()),
         PdfObj.Boolean(b) => tokens.push(if b { b"true".to_vec() } else { b"false".to_vec() }),
@@ -1365,7 +1417,7 @@ fn prop_print_tokens(obj: PdfObj, mut tokens: Vec<Vec<u8>>) {
     }
 }
 
-fn prop_join_tokens(tokens: [Vec<u8>], sep: [u8]) -> Vec<u8> {
+priv fn prop_join_tokens(tokens: [Vec<u8>], sep: [u8]) -> Vec<u8> {
     let out: Vec<u8> = []
     let i: u64 = 0
     while i < tokens.len() {
@@ -1379,7 +1431,7 @@ fn prop_join_tokens(tokens: [Vec<u8>], sep: [u8]) -> Vec<u8> {
 }
 
 /// Random PDF whitespace plus occasional `%` comments.
-fn prop_sep_soup(mut rng: PropRng) -> Vec<u8> {
+priv fn prop_sep_soup(mut rng: PropRng) -> Vec<u8> {
     let whites: Vec<u8> = [32, 9, 10, 13, 0, 12]
     let out: Vec<u8> = []
     let n = 1 + prop_rng_below(mut rng, 4)
@@ -1404,7 +1456,7 @@ fn prop_sep_soup(mut rng: PropRng) -> Vec<u8> {
     out
 }
 
-fn prop_obj_eq(a: PdfObj, b: PdfObj) -> bool {
+priv fn prop_obj_eq(a: PdfObj, b: PdfObj) -> bool {
     match a {
         PdfObj.Null => match b {
             PdfObj.Null => true,
@@ -1522,11 +1574,11 @@ test "props object whitespace comment insertion invariance" (seed: u64) {
 }
 
 
-fn lp_obj(data: [u8]) -> Option<PdfObj> {
+priv fn lp_obj(data: [u8]) -> Option<PdfObj> {
     parse_direct_object_full(data)
 }
 
-fn lp_xref(data: [u8]) -> Option<Xref> {
+priv fn lp_xref(data: [u8]) -> Option<Xref> {
     let c = cursor_at(data, 0)
     try {
         .Some(parse_xref_table(mut c)?)
@@ -1535,7 +1587,7 @@ fn lp_xref(data: [u8]) -> Option<Xref> {
     }
 }
 
-fn lp_assert_bytes(got: [u8], want: [u8]) {
+priv fn lp_assert_bytes(got: [u8], want: [u8]) {
     assert std.slice.eq(got, want)
 }
 
@@ -1672,4 +1724,19 @@ test "lopdf object headers accept only real headers" {
     ] {
         assert parse_object_header(bad, 0).is_none()
     }
+}
+
+test "xref stream unknown entry types do not consume fields" {
+    let dict = dict_new()
+    dict_set(mut dict, b"Size".to_vec(), PdfObj.Integer(3))
+    dict_set(mut dict, b"W".to_vec(), PdfObj.Array([PdfObj.Integer(1), PdfObj.Integer(2), PdfObj.Integer(1)]))
+    let xref = decode_xref_stream(dict, [
+        0, 0, 0, 0,
+        3, 18, 52, 9,
+        1, 0, 5, 0,
+    ])?
+    assert xref.invalid_entry_type
+    assert xref_shape_valid(xref)
+    assert xref_len(xref) == 0
+    assert xref_lookup(xref, 2).is_none()
 }

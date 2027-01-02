@@ -1,0 +1,604 @@
+namespace pdfdelta
+
+fn inspect_hex(mut out: str, bytes: [u8]) {
+    let digits = "0123456789abcdef"
+    for b in bytes {
+        std.text.push_byte(mut out, std.bytes.of_str(digits)[(b / 16).to_u64()] & 127u8)
+        std.text.push_byte(mut out, std.bytes.of_str(digits)[(b % 16).to_u64()] & 127u8)
+    }
+}
+
+fn inspect_hexed(bytes: [u8]) -> str {
+    let out = ""
+    inspect_hex(mut out, bytes)
+    out
+}
+
+
+fn inspect_hex_u64(mut out: str, value: u64) {
+    let digits = "0123456789abcdef"
+    if value >= 16 {
+        inspect_hex_u64(mut out, value / 16)
+    }
+    std.text.push_byte(mut out, std.bytes.of_str(digits)[value % 16] & 127u8)
+}
+
+fn inspect_unicode_escaped_scalar(mut out: str, c: u32) {
+    std.text.push(mut out, "\\u{")
+    inspect_hex_u64(mut out, c.to_u64())
+    std.text.push(mut out, "}")
+}
+
+fn inspect_terminal_control(c: u32) -> bool {
+    if c < 32 || (c >= 127 && c <= 159) {
+        return true
+    }
+    (c >= 8234 && c <= 8238) || (c >= 8294 && c <= 8297)
+}
+
+fn inspect_push_debug_scalar(mut out: str, c: u32) {
+    if c == 34 {
+        std.text.push(mut out, "\\\"")
+    } else if c == 92 {
+        std.text.push(mut out, "\\\\")
+    } else if c == 9 {
+        std.text.push(mut out, "\\t")
+    } else if c == 10 {
+        std.text.push(mut out, "\\n")
+    } else if c == 13 {
+        std.text.push(mut out, "\\r")
+    } else if inspect_terminal_control(c) {
+        inspect_unicode_escaped_scalar(mut out, c)
+    } else {
+        std.text.push_scalar(mut out, c)
+    }
+}
+
+fn inspect_debug_string(bytes: [u8]) -> str {
+    let valid: Option<str> = try {
+        .Some(std.text.from_utf8_slice(bytes)?)
+    } catch {
+        e => {
+            let _ = e
+            .None
+        },
+    }
+    if valid is .Some(text) {
+        let out = "\""
+        for c in std.text.chars(text) {
+            inspect_push_debug_scalar(mut out, c)
+        }
+        std.text.push(mut out, "\"")
+        return out
+    }
+    let out = "<"
+    inspect_hex(mut out, bytes)
+    std.text.push(mut out, ">")
+    out
+}
+
+fn inspect_fmt_real(x: f64) -> str {
+    let out = fmt_f64_display(x)
+    if std.f64.fract(x) == 0.0 {
+        std.text.push(mut out, ".0")
+    }
+    out
+}
+
+fn inspect_fmt_object(obj: PdfObj, depth: u64) -> str {
+    if depth > 16 {
+        return "deep"
+    }
+    match obj {
+        PdfObj.Null => "null",
+        PdfObj.Boolean(v) => if v { "true" } else { "false" },
+        PdfObj.Integer(v) => "${v}",
+        PdfObj.Real(v) => inspect_fmt_real(v),
+        PdfObj.Name(bytes) => std.text.concat("/", std.text.escape_term_hazards(std.text.from_utf8_lossy(bytes))),
+        PdfObj.String(bytes) => {
+            let decoded = try { std.Option.Some(std.text.from_utf8_slice(bytes)?) } catch { _ => .None }
+            match decoded {
+                .Some(text) => std.text.escape_term_hazards(inspect_debug_string(bytes)),
+                .None => std.text.concat("<", std.text.concat(inspect_hexed(bytes), ">")),
+            }
+        },
+        PdfObj.Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    std.text.push(mut out, " ")
+                }
+                std.text.push(mut out, inspect_fmt_object(items[i].clone(), depth + 1))
+            }
+            std.text.push(mut out, "]")
+            out
+        },
+        PdfObj.Dictionary(dict) => inspect_fmt_dict(dict),
+        PdfObj.Stream(dict, _content, _start) => std.text.concat(inspect_fmt_dict(dict), " stream"),
+        PdfObj.Reference(num, gen) => "${num} ${gen} R",
+    }
+}
+
+fn inspect_fmt_dict(dict: PdfDictPairs) -> str {
+    let out = "<< "
+    for i in 0..dict.pairs.len() {
+        if i > 0 {
+            std.text.push(mut out, " ")
+        }
+        std.text.push(mut out, "/")
+        std.text.push(mut out, std.text.escape_term_hazards(std.text.from_utf8_lossy(dict.pairs[i].0)))
+        std.text.push(mut out, " ")
+        std.text.push(mut out, inspect_fmt_object(dict.pairs[i].1.clone(), 1))
+    }
+    std.text.push(mut out, " >>")
+    out
+}
+
+fn inspect_issue_lines(move pdf: ParsedPdfDoc, mut out: str) {
+    for issue in pdf.issues {
+        std.text.push(mut out, "parser-issue: unresolved: ")
+        std.text.push(mut out, std.text.escape_term_hazards(issue.description))
+        std.text.push(mut out, "\n")
+    }
+}
+
+pub fn inspect_backend(data: [u8], password: Option<str>) -> str fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    let out = "backend: lopdf\n"
+    std.text.push(mut out, "pdf-version: ")
+    std.text.push_u64(mut out, pdf.version.major.to_u64())
+    std.text.push(mut out, ".")
+    std.text.push_u64(mut out, pdf.version.minor.to_u64())
+    std.text.push(mut out, "\npages: ")
+    std.text.push_u64(mut out, pdf.pages.len())
+    std.text.push(mut out, "\n")
+    inspect_issue_lines(move pdf, mut out)
+    out
+}
+
+fn inspect_resolved_object(pdf: ParsedPdfDoc, num: u32, gen: u16) -> Option<PdfObj> {
+    let key = num.to_u64() * 65536 + gen.to_u64()
+    pdf.objects.lookup(key)
+}
+
+pub fn inspect_objects(data: [u8], password: Option<str>) -> str fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    let out = "trailer: "
+    std.text.push(mut out, inspect_fmt_dict(pdf.trailer))
+    std.text.push(mut out, "\npages: ")
+    std.text.push_u64(mut out, pdf.pages.len())
+    std.text.push(mut out, "\n")
+    for i in 0..pdf.pages.len() {
+        let page_ref = pdf.pages[i]
+        std.text.push(mut out, "page ")
+        std.text.push_u64(mut out, i + 1)
+        std.text.push(mut out, ": object ")
+        std.text.push_u64(mut out, page_ref.object_number.to_u64())
+        std.text.push(mut out, ":")
+        std.text.push_u64(mut out, page_ref.generation.to_u64())
+        std.text.push(mut out, " ")
+        let snapshot = backend_page_snapshot(mut pdf, page_ref)?
+        let page_dict = snapshot.0
+        match snapshot.1 {
+            .Some(resources) => dict_set(mut page_dict, std.bytes.of_str("Resources"), resources),
+            .None => {},
+        }
+        std.text.push(mut out, inspect_fmt_dict(page_dict))
+        std.text.push(mut out, "\n")
+    }
+    inspect_issue_lines(move pdf, mut out)
+    out
+}
+
+fn inspect_render_mode(mode: TextRenderMode) -> str {
+    match mode {
+        TextRenderMode.Fill => "fill",
+        TextRenderMode.Stroke => "stroke",
+        TextRenderMode.FillAndStroke => "fill-and-stroke",
+        TextRenderMode.Invisible => "invisible",
+        TextRenderMode.FillAndClip => "fill-and-clip",
+        TextRenderMode.StrokeAndClip => "stroke-and-clip",
+        TextRenderMode.FillStrokeAndClip => "fill-stroke-and-clip",
+        TextRenderMode.Clip => "clip",
+    }
+}
+
+fn inspect_crop_status(status: GlyphCropStatus) -> str {
+    match status {
+        GlyphCropStatus.Inside => "inside",
+        GlyphCropStatus.PartiallyOutside => "partially-outside",
+        GlyphCropStatus.Outside => "outside",
+    }
+}
+
+fn inspect_path_clip_status(status: GlyphPathClipStatus) -> str {
+    match status {
+        GlyphPathClipStatus.Unclipped => "unclipped",
+        GlyphPathClipStatus.Inside => "inside",
+        GlyphPathClipStatus.PartiallyOutside => "partially-outside",
+        GlyphPathClipStatus.Outside => "outside",
+    }
+}
+
+fn inspect_push_f64_pair(mut out: str, x: f64, y: f64) {
+    push_f64_display(mut out, x)
+    std.text.push(mut out, ",")
+    push_f64_display(mut out, y)
+}
+
+pub fn inspect_glyphs(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>) -> str fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    let outcome = extract_outcome_for_evidence(move pdf, extraction_limits_default(), move identities)?
+    let out = ""
+    for issue in outcome.issues {
+        std.text.push(mut out, "extraction-issue: ")
+        std.text.push(mut out, match issue.scope {
+            IssueScope.Document => "Document",
+            IssueScope.Page(n) => "Page(${n})",
+            IssueScope.PageGap(n) => "PageGap(${n})",
+            IssueScope.GlyphGap(n) => "GlyphGap(${n})",
+            IssueScope.PageGlyphGap(page, glyph, stream) => "PageGlyphGap(${page}, ${glyph}, ${stream})",
+        })
+        std.text.push(mut out, ": ")
+        std.text.push(mut out, std.text.escape_term_hazards(issue.description))
+        std.text.push(mut out, "\n")
+    }
+    std.text.push(mut out, "glyphs: ")
+    std.text.push_u64(mut out, outcome.document.items.len())
+    std.text.push(mut out, "\n")
+    for glyph in outcome.document.items {
+        std.text.push(mut out, "glyph id=")
+        std.text.push_u64(mut out, glyph.id)
+        std.text.push(mut out, " page=")
+        std.text.push_u64(mut out, glyph.page.to_u64())
+        std.text.push(mut out, " ")
+        match glyph.text {
+            DecodedText.Mapped(text) => {
+                std.text.push(mut out, "text=")
+                std.text.push(mut out, std.text.escape_term_hazards(std.text.fmt_quoted(text)))
+            },
+            DecodedText.Unmapped(font_hash, glyph_id) => {
+                std.text.push(mut out, "unmapped-identity=")
+                std.text.push(mut out, match font_hash_identity_source(font_hash) {
+                    GlyphIdentitySource.Name => "name",
+                    GlyphIdentitySource.Outline => "outline",
+                    GlyphIdentitySource.Program => "program",
+                })
+                std.text.push(mut out, " unmapped-font-hash=")
+                std.text.push(mut out, inspect_hexed(font_hash))
+                std.text.push(mut out, " unmapped-glyph-id=")
+                std.text.push_u64(mut out, glyph_id.to_u64())
+            },
+        }
+        std.text.push(mut out, " raw-hex=")
+        let raw_bytes: Vec<u8> = []
+        for raw_i in 0..glyph.raw_code.len.to_u64() {
+            raw_bytes.push(glyph.raw_code.bytes[raw_i])
+        }
+        std.text.push(mut out, inspect_hexed(raw_bytes))
+        std.text.push(mut out, " bbox=(")
+        inspect_push_f64_pair(mut out, glyph.bbox.min.x, glyph.bbox.min.y)
+        std.text.push(mut out, ",")
+        inspect_push_f64_pair(mut out, glyph.bbox.max.x, glyph.bbox.max.y)
+        std.text.push(mut out, ") baseline=(")
+        inspect_push_f64_pair(mut out, glyph.baseline.x, glyph.baseline.y)
+        std.text.push(mut out, ") direction=(")
+        inspect_push_f64_pair(mut out, glyph.direction.x, glyph.direction.y)
+        std.text.push(mut out, ") font-id=")
+        std.text.push_u64(mut out, glyph.font_id.to_u64())
+        std.text.push(mut out, " font-size=")
+        push_f64_display(mut out, glyph.font_size)
+        std.text.push(mut out, " render-order=")
+        std.text.push_u64(mut out, glyph.render_order.to_u64())
+        std.text.push(mut out, " render-mode=")
+        std.text.push(mut out, inspect_render_mode(glyph.render_mode))
+        std.text.push(mut out, " crop-status=")
+        std.text.push(mut out, inspect_crop_status(glyph.crop_status))
+        std.text.push(mut out, " path-clip-status=")
+        std.text.push(mut out, inspect_path_clip_status(glyph.path_clip_status))
+        std.text.push(mut out, " content-stream-object=")
+        std.text.push_u64(mut out, glyph.provenance.content_stream.object_number.to_u64())
+        std.text.push(mut out, " content-stream-generation=")
+        std.text.push_u64(mut out, glyph.provenance.content_stream.generation.to_u64())
+        std.text.push(mut out, " operator-index=")
+        std.text.push_u64(mut out, glyph.provenance.operator_index.to_u64())
+        std.text.push(mut out, "\n")
+    }
+    std.text.push(mut out, "vector-lines: ")
+    std.text.push_u64(mut out, outcome.document.vector_lines.len())
+    std.text.push(mut out, "\n")
+    for line in outcome.document.vector_lines {
+        std.text.push(mut out, "vector-line id=")
+        std.text.push_u64(mut out, line.id)
+        std.text.push(mut out, " page=")
+        std.text.push_u64(mut out, line.page.to_u64())
+        std.text.push(mut out, " from=(")
+        inspect_push_f64_pair(mut out, line.from.x, line.from.y)
+        std.text.push(mut out, ") to=(")
+        inspect_push_f64_pair(mut out, line.to.x, line.to.y)
+        std.text.push(mut out, ") width=")
+        push_f64_display(mut out, line.width)
+        std.text.push(mut out, " render-order=")
+        std.text.push_u64(mut out, line.render_order.to_u64())
+        std.text.push(mut out, " content-stream-object=")
+        std.text.push_u64(mut out, line.provenance.content_stream.object_number.to_u64())
+        std.text.push(mut out, " content-stream-generation=")
+        std.text.push_u64(mut out, line.provenance.content_stream.generation.to_u64())
+        std.text.push(mut out, " operator-index=")
+        std.text.push_u64(mut out, line.provenance.operator_index.to_u64())
+        std.text.push(mut out, "\n")
+    }
+    out
+}
+
+pub fn inspect_render(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, backend_info: bool, objects: bool, glyphs: bool) -> str fails { PdfError } {
+    let out = ""
+    if backend_info {
+        std.text.push(mut out, inspect_backend(data, password)?)
+    }
+    if objects {
+        std.text.push(mut out, inspect_objects(data, password)?)
+    }
+    if glyphs {
+        std.text.push(mut out, inspect_glyphs(data, password, move identities)?)
+    }
+    out
+}
+
+fn svg_fmt2(x: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, 2)
+    out
+}
+
+fn svg_fmt1(x: f64) -> str {
+    let out = ""
+    std.text.push_f64(mut out, x, 1)
+    out
+}
+
+fn svg_xml_escape(input: str) -> str {
+    let out = ""
+    for pair in std.text.char_indices(input) {
+        let ch = pair.1
+        let valid = ch == 9 || ch == 10 || ch == 13 || (ch >= 32 && ch <= 55295) || (ch >= 57344 && ch <= 65533) || ch >= 65536
+        if !valid {
+            std.text.push(mut out, "&lt;U+")
+            std.text.push_hex_u64_upper(mut out, ch.to_u64(), 4)
+            std.text.push(mut out, "&gt;")
+        } else if ch == 38 {
+            std.text.push(mut out, "&amp;")
+        } else if ch == 60 {
+            std.text.push(mut out, "&lt;")
+        } else if ch == 62 {
+            std.text.push(mut out, "&gt;")
+        } else if ch == 34 {
+            std.text.push(mut out, "&quot;")
+        } else if ch == 39 {
+            std.text.push(mut out, "&apos;")
+        } else {
+            std.text.push_scalar(mut out, ch)
+        }
+    }
+    out
+}
+
+fn svg_hex_preview(bytes: [u8]) -> str {
+    let out = ""
+    let n = std.num.min(bytes.len(), 4)
+    inspect_hex(mut out, bytes[..n])
+    out
+}
+
+fn svg_debug_render_mode(mode: TextRenderMode) -> str {
+    match mode {
+        TextRenderMode.Fill => "Fill",
+        TextRenderMode.Stroke => "Stroke",
+        TextRenderMode.FillAndStroke => "FillAndStroke",
+        TextRenderMode.Invisible => "Invisible",
+        TextRenderMode.FillAndClip => "FillAndClip",
+        TextRenderMode.StrokeAndClip => "StrokeAndClip",
+        TextRenderMode.FillStrokeAndClip => "FillStrokeAndClip",
+        TextRenderMode.Clip => "Clip",
+    }
+}
+
+fn svg_debug_crop(status: GlyphCropStatus) -> str {
+    match status {
+        GlyphCropStatus.Inside => "Inside",
+        GlyphCropStatus.PartiallyOutside => "PartiallyOutside",
+        GlyphCropStatus.Outside => "Outside",
+    }
+}
+
+fn svg_debug_path_clip(status: GlyphPathClipStatus) -> str {
+    match status {
+        GlyphPathClipStatus.Unclipped => "Unclipped",
+        GlyphPathClipStatus.Inside => "Inside",
+        GlyphPathClipStatus.PartiallyOutside => "PartiallyOutside",
+        GlyphPathClipStatus.Outside => "Outside",
+    }
+}
+
+@derive(Copy)
+struct SvgPageLayout {
+    page: u32,
+    page_min_x: f64,
+    page_max_y: f64,
+    svg_width: f64,
+    svg_height: f64,
+    y_offset: f64,
+}
+
+fn svg_page_ids(document: GlyphDocument) -> Vec<u32> {
+    let pages: Vec<u32> = []
+    for glyph in document.items {
+        if !pages.contains(glyph.page) {
+            pages.push(glyph.page)
+        }
+    }
+    if pages.is_empty() {
+        pages.push(0)
+    }
+    for i in 1..pages.len() {
+        let value = pages[i]
+        let j = i
+        while j > 0 && pages[j - 1] > value {
+            pages[j] = pages[j - 1]
+            j -= 1
+        }
+        pages[j] = value
+    }
+    pages
+}
+
+fn svg_layouts(document: GlyphDocument, pages: [u32]) -> Vec<SvgPageLayout> fails { PdfError } {
+    let layouts: Vec<SvgPageLayout> = []
+    let current_y = 30.0
+    for page in pages {
+        let min_x = 1.0 / 0.0
+        let min_y = 1.0 / 0.0
+        let max_x = -1.0 / 0.0
+        let max_y = -1.0 / 0.0
+        let count: u64 = 0
+        for glyph in document.items {
+            if glyph.page == page {
+                min_x = std.num.min(min_x, glyph.bbox.min.x)
+                min_y = std.num.min(min_y, glyph.bbox.min.y)
+                max_x = std.num.max(max_x, glyph.bbox.max.x)
+                max_y = std.num.max(max_y, glyph.bbox.max.y)
+                count += 1
+            }
+        }
+        if count == 0 {
+            min_x = 0.0
+            min_y = 0.0
+            max_x = 595.0
+            max_y = 842.0
+        } else {
+            let width = std.num.max(max_x - min_x, 100.0)
+            let height = std.num.max(max_y - min_y, 100.0)
+            max_x = min_x + width
+            max_y = min_y + height
+        }
+        let svg_width = max_x - min_x + 40.0
+        let svg_height = max_y - min_y + 64.0
+        if !std.f64.is_finite(min_x) || !std.f64.is_finite(max_y) || !std.f64.is_finite(svg_width) || !std.f64.is_finite(svg_height) || !std.f64.is_finite(current_y) {
+            fail PdfError.InvalidConfiguration
+        }
+        layouts.push(SvgPageLayout { page: page, page_min_x: min_x, page_max_y: max_y, svg_width: svg_width, svg_height: svg_height, y_offset: current_y })
+        current_y += svg_height + 30.0
+    }
+    layouts
+}
+
+fn svg_glyph(document: GlyphDocument, glyph_index: u64, layout: SvgPageLayout, content_origin_x: f64, content_origin_y: f64, mut out: str) {
+    let glyph = document.items[glyph_index]
+    let bbox_w = std.num.max(glyph.bbox.max.x - glyph.bbox.min.x, 0.5)
+    let bbox_h = std.num.max(glyph.bbox.max.y - glyph.bbox.min.y, 0.5)
+    let bbox_svg_x = content_origin_x + (glyph.bbox.min.x - layout.page_min_x)
+    let bbox_svg_y = content_origin_y + (layout.page_max_y - glyph.bbox.max.y)
+    let baseline_svg_x1 = content_origin_x + (glyph.baseline.x - layout.page_min_x)
+    let baseline_svg_y1 = content_origin_y + (layout.page_max_y - glyph.baseline.y)
+    let baseline_svg_x2 = baseline_svg_x1 + glyph.direction.x * glyph.font_size
+    let baseline_svg_y2 = baseline_svg_y1 - glyph.direction.y * glyph.font_size
+    let classes = "glyph-group"
+    let text_display = match glyph.text {
+        DecodedText.Mapped(text) => text,
+        DecodedText.Unmapped(font_hash, glyph_id) => {
+            std.text.push(mut classes, " glyph-unmapped")
+            let source = match font_hash_identity_source(font_hash) {
+                GlyphIdentitySource.Name => "name",
+                GlyphIdentitySource.Outline => "outline",
+                GlyphIdentitySource.Program => "program",
+            }
+            let idhex = ""
+            std.text.push_hex_u64_upper(mut idhex, glyph_id.to_u64(), 4)
+            "[U+${idhex}:${source}:${svg_hex_preview(font_hash)}]"
+        },
+    }
+    if glyph.render_mode is TextRenderMode.Invisible {
+        std.text.push(mut classes, " glyph-invisible")
+    }
+    match glyph.crop_status {
+        GlyphCropStatus.Inside => {},
+        GlyphCropStatus.PartiallyOutside => std.text.push(mut classes, " glyph-crop-partial"),
+        GlyphCropStatus.Outside => std.text.push(mut classes, " glyph-crop-outside"),
+    }
+    match glyph.path_clip_status {
+        GlyphPathClipStatus.Unclipped | GlyphPathClipStatus.Inside => {},
+        GlyphPathClipStatus.PartiallyOutside => std.text.push(mut classes, " glyph-path-clip-partial"),
+        GlyphPathClipStatus.Outside => std.text.push(mut classes, " glyph-path-clip-outside"),
+    }
+    let title = "Glyph #${glyph.id} (Page ${glyph.page + 1})\nText: ${text_display}\nBBox: (${svg_fmt1(glyph.bbox.min.x)}, ${svg_fmt1(glyph.bbox.min.y)}) - (${svg_fmt1(glyph.bbox.max.x)}, ${svg_fmt1(glyph.bbox.max.y)})\nBaseline: (${svg_fmt1(glyph.baseline.x)}, ${svg_fmt1(glyph.baseline.y)}) Dir: (${svg_fmt2(glyph.direction.x)}, ${svg_fmt2(glyph.direction.y)})\nFont #${glyph.font_id}, Size: ${svg_fmt1(glyph.font_size)}pt\nRender Order: ${glyph.render_order}, Mode: ${svg_debug_render_mode(glyph.render_mode)}, Crop: ${svg_debug_crop(glyph.crop_status)}, Path clip: ${svg_debug_path_clip(glyph.path_clip_status)}\nProvenance: stream ${glyph.provenance.content_stream.object_number} ${glyph.provenance.content_stream.generation} R, op #${glyph.provenance.operator_index}"
+    std.text.push(mut out, "    <g class=\"${classes}\" data-glyph-id=\"${glyph.id}\" data-page=\"${glyph.page + 1}\" data-render-order=\"${glyph.render_order}\" data-crop-status=\"${svg_debug_crop(glyph.crop_status)}\" data-path-clip-status=\"${svg_debug_path_clip(glyph.path_clip_status)}\" data-cs-num=\"${glyph.provenance.content_stream.object_number}\" data-cs-gen=\"${glyph.provenance.content_stream.generation}\" data-op-idx=\"${glyph.provenance.operator_index}\">\n")
+    std.text.push(mut out, "      <title>${svg_xml_escape(title)}</title>\n")
+    std.text.push(mut out, "      <rect class=\"glyph-bbox\" x=\"${svg_fmt2(bbox_svg_x)}\" y=\"${svg_fmt2(bbox_svg_y)}\" width=\"${svg_fmt2(bbox_w)}\" height=\"${svg_fmt2(bbox_h)}\" />\n")
+    std.text.push(mut out, "      <line class=\"glyph-baseline\" x1=\"${svg_fmt2(baseline_svg_x1)}\" y1=\"${svg_fmt2(baseline_svg_y1)}\" x2=\"${svg_fmt2(baseline_svg_x2)}\" y2=\"${svg_fmt2(baseline_svg_y2)}\" />\n")
+    match glyph.text {
+        DecodedText.Mapped(text) => {
+            let transform = ""
+            if glyph.direction.x != 1.0 || glyph.direction.y != 0.0 {
+                let angle = std.f64.atan2(-glyph.direction.y, glyph.direction.x) * 180.0 / 3.141592653589793
+                transform = " transform=\"rotate(${svg_fmt2(angle)}, ${svg_fmt2(baseline_svg_x1)}, ${svg_fmt2(baseline_svg_y1)})\""
+            }
+            std.text.push(mut out, "      <text class=\"glyph-text\" x=\"${svg_fmt2(baseline_svg_x1)}\" y=\"${svg_fmt2(baseline_svg_y1)}\" font-size=\"${svg_fmt2(glyph.font_size)}\"${transform}>${svg_xml_escape(text)}</text>\n")
+        },
+        _ => {},
+    }
+    std.text.push(mut out, "    </g>\n")
+}
+
+pub fn inspect_svg_text(document: GlyphDocument) -> str fails { PdfError } {
+    for glyph in document.items {
+        let values: Vec<f64> = [glyph.bbox.min.x, glyph.bbox.min.y, glyph.bbox.max.x, glyph.bbox.max.y, glyph.baseline.x, glyph.baseline.y, glyph.direction.x, glyph.direction.y, glyph.font_size]
+        for value in values {
+            if !std.f64.is_finite(value) {
+                fail PdfError.InvalidConfiguration
+            }
+        }
+        if glyph.font_size < 0.0 {
+            fail PdfError.InvalidConfiguration
+        }
+    }
+    let pages = svg_page_ids(document)
+    let layouts = svg_layouts(document, pages)?
+    let total_width = 635.0
+    for layout in layouts {
+        total_width = std.num.max(total_width, layout.svg_width)
+    }
+    let last = layouts[layouts.len() - 1]
+    let total_height = last.y_offset + last.svg_height + 30.0
+    let out = "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 ${svg_fmt2(total_width)} ${svg_fmt2(total_height)}\" width=\"${svg_fmt2(total_width)}\" height=\"${svg_fmt2(total_height)}\">\n"
+    std.text.push(mut out, "  <defs>\n    <style>\n      svg { background-color: #f4f5f7; font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; }\n      .page-bg { fill: #ffffff; stroke: #d0d5dd; stroke-width: 1px; filter: drop-shadow(0 2px 4px rgba(0,0,0,0.06)); }\n      .page-label { font-size: 12px; fill: #475467; font-weight: 600; }\n      .glyph-group { cursor: crosshair; }\n      .glyph-bbox { fill: rgba(59, 130, 246, 0.08); stroke: rgba(59, 130, 246, 0.35); stroke-width: 0.5px; }\n      .glyph-baseline { stroke: rgba(239, 68, 68, 0.6); stroke-width: 0.75px; }\n      .glyph-text { fill: rgba(15, 23, 42, 0.85); pointer-events: none; }\n      .glyph-group:hover .glyph-bbox { fill: rgba(249, 115, 22, 0.25); stroke: rgba(234, 88, 12, 0.9); stroke-width: 1.5px; }\n      .glyph-group:hover .glyph-baseline { stroke: rgba(220, 38, 38, 1.0); stroke-width: 1.5px; }\n      .glyph-unmapped .glyph-bbox { fill: rgba(168, 85, 247, 0.12); stroke: rgba(147, 51, 234, 0.5); }\n      .glyph-invisible .glyph-bbox { stroke-dasharray: 2,2; stroke: rgba(100, 116, 139, 0.4); }\n      .glyph-crop-partial .glyph-bbox { stroke-dasharray: 3,2; stroke: rgba(217, 119, 6, 0.8); }\n      .glyph-crop-outside { opacity: 0.45; }\n      .glyph-crop-outside .glyph-bbox { stroke-dasharray: 2,2; stroke: rgba(71, 84, 103, 0.8); }\n      .glyph-path-clip-partial .glyph-bbox { stroke-dasharray: 4,2; stroke: rgba(202, 138, 4, 0.9); }\n      .glyph-path-clip-outside { opacity: 0.45; }\n      .glyph-path-clip-outside .glyph-bbox { stroke-dasharray: 1,2; stroke: rgba(71, 84, 103, 0.8); }\n    </style>\n  </defs>\n")
+    for layout in layouts {
+        let page_num = layout.page.to_u64() + 1
+        let page_x = 20.0
+        let page_y = layout.y_offset
+        let page_w = layout.svg_width - 40.0
+        let page_h = layout.svg_height
+        std.text.push(mut out, "  <g id=\"page-${page_num}\" class=\"page-layer\">\n")
+        std.text.push(mut out, "    <rect class=\"page-bg\" x=\"${svg_fmt2(page_x)}\" y=\"${svg_fmt2(page_y)}\" width=\"${svg_fmt2(page_w)}\" height=\"${svg_fmt2(page_h)}\" rx=\"4\" />\n")
+        let count: u64 = 0
+        for glyph in document.items {
+            if glyph.page == layout.page {
+                count += 1
+            }
+        }
+        std.text.push(mut out, "    <text class=\"page-label\" x=\"${svg_fmt2(page_x + 12.0)}\" y=\"${svg_fmt2(page_y + 16.0)}\">Page ${page_num} (glyphs: ${count})</text>\n")
+        for i in 0..document.items.len() {
+            if document.items[i].page == layout.page {
+                svg_glyph(document, i, layout, page_x, page_y + 24.0, mut out)
+            }
+        }
+        std.text.push(mut out, "  </g>\n")
+    }
+    std.text.push(mut out, "</svg>\n")
+    out
+}
+
+pub fn inspect_render_svg(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>) -> str fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    let outcome = extract_outcome_for_evidence(move pdf, extraction_limits_default(), move identities)?
+    inspect_svg_text(outcome.document)?
+}

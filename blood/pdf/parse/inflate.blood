@@ -116,6 +116,7 @@ fn huffman_build(lengths: [u32], allow_single: bool) -> Huffman fails { InflateE
 }
 
 /// Bit-level reader over the deflate payload; bits are packed LSB-first.
+@derive(Copy)
 struct BitReader {
     data: [u8],
     byte_pos: u64,
@@ -407,7 +408,7 @@ fn inflate_huffman(
 }
 
 /// Inflates a raw deflate payload (no zlib wrapper), fully consumed.
-pub fn inflate_raw(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } {
+priv fn inflate_raw(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } ensures { r => r.len() <= max_out } {
     let out: Vec<u8> = []
     inflate_raw_into(data, max_out, mut out)?
     out
@@ -436,7 +437,7 @@ fn adler32(data: [u8]) -> u32 {
 
 /// Strictly inflates one zlib stream: exact header, complete deflate body,
 /// verified Adler-32 trailer. Bytes after the trailer are ignored.
-pub fn inflate_zlib(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } {
+pub fn inflate_zlib(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } ensures { r => r.len() <= max_out } {
     let out: Vec<u8> = []
     inflate_zlib_into(data, max_out, mut out)?
     out
@@ -484,7 +485,7 @@ pub fn inflate_zlib_into(data: [u8], max_out: u64, mut out: Vec<u8>) fails { Inf
 }
 
 
-pub fn inflate_zlib_lenient(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } {
+pub fn inflate_zlib_lenient(data: [u8], max_out: u64) -> Vec<u8> fails { InflateError } ensures { r => r.len() <= max_out } {
     if data.is_empty() {
         return []
     }
@@ -634,7 +635,7 @@ test "props inflate random garbage never crashes" (seed: u64) {
 
 /// Builds a valid zlib stream carrying `payload` in stored (uncompressed)
 /// deflate blocks of at most 65535 bytes.
-fn prop_zlib_stored(payload: [u8]) -> Vec<u8> {
+priv fn prop_zlib_stored(payload: [u8]) -> Vec<u8> {
     let out: Vec<u8> = [120, 1]
     let pos: u64 = 0
     loop {
@@ -704,7 +705,7 @@ struct PropBitWriter {
     nbits: u64,
 }
 
-fn prop_bw_bit(mut w: PropBitWriter, bit: u64) {
+priv fn prop_bw_bit(mut w: PropBitWriter, bit: u64) {
     w.cur = w.cur | (bit << w.nbits)
     w.nbits += 1
     if w.nbits == 8 {
@@ -715,7 +716,7 @@ fn prop_bw_bit(mut w: PropBitWriter, bit: u64) {
 }
 
 /// Huffman codes go MSB-first.
-fn prop_bw_code(mut w: PropBitWriter, code: u64, len: u64) {
+priv fn prop_bw_code(mut w: PropBitWriter, code: u64, len: u64) {
     let i: u64 = 0
     while i < len {
         prop_bw_bit(mut w, (code >> (len - 1 - i)) & 1)
@@ -724,7 +725,7 @@ fn prop_bw_code(mut w: PropBitWriter, code: u64, len: u64) {
 }
 
 /// Extra-bits fields go LSB-first.
-fn prop_bw_value(mut w: PropBitWriter, value: u64, len: u64) {
+priv fn prop_bw_value(mut w: PropBitWriter, value: u64, len: u64) {
     let i: u64 = 0
     while i < len {
         prop_bw_bit(mut w, (value >> i) & 1)
@@ -732,7 +733,7 @@ fn prop_bw_value(mut w: PropBitWriter, value: u64, len: u64) {
     }
 }
 
-fn prop_bw_finish(move w: PropBitWriter) -> Vec<u8> {
+priv fn prop_bw_finish(move w: PropBitWriter) -> Vec<u8> {
     if w.nbits > 0 {
         w.out.push(w.cur.to_u8())
         w.nbits = 0
@@ -742,12 +743,12 @@ fn prop_bw_finish(move w: PropBitWriter) -> Vec<u8> {
 }
 
 /// Fixed-huffman literal byte emission (symbols 0..143 use 8-bit codes).
-fn prop_bw_fixed_literal(mut w: PropBitWriter, byte: u8) {
+priv fn prop_bw_fixed_literal(mut w: PropBitWriter, byte: u8) {
     prop_bw_code(mut w, 48 + byte.to_u64(), 8)
 }
 
 /// Wraps a finished deflate body in the zlib wrapper with a correct trailer.
-fn prop_zlib_wrap(body: [u8], payload: [u8]) -> Vec<u8> {
+priv fn prop_zlib_wrap(body: [u8], payload: [u8]) -> Vec<u8> {
     let out: Vec<u8> = [120, 1]
     out.push_bytes(body)
     let adler = prop_adler32(payload)

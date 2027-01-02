@@ -40,7 +40,7 @@ def compare_single(rust, blood, pdf, timeout):
     for kind, rust_mode, blood_mode in SINGLE_MODES:
         rust_result = run([rust, rust_mode, str(pdf)], timeout)
         blood_result = run([blood, blood_mode, str(pdf)], timeout)
-        rows.append((kind, rust_result[:2], blood_result[:2]))
+        rows.append((kind, rust_result, blood_result))
     return rows
 
 
@@ -56,7 +56,13 @@ def compare_pair(rust, blood, old_pdf, new_pdf, timeout, tmpdir):
     else:
         rust_result = (rust_old[0] if rust_old[0] != 0 else rust_new[0], b"", b"")
     blood_result = run([blood, "pdfflow-diff", str(old_pdf), str(new_pdf)], timeout)
-    return rust_result[:2], blood_result[:2]
+    rust_stderr = b"\n".join(
+        line for line in rust_result[2].splitlines()
+        if not line.startswith((b"parse_ns\t", b"diff_ns\t"))
+    )
+    if rust_stderr:
+        rust_stderr += b"\n"
+    return (rust_result[0], rust_result[1], rust_stderr), blood_result
 
 
 def manifest_rows(path):

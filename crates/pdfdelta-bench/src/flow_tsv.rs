@@ -30,15 +30,22 @@ pub const TOKENS_HEADER: &str = "#pdfdelta-tokens-v1";
 pub const DIFF_HEADER: &str = "#pdfdelta-diff-v1";
 
 /// Extracts the comparison document of one PDF with default limits.
-fn extract_document(bytes: &[u8]) -> Result<Document<Glyph>> {
+fn extract_document(bytes: &[u8], password: Option<&str>) -> Result<Document<Glyph>> {
     let source = ParserBackedGlyphSource::new(LopdfParser, ContentStreamGlyphExtractor);
-    let outcome = source
-        .extract_outcome(
+    let outcome = match password {
+        Some(password) => source.extract_outcome_with_password(
             Arc::from(bytes),
             ParseLimits::default(),
             ExtractionLimits::default(),
-        )
-        .map_err(|error| BenchError::core("tsv extraction", error))?;
+            password,
+        ),
+        None => source.extract_outcome(
+            Arc::from(bytes),
+            ParseLimits::default(),
+            ExtractionLimits::default(),
+        ),
+    }
+    .map_err(|error| BenchError::core("tsv extraction", error))?;
     if !outcome.is_complete() {
         return Err(BenchError::InvalidInput(format!(
             "extraction is incomplete: {}",
@@ -53,10 +60,15 @@ fn extract_document(bytes: &[u8]) -> Result<Document<Glyph>> {
 
 /// Writes the token stream of one PDF in the exchange format.
 pub fn dump_tokens(input: &Path) -> Result<String> {
+    dump_tokens_with_password(input, None)
+}
+
+/// Writes the token stream of one PDF, optionally using a password.
+pub fn dump_tokens_with_password(input: &Path, password: Option<&str>) -> Result<String> {
     let bytes = fs::read(input).map_err(|error| {
         BenchError::InvalidInput(format!("cannot read {}: {error}", input.display()))
     })?;
-    let document = extract_document(&bytes)?;
+    let document = extract_document(&bytes, password)?;
     let stream = tokens(&document).map_err(|error| BenchError::core("tsv tokenization", error))?;
     let mut out = String::with_capacity(stream.tokens.len() * 24);
     out.push_str(TOKENS_HEADER);
@@ -118,12 +130,17 @@ fn push_hex(out: &mut String, bytes: &[u8]) {
 /// block reconstruction. Text and raw codes are hex-encoded so rows stay
 /// tab-separated even for whitespace or control scalars.
 pub fn dump_glyphs(input: &Path) -> Result<String> {
+    dump_glyphs_with_password(input, None)
+}
+
+/// Writes the extracted glyph and vector-line inventory of one PDF, optionally using a password.
+pub fn dump_glyphs_with_password(input: &Path, password: Option<&str>) -> Result<String> {
     use pdfdelta_core::model::DecodedText;
 
     let bytes = fs::read(input).map_err(|error| {
         BenchError::InvalidInput(format!("cannot read {}: {error}", input.display()))
     })?;
-    let document = extract_document(&bytes)?;
+    let document = extract_document(&bytes, password)?;
     let mut out = String::with_capacity(document.items().len() * 64);
     out.push_str(GLYPHS_HEADER);
     out.push('\n');

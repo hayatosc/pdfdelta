@@ -825,7 +825,10 @@ fn bounded_lcs_with_scratch(
         return
     }
     let width = new_len + 1
-    while table.len() < cells {
+    if table.len() < cells {
+        table.reserve(cells - table.len())
+    }
+    for _i in table.len()..cells {
         table.push(0)
     }
     for j in 0..width {

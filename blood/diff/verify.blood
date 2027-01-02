@@ -204,7 +204,7 @@ test "verify rejects a bogus move" {
     assert verify(old, new, script).is_err()
 }
 
-fn prop_diff_token(id: u64, index: u64) -> Token {
+priv fn prop_diff_token(id: u64, index: u64) -> Token {
     let text = match id {
         0 => "a",
         1 => "b",
@@ -216,12 +216,17 @@ fn prop_diff_token(id: u64, index: u64) -> Token {
         page: 0,
         bounds: .None,
         block: index / 4,
+        uncertain: false,
         line_break_after: index % 4 == 3,
+        font_size: .None,
+        raw: .None,
+        position: .None,
         page_break_after: false,
+        normalization: 0,
     }
 }
 
-fn prop_diff_stream(mut t: std.Tape) -> Vec<Token> {
+priv fn prop_diff_stream(mut t: std.Tape) -> Vec<Token> {
     let len = t.pick(9)
     let out: Vec<Token> = []
     for i in 0..len {
@@ -252,9 +257,10 @@ pub enum ScriptMaskAct {
     ToggleNew { index: u8 },
 }
 
+@derive(Copy)
 pub struct ScriptMaskModel {}
 
-fn script_mask_popcount(x: u64) -> u64 {
+priv fn script_mask_popcount(x: u64) -> u64 {
     let n: u64 = 0
     for i in 0..3 {
         if x & (1u64 << i.to_u32()) != 0 {
@@ -264,7 +270,7 @@ fn script_mask_popcount(x: u64) -> u64 {
     n
 }
 
-fn script_mask_changes(state: u64) -> Vec<Change> {
+priv fn script_mask_changes(state: u64) -> Vec<Change> {
     let changes: Vec<Change> = []
     let old_mask = state & 7u64
     let new_mask = (state >> 3) & 7u64
@@ -281,7 +287,7 @@ fn script_mask_changes(state: u64) -> Vec<Change> {
     changes
 }
 
-fn script_mask_tokens() -> Vec<Token> {
+priv fn script_mask_tokens() -> Vec<Token> {
     [tok("x"), tok("x"), tok("x")]
 }
 

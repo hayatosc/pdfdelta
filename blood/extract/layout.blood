@@ -1173,6 +1173,90 @@ pub fn reconstruct_lines(document: GlyphDocument, options: LineOptions) -> Vec<L
     lines
 }
 
+pub fn reconstruct_lines_parallel(document: GlyphDocument, options: LineOptions) -> Vec<Line> needs { std.tasks.Tasks } fails { PdfError } {
+    validate_line_options(options)?
+    let items = document.items
+    let max_id: u64 = 0
+    for glyph in items {
+        if glyph.id > max_id {
+            max_id = glyph.id
+        }
+    }
+    let dense_limit = items.len() * 8 + 64
+    let seen = if max_id <= dense_limit {
+        let width = max_id / 64 + 1
+        SeenGlyphIds { dense: true, bits: std.Vec.filled(width, 0u64), set: std.Set.new() }
+    } else {
+        SeenGlyphIds { dense: false, bits: [], set: std.Set.new() }
+    }
+    let sorted_indices: Vec<u64> = []
+    for i in 0..items.len() {
+        let glyph = items[i]
+        validate_glyph(glyph)?
+        if !seen_glyph_ids_insert(mut seen, glyph.id) {
+            fail PdfError.UnresolvedContent
+        }
+        sorted_indices.push(i)
+    }
+    sorted_indices.sort_by { left, right =>
+        let lg = items[left]
+        let rg = items[right]
+        match cmp_u32_layout(lg.page, rg.page) {
+            .Less => .Less,
+            .Greater => .Greater,
+            .Equal => match cmp_u32_layout(lg.render_order, rg.render_order) {
+                .Less => .Less,
+                .Greater => .Greater,
+                .Equal => cmp_u64_layout(lg.id, rg.id),
+            },
+        }
+    }
+    let working_lines: Vec<WorkingLine> = []
+    let page_runs: Vec<(u64, u64)> = []
+    let run_start: u64 = 0
+    if sorted_indices.len() > 0 {
+        for index in 1..sorted_indices.len() {
+            if items[sorted_indices[index]].page != items[sorted_indices[run_start]].page {
+                page_runs.push((run_start, index))
+                run_start = index
+            }
+        }
+        page_runs.push((run_start, sorted_indices.len()))
+    }
+    if page_runs.len() == 1 {
+        let run = page_runs[0]
+        let run_lines = build_page_lines(items, sorted_indices.view_of()[run.0..run.1], options)
+        for line in move run_lines {
+            working_lines.push(move line)
+        }
+    } else if page_runs.len() > 1 {
+        let parallel_lines = std.tasks.par_map(page_runs.view_of()) { run: (u64, u64) =>
+            build_page_lines(items, sorted_indices.view_of()[run.0..run.1], options)
+        }
+        for run_lines in move parallel_lines {
+            for line in move run_lines {
+                working_lines.push(move line)
+            }
+        }
+    }
+    working_lines.sort_by { left, right =>
+        match cmp_u32_layout(left.page, right.page) {
+            .Less => .Less,
+            .Greater => .Greater,
+            .Equal => match f64_total_cmp(right.bbox.max.y, left.bbox.max.y) {
+                .Less => .Less,
+                .Greater => .Greater,
+                .Equal => f64_total_cmp(left.bbox.min.x, right.bbox.min.x),
+            },
+        }
+    }
+    let lines: Vec<Line> = []
+    for i in 0..working_lines.len() {
+        lines.push(working_line_finish(working_lines[i], items, i, options))
+    }
+    lines
+}
+
 // ---------------------------------------------------------------------------
 // reg.rs public types
 // ---------------------------------------------------------------------------
@@ -1830,7 +1914,7 @@ fn ruled_grid_proves_parallel_rows(
         },
     }
     let tolerance = std.f64.max(
-        std.f64.hypot(table.max.x - table.min.x, table.max.y - table.min.y) * VECTOR_AXIS_TOLERANCE_RATIO,
+        pdfdelta.oracle_hypot(table.max.x - table.min.x, table.max.y - table.min.y) * VECTOR_AXIS_TOLERANCE_RATIO,
         std.f64.EPSILON,
     )
     let has_vertical_separator = for line in vector_lines {
@@ -4569,11 +4653,11 @@ fn line_stats_placeholder() -> LineStats {
     }
 }
 
-pub fn reconstruct_blocks_with_issues(
+fn prepare_block_inputs(
     document: GlyphDocument,
     lines: [Line],
     options: BlockOptions,
-) -> BlockReconstruction fails { PdfError } {
+) -> (Vec<LineStats>, std.Map<u64, u64>, Vec<(u32, Vec<u64>)>) fails { PdfError } {
     validate_block_options(options)?
     let items = document.items
     let glyph_index = index_glyphs(items)?
@@ -4593,9 +4677,7 @@ pub fn reconstruct_blocks_with_issues(
     for i in 0..lines.len() {
         stats_pos.insert(lines[i].id, i)
     }
-    let present: Vec<bool> = std.Vec.filled(lines.len(), true)
 
-    // BTreeMap<u32, Vec<&Line>>: ascending pages, input order within a page.
     let page_pairs: Vec<(u32, u64)> = []
     for i in 0..lines.len() {
         page_pairs.push((lines[i].page, i))
@@ -4612,32 +4694,53 @@ pub fn reconstruct_blocks_with_issues(
         }
         page_groups_input.push((pair.0, [pair.1]))
     }
+    (move stats_master, stats_pos, page_groups_input)
+}
 
+fn partition_block_page(
+    document: GlyphDocument,
+    lines: [Line],
+    group: (u32, Vec<u64>),
+) -> (u32, u64, RegionPartition) fails { PdfError } {
+    let page = group.0
+    let page_lines: Vec<Line> = []
+    for line_index in group.1 {
+        page_lines.push(line_clone(lines[line_index]))
+    }
+    let page_vector_lines: Vec<VectorLine> = []
+    for vector_line in document.vector_lines {
+        if vector_line.page == page {
+            page_vector_lines.push(vector_line)
+        }
+    }
+    let page_line_count = page_lines.len()
+    let partition = partition_regions_from_lines(
+        page,
+        page_lines,
+        page_vector_lines,
+        region_options_default(),
+    )?
+    (page, page_line_count, partition)
+}
+
+fn finish_block_reconstruction(
+    mut stats_master: Vec<LineStats>,
+    stats_pos: std.Map<u64, u64>,
+    lines: [Line],
+    options: BlockOptions,
+    move partitions: Vec<(u32, u64, RegionPartition)>,
+) -> BlockReconstruction fails { PdfError } {
+    let present: Vec<bool> = std.Vec.filled(lines.len(), true)
     let ordered: Vec<u64> = []
     let partial_uncertain_line_ids: std.Set<u64> = std.Set.new()
     let positions: std.Map<u64, (u64, u64)> = std.Map.new()
     let descriptors: Vec<TrustedRunDescriptor> = []
     let next_run_id: u64 = 0
     let issues: Vec<LayoutIssue> = []
-    for group in page_groups_input {
-        let page = group.0
-        let page_line_indices = group.1
-        let page_lines: Vec<Line> = []
-        for line_index in page_line_indices {
-            page_lines.push(line_clone(lines[line_index]))
-        }
-        let page_vector_lines: Vec<VectorLine> = []
-        for vector_line in document.vector_lines {
-            if vector_line.page == page {
-                page_vector_lines.push(vector_line)
-            }
-        }
-        let partition = partition_regions_from_lines(
-            page,
-            page_lines,
-            page_vector_lines,
-            region_options_default(),
-        )?
+    for page_partition in move partitions {
+        let page = page_partition.0
+        let page_line_count = page_partition.1
+        let partition = page_partition.2
         assign_trusted_run_positions(
             mut positions,
             mut descriptors,
@@ -4645,7 +4748,7 @@ pub fn reconstruct_blocks_with_issues(
             partition.trusted_run_provenance,
             mut next_run_id,
         )?
-        if partition.uncertain_line_ids.len() > 0 && partition.uncertain_line_ids.len() < page_lines.len() {
+        if partition.uncertain_line_ids.len() > 0 && partition.uncertain_line_ids.len() < page_line_count {
             for line_id in partition.uncertain_line_ids {
                 partial_uncertain_line_ids.insert(line_id)
             }
@@ -4782,6 +4885,44 @@ pub fn reconstruct_blocks_with_issues(
     }
 }
 
+
+pub fn reconstruct_blocks_with_issues(
+    document: GlyphDocument,
+    lines: [Line],
+    options: BlockOptions,
+) -> BlockReconstruction fails { PdfError } {
+    let prepared = prepare_block_inputs(document, lines, options)?
+    let partitions: Vec<(u32, u64, RegionPartition)> = []
+    for group in prepared.2 {
+        partitions.push(partition_block_page(document, lines, group)?)
+    }
+    finish_block_reconstruction(mut prepared.0, prepared.1, lines, options, move partitions)?
+}
+
+pub fn reconstruct_blocks_with_issues_parallel(
+    document: GlyphDocument,
+    lines: [Line],
+    options: BlockOptions,
+) -> BlockReconstruction needs { std.tasks.Tasks } fails { PdfError } {
+    let prepared = prepare_block_inputs(document, lines, options)?
+    let partition_results = std.tasks.par_map(prepared.2.view_of()) { group: (u32, Vec<u64>) =>
+        try { partition_block_page(document, lines, group)? }
+    }
+    let partitions: Vec<(u32, u64, RegionPartition)> = []
+    for result in move partition_results {
+        partitions.push(result?)
+    }
+    finish_block_reconstruction(mut prepared.0, prepared.1, lines, options, move partitions)?
+}
+
+pub fn reconstruct_blocks_parallel(
+    document: GlyphDocument,
+    lines: [Line],
+    options: BlockOptions,
+) -> Vec<Block> needs { std.tasks.Tasks } fails { PdfError } {
+    reconstruct_blocks_with_issues_parallel(document, lines, options)?.blocks
+}
+
 pub fn reconstruct_blocks(
     document: GlyphDocument,
     lines: [Line],
@@ -4794,7 +4935,7 @@ pub fn reconstruct_blocks(
 // Ported Rust #[cfg(test)] tests (geometry.rs, region.rs, block.rs)
 // ---------------------------------------------------------------------------
 
-fn test_layout_line(id: u64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Line {
+priv fn test_layout_line(id: u64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> Line {
     Line {
         id,
         page: 0,
@@ -4811,7 +4952,7 @@ fn test_layout_line(id: u64, min_x: f64, min_y: f64, max_x: f64, max_y: f64) -> 
     }
 }
 
-fn test_rendered_line(id: u64, render: u32, x: f64, y: f64) -> Line {
+priv fn test_rendered_line(id: u64, render: u32, x: f64, y: f64) -> Line {
     Line {
         id,
         page: 0,
@@ -4828,7 +4969,7 @@ fn test_rendered_line(id: u64, render: u32, x: f64, y: f64) -> Line {
     }
 }
 
-fn test_leaf_region_with_bbox(id: u64, line_ids: [u64], bbox: LayoutRect) -> Region {
+priv fn test_leaf_region_with_bbox(id: u64, line_ids: [u64], bbox: LayoutRect) -> Region {
     let ids: Vec<u64> = []
     for line_id in line_ids {
         ids.push(line_id)
@@ -4836,7 +4977,7 @@ fn test_leaf_region_with_bbox(id: u64, line_ids: [u64], bbox: LayoutRect) -> Reg
     Region { id, page: 0, bbox, line_ids: move ids }
 }
 
-fn test_leaf_region(id: u64, line_ids: [u64]) -> Region {
+priv fn test_leaf_region(id: u64, line_ids: [u64]) -> Region {
     test_leaf_region_with_bbox(
         id,
         line_ids,
@@ -4844,33 +4985,33 @@ fn test_leaf_region(id: u64, line_ids: [u64]) -> Region {
     )
 }
 
-fn test_rendered_line_bbox(x: f64, y: f64) -> LayoutRect {
+priv fn test_rendered_line_bbox(x: f64, y: f64) -> LayoutRect {
     LayoutRect {
         min: Vec2 { x, y },
         max: Vec2 { x: x + 100.0, y: y + 12.0 },
     }
 }
 
-fn test_partition(lines: [Line]) -> RegionPartition fails { PdfError } {
+priv fn test_partition(lines: [Line]) -> RegionPartition fails { PdfError } {
     let empty: Vec<VectorLine> = []
     partition_regions_from_lines(0, lines, empty, region_options_default())?
 }
 
-fn assert_u64_vec_eq(actual: [u64], expected: [u64]) {
+priv fn assert_u64_vec_eq(actual: [u64], expected: [u64]) {
     assert actual.len() == expected.len()
     for i in 0..actual.len() {
         assert actual[i] == expected[i]
     }
 }
 
-fn assert_trusted_runs_eq(actual: [TrustedLineRun], expected: [Vec<u64>]) {
+priv fn assert_trusted_runs_eq(actual: [TrustedLineRun], expected: [Vec<u64>]) {
     assert actual.len() == expected.len()
     for i in 0..actual.len() {
         assert_u64_vec_eq(actual[i].line_ids, expected[i])
     }
 }
 
-fn reading_order_variant_is(order: ReadingOrder, variant: u8) -> bool {
+priv fn reading_order_variant_is(order: ReadingOrder, variant: u8) -> bool {
     match order {
         ReadingOrder.Known(_) => variant == 0,
         ReadingOrder.KnownLines(_) => variant == 1,
@@ -4879,7 +5020,7 @@ fn reading_order_variant_is(order: ReadingOrder, variant: u8) -> bool {
     }
 }
 
-fn reading_order_ids_eq(order: ReadingOrder, expected: [u64]) -> bool {
+priv fn reading_order_ids_eq(order: ReadingOrder, expected: [u64]) -> bool {
     match order {
         ReadingOrder.Known(ids) => ids == expected,
         ReadingOrder.KnownLines(ids) => ids == expected,
@@ -5387,7 +5528,7 @@ test "concurrent spatial roots remain unknown even when regions are monotone" {
 // block.rs test helpers and tests
 // ---------------------------------------------------------------------------
 
-fn test_block(id: u64, line_ids: [u64]) -> Block {
+priv fn test_block(id: u64, line_ids: [u64]) -> Block {
     let ids: Vec<u64> = []
     for line_id in line_ids {
         ids.push(line_id)
@@ -5395,7 +5536,7 @@ fn test_block(id: u64, line_ids: [u64]) -> Block {
     Block { id, lines: move ids, role: BlockRole.Body }
 }
 
-fn test_run_provenance(id: u64) -> TrustedLineRunProvenance {
+priv fn test_run_provenance(id: u64) -> TrustedLineRunProvenance {
     TrustedLineRunProvenance {
         page: 0,
         bbox: LayoutRect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 1.0, y: 1.0 } },
@@ -5403,7 +5544,7 @@ fn test_run_provenance(id: u64) -> TrustedLineRunProvenance {
     }
 }
 
-fn test_descriptor_line(id: u64) -> Line {
+priv fn test_descriptor_line(id: u64) -> Line {
     let idf = id.to_f64()
     Line {
         id,
@@ -5421,7 +5562,7 @@ fn test_descriptor_line(id: u64) -> Line {
     }
 }
 
-fn test_descriptor(id: u64, region_id: u64) -> TrustedRunDescriptor {
+priv fn test_descriptor(id: u64, region_id: u64) -> TrustedRunDescriptor {
     TrustedRunDescriptor {
         id,
         page: 0,
@@ -5433,7 +5574,7 @@ fn test_descriptor(id: u64, region_id: u64) -> TrustedRunDescriptor {
     }
 }
 
-fn interval_eq(a: std.Option<TrustedRunInterval>, run_id: u64, start: u64, end: u64) -> bool {
+priv fn interval_eq(a: std.Option<TrustedRunInterval>, run_id: u64, start: u64, end: u64) -> bool {
     if a is .Some(interval) {
         interval.run_id == run_id && interval.start == start && interval.end == end
     } else {
@@ -5441,7 +5582,7 @@ fn interval_eq(a: std.Option<TrustedRunInterval>, run_id: u64, start: u64, end: 
     }
 }
 
-fn positions_eq(a: std.Map<u64, (u64, u64)>, b: std.Map<u64, (u64, u64)>) -> bool {
+priv fn positions_eq(a: std.Map<u64, (u64, u64)>, b: std.Map<u64, (u64, u64)>) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -5455,7 +5596,7 @@ fn positions_eq(a: std.Map<u64, (u64, u64)>, b: std.Map<u64, (u64, u64)>) -> boo
     true
 }
 
-fn descriptors_eq(a: [TrustedRunDescriptor], b: [TrustedRunDescriptor]) -> bool {
+priv fn descriptors_eq(a: [TrustedRunDescriptor], b: [TrustedRunDescriptor]) -> bool {
     if a.len() != b.len() {
         return false
     }
@@ -5604,7 +5745,7 @@ test "mixed run block is member of each run but not trusted" {
     }
 }
 
-fn assign_positions_catch_duplicate() -> bool fails { PdfError } {
+priv fn assign_positions_catch_duplicate() -> bool fails { PdfError } {
     let trusted_runs: Vec<TrustedLineRun> = [
         TrustedLineRun { line_ids: [1, 2] },
         TrustedLineRun { line_ids: [2, 3] },
@@ -5627,7 +5768,7 @@ test "duplicate trusted line assignment is rejected" {
     assert assign_positions_catch_duplicate()? == false
 }
 
-fn append_region_order_probe() -> (bool, bool) fails { PdfError } {
+priv fn append_region_order_probe() -> (bool, bool) fails { PdfError } {
     let missing_values: std.Map<u64, u64> = std.Map.new()
     missing_values.insert(1, 0)
     missing_values.insert(2, 1)
@@ -5680,7 +5821,7 @@ test "consecutive partial uncertain lines each block adjacent joins" {
     assert !crosses_partial_uncertainty(4, 5, uncertain)
 }
 
-fn ordering_reverse(order: std.Ordering) -> std.Ordering {
+priv fn ordering_reverse(order: std.Ordering) -> std.Ordering {
     match order {
         .Less => .Greater,
         .Greater => .Less,

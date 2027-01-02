@@ -12,7 +12,7 @@ use crate::{
         DecodedText, Document, FontId, FontProgramHash, Glyph, GlyphCropStatus, GlyphDisplacement,
         GlyphId, GlyphIdentitySource, GlyphPathClipStatus, GlyphProvenance, MarkedContent,
         NonTextPaint, NonTextPaintKind, PageId, Rect, TextRenderMode, Vec2, VectorLine,
-        VectorLineId,
+        VectorLineId, deterministic_hypot,
     },
     pdf::{
         ObjectRef, PageRef, ParsedPdf, PdfDict, PdfObject,
@@ -2350,7 +2350,7 @@ impl Extraction<'_> {
     ) -> Result<()> {
         let delta_x = segment.to.x - segment.from.x;
         let delta_y = segment.to.y - segment.from.y;
-        if delta_x.hypot(delta_y) <= f64::EPSILON {
+        if deterministic_hypot(delta_x, delta_y) <= f64::EPSILON {
             return Ok(());
         }
         if self.vector_lines.len() >= self.limits.max_vector_lines {
@@ -2682,7 +2682,7 @@ impl Extraction<'_> {
             text_rendering.transform_vector(direction_x, direction_y)?;
         let direction = normalized_vector(direction_x, direction_y, operation)?;
         let (font_x, font_y) = text_rendering.transform_vector(0.0, 1.0)?;
-        let effective_font_size = font_x.hypot(font_y);
+        let effective_font_size = deterministic_hypot(font_x, font_y);
         if !effective_font_size.is_finite() || effective_font_size <= f64::EPSILON {
             return Err(operation_error(
                 operation,
@@ -4694,7 +4694,7 @@ fn glyph_crop_status(glyph: Rect, crop: Rect) -> GlyphCropStatus {
 }
 
 fn normalized_vector(x: f64, y: f64, operation: &Operation) -> Result<Vec2> {
-    let length = x.hypot(y);
+    let length = deterministic_hypot(x, y);
     if !length.is_finite() || length <= f64::EPSILON {
         return Err(operation_error(
             operation,

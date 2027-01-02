@@ -9,7 +9,7 @@ namespace pdfdelta
 fn stream_filters(dict: PdfDictPairs) -> Vec<Vec<u8>> fails { PdfError } {
     match dict_get(dict, [70, 105, 108, 116, 101, 114]) {
         .None => [],
-        .Some(PdfObj.Null) => fail PdfError.Syntax,
+        .Some(PdfObj.Null) => [],
         .Some(PdfObj.Name(n)) => [n],
         .Some(PdfObj.Array(items)) => {
             let out: Vec<Vec<u8>> = []
@@ -50,15 +50,13 @@ pub fn validate_stream_flate_stages(dict: PdfDictPairs, content: [u8]) fails { P
         }
         let input = std.Vec.view_of(owned_input)
         if is_flate(filters[i]) {
-            validate_zlib_stage(input)?
+            validate_zlib_stage_at(input, i)?
         }
-        let later_flate = false
-        for j in (i + 1)..filters.len() {
+        let later_flate = for j in (i + 1)..filters.len() {
             if is_flate(filters[j]) {
-                later_flate = true
-                break
+                break true
             }
-        }
+        } else { false }
         if !later_flate {
             break
         }
@@ -108,24 +106,40 @@ fn refuse_unapplied_parameters(dict: PdfDictPairs, filters: [Vec<u8>]) fails { P
     }
 }
 
+fn flate_stage_inflate_error(stage: u64, e: InflateError) -> PdfError {
+    match e {
+        InflateError.EmptyPayload => PdfError.FlateStageEmpty { stage: stage },
+        InflateError.BadHeader => PdfError.FlateStageBadHeader { stage: stage },
+        InflateError.Truncated => PdfError.FlateStageTruncated { stage: stage },
+        InflateError.TruncatedAdler => PdfError.FlateStageTruncated { stage: stage },
+        InflateError.OutputLimit => PdfError.LimitDecodedStreamBytes,
+        _ => PdfError.FlateStageMalformed { stage: stage },
+    }
+}
+
 /// Strict zlib validation of one stage: exact header, full deflate body, and
 /// verified Adler-32 trailer; per-stage output limit enforced.
-fn validate_zlib_stage(input: [u8]) fails { PdfError } {
+fn validate_zlib_stage_at(input: [u8], stage: u64) fails { PdfError } {
     if input.is_empty() {
-        fail PdfError.StreamLength
+        fail PdfError.FlateStageEmpty { stage: stage }
     }
     if input.len() < 2 {
-        fail PdfError.Syntax
+        fail PdfError.FlateStageBadHeader { stage: stage }
     }
     let cmf = input[0].to_u32()
     let flg = input[1].to_u32()
     if cmf & 15 != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 {
-        fail PdfError.Syntax
+        fail PdfError.FlateStageBadHeader { stage: stage }
     }
-    let _out = inflate_zlib(input, MAX_DECODED_STREAM_BYTES) catch {
-        InflateError.OutputLimit {} => fail PdfError.LimitDecodedStreamBytes,
-        _ => fail PdfError.Syntax,
+    let result = try { inflate_zlib(input, MAX_DECODED_STREAM_BYTES)? }
+    match result {
+        .Err(e) => fail flate_stage_inflate_error(stage, e),
+        .Ok(_out) => {},
     }
+}
+
+fn validate_zlib_stage(input: [u8]) fails { PdfError } {
+    validate_zlib_stage_at(input, 0)?
 }
 
 /// Decodes exactly one stage so the next stage's input exists.
@@ -157,7 +171,7 @@ fn decode_single_stage(dict: PdfDictPairs, filter: [u8], input: [u8]) -> Vec<u8>
     if std.slice.eq(filter, [66, 114, 111, 116, 108, 105, 68, 101, 99, 111, 100, 101]) {
         return brotli_decompress(input, MAX_DECODED_STREAM_BYTES)?
     }
-    fail PdfError.Syntax
+    fail PdfError.UnsupportedStreamDecode
 }
 
 /// Strict validation plus decoding for stream consumers. A single Flate
@@ -168,19 +182,20 @@ pub fn decode_validated_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u
     refuse_unapplied_parameters(dict, filters)?
     if filters.len() == 1 && is_flate(filters[0]) {
         if content.is_empty() {
-            fail PdfError.StreamLength
+            fail PdfError.FlateStageEmpty { stage: 0 }
         }
         if content.len() < 2 {
-            fail PdfError.Syntax
+            fail PdfError.FlateStageBadHeader { stage: 0 }
         }
         let cmf = content[0].to_u32()
         let flg = content[1].to_u32()
         if cmf & 15 != 8 || cmf >> 4 > 7 || (cmf * 256 + flg) % 31 != 0 {
-            fail PdfError.Syntax
+            fail PdfError.FlateStageBadHeader { stage: 0 }
         }
-        let inflated = inflate_zlib(content, MAX_DECODED_STREAM_BYTES) catch {
-            InflateError.OutputLimit {} => fail PdfError.LimitDecodedStreamBytes,
-            _ => fail PdfError.Syntax,
+        let inflate_result = try { inflate_zlib(content, MAX_DECODED_STREAM_BYTES)? }
+        let inflated = match inflate_result {
+            .Err(e) => fail flate_stage_inflate_error(0, e),
+            .Ok(out) => out,
         }
         if inflated.len() > limit {
             fail PdfError.LimitDecodedStreamBytes
@@ -232,7 +247,7 @@ pub fn decode_stream_bytes(dict: PdfDictPairs, content: [u8], limit: u64) -> Vec
         } else if std.slice.eq(filter, [66, 114, 111, 116, 108, 105, 68, 101, 99, 111, 100, 101]) {
             brotli_decompress(input, limit)?
         } else {
-            fail PdfError.Syntax
+            fail PdfError.UnsupportedStreamDecode
         }
         if output.len() > limit {
             fail PdfError.LimitDecodedStreamBytes
@@ -780,6 +795,7 @@ test "lopdf runlength spec vectors and truncation" {
         ([2, 97, 98, 99, 128, 120, 121], b"abc".to_vec()),
         ([1, 72, 105], b"Hi".to_vec()),
     ]
+    assert valid.len() == 3
     for case in valid {
         let got = (try runlength_decode(case.0, 1 << 20)).ok() ?? assert false
         lp_assert_bytes(got, case.1)

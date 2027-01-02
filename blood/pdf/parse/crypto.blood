@@ -61,7 +61,6 @@ fn aes_expand_key(key: [u8], mut out: [u8; 240]) -> u64 fails { PdfError } {
     if key.len() != 16 && key.len() != 32 {
         fail PdfError.UnsupportedEncryption
     }
-    let nk = key.len() / 4
     let rounds = if key.len() == 16 { 10 } else { 14 }
     let total = 16 * (rounds + 1)
     for i in 0..key.len() {
@@ -314,7 +313,7 @@ pub fn aes_cbc_decrypt_no_padding(key: [u8], ciphertext: [u8], iv: [u8]) -> Vec<
 }
 
 @overflow(wrap)
-pub fn rc4_crypt(key: [u8], input: [u8]) -> Vec<u8> fails { PdfError } {
+pub fn rc4_crypt(key: [u8], input: [u8]) -> Vec<u8> fails { PdfError } ensures { r => r.len() == input.len() } {
     if key.len() == 0 || key.len() > 256 {
         fail PdfError.UnsupportedEncryption
     }

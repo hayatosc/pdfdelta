@@ -1,0 +1,453 @@
+namespace pdfdelta
+
+fn json_hex4(mut out: str, c: u32) {
+    let digits = "0123456789abcdef"
+    let bytes = std.bytes.of_str(digits)
+    std.text.push_byte(mut out, bytes[(c / 4096) % 16] & 127u8)
+    std.text.push_byte(mut out, bytes[(c / 256) % 16] & 127u8)
+    std.text.push_byte(mut out, bytes[(c / 16) % 16] & 127u8)
+    std.text.push_byte(mut out, bytes[c % 16] & 127u8)
+}
+
+pub fn json_escape(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        if scalar == 34 {
+            std.text.push(mut out, "\\\"")
+        } else if scalar == 92 {
+            std.text.push(mut out, "\\\\")
+        } else if scalar == 8 {
+            std.text.push(mut out, "\\b")
+        } else if scalar == 9 {
+            std.text.push(mut out, "\\t")
+        } else if scalar == 10 {
+            std.text.push(mut out, "\\n")
+        } else if scalar == 12 {
+            std.text.push(mut out, "\\f")
+        } else if scalar == 13 {
+            std.text.push(mut out, "\\r")
+        } else if scalar < 32 {
+            std.text.push(mut out, "\\u")
+            json_hex4(mut out, scalar)
+        } else {
+            std.text.push_scalar(mut out, scalar)
+        }
+    }
+    out
+}
+
+fn json_string(text: str) -> str {
+    "\"${json_escape(text)}\""
+}
+
+fn json_u64_list(values: [u64]) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, "${values[i]}")
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+fn json_reason_list(labels: [str]) -> str {
+    let out = "["
+    for i in 0..labels.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, json_string(labels[i]))
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+fn json_f64(value: f64) -> str {
+    let text = fmt_f64_display(value)
+    if (std.text.find_byte_from(text, 0) { b: u8 => b == 46 || b == 101 || b == 69 }) is .None {
+        std.text.push(mut text, ".0")
+    }
+    text
+}
+
+fn span_text_pages(stream: TokenStream, range: Span) -> (str, Vec<u64>) {
+    let text = ""
+    let pages: Vec<u64> = []
+    for i in range.start..range.end {
+        if i >= stream.tokens.len() {
+            break
+        }
+        let token = stream.tokens[i]
+        if text.len() > 0 {
+            std.text.push(mut text, " ")
+        }
+        std.text.push(mut text, token.text)
+        let page = token.page.to_u64() + 1
+        let seen = for existing in pages {
+            if existing == page {
+                break true
+            }
+        } else { false }
+        if !seen {
+            pages.push(page)
+        }
+    }
+    (text, pages)
+}
+
+fn span_json(stream: TokenStream, range: Span) -> str {
+    let data = span_text_pages(stream, range)
+    "{\"pages\":${json_u64_list(data.1)},\"text\":${json_string(data.0)},\"token_range\":{\"end\":${range.end},\"start\":${range.start}}}"
+}
+
+fn change_kind_json_name(change: Change) -> str {
+    match change {
+        .Delete { .. } => "deletion",
+        .Insert { .. } => "insertion",
+        .Replace { .. } => "replacement",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+fn nullable_span_json(stream: TokenStream, range: Span) -> str {
+    if range.is_empty() {
+        "null"
+    } else {
+        span_json(stream, range)
+    }
+}
+
+fn clone_assessment(a: ChangeAssessment) -> ChangeAssessment {
+    let ambiguity: Vec<AmbiguityReason> = []
+    for reason in a.ambiguity {
+        ambiguity.push(reason)
+    }
+    ChangeAssessment { confidence: a.confidence, ambiguity }
+}
+
+fn change_json(change: Change, assessment: Option<ChangeAssessment>, old: TokenStream, new: TokenStream) -> str {
+    let kind = json_string(change_kind_json_name(change))
+    let old_span = nullable_span_json(old, change.old_range())
+    let new_span = nullable_span_json(new, change.new_range())
+    if assessment is .Some(a) {
+        let labels: Vec<str> = []
+        for reason in a.ambiguity {
+            labels.push(ambiguity_reason_label(reason))
+        }
+        return "{\"ambiguity\":${json_reason_list(labels)},\"confidence\":${json_string(confidence_label(a.confidence))},\"kind\":${kind},\"new_span\":${new_span},\"old_span\":${old_span}}"
+    }
+    "{\"kind\":${kind},\"new_span\":${new_span},\"old_span\":${old_span}}"
+}
+
+fn formatting_json(change: FormattingChange, old: TokenStream, new: TokenStream) -> str {
+    let labels: Vec<str> = []
+    for reason in change.reasons {
+        labels.push(formatting_reason_label(reason))
+    }
+    let old_span = span_json(old, change.old)
+    let new_span = span_json(new, change.new)
+    if change.old_size is .Some(old_size) {
+        if change.new_size is .Some(new_size) {
+            return "{\"new_size\":${json_f64(new_size)},\"new_span\":${new_span},\"old_size\":${json_f64(old_size)},\"old_span\":${old_span},\"reasons\":${json_reason_list(labels)}}"
+        }
+    }
+    "{\"new_span\":${new_span},\"old_span\":${old_span},\"reasons\":${json_reason_list(labels)}}"
+}
+
+fn join_json_objects(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, items[i])
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+pub fn flow_compact_json(
+    old: TokenStream,
+    new: TokenStream,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+) -> str {
+    let stats = diff.stats()
+    let uncertain: u64 = 0
+    for assessment in assessments {
+        if assessment.confidence == Confidence.Low {
+            uncertain += 1
+        }
+    }
+    let changes: Vec<str> = []
+    let reading_order: Vec<str> = []
+    for index in 0..diff.changes.len() {
+        let change = diff.changes[index]
+        if change.kind() == 5 {
+            continue
+        }
+        let assessment: Option<ChangeAssessment> = if index < assessments.len() { .Some(clone_assessment(assessments[index])) } else { .None }
+        let encoded = change_json(change, assessment, old, new)
+        if change.kind() == 4 {
+            reading_order.push(encoded)
+        } else {
+            changes.push(encoded)
+        }
+    }
+    let formatting_items: Vec<str> = []
+    for change in formatting {
+        formatting_items.push(formatting_json(change, old, new))
+    }
+    let content_changes = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes
+    let detected = content_changes > 0
+    let status = if detected { "detected" } else { "no_content_change" }
+    let exit_basis = if detected { "complete_detected" } else { "complete_unchanged" }
+    let summary = "{\"comparison_complete\":true,\"content_changes\":${content_changes},\"difference_status\":${json_string(status)},\"formatting_only_changes\":${formatting.len()},\"new_tokens\":${new.tokens.len()},\"old_tokens\":${old.tokens.len()},\"reading_order_changes\":${stats.reading_order.changes},\"uncertain_changes\":${uncertain},\"unexamined_paint_issues\":0,\"unresolved_extraction_issues\":0,\"unsupported_extraction_issues\":0}"
+    let report = "{\"changes\":${join_json_objects(changes)},\"comparison_scope\":{\"images_compared\":false,\"supported_text\":true},\"difference_status\":${json_string(status)},\"engine\":\"flow\",\"exit_basis\":${json_string(exit_basis)},\"extraction\":{\"issues\":[],\"new_complete\":true,\"old_complete\":true},\"flow_summary\":{\"layout_only_changes\":${stats.layout_only.changes},\"layout_only_new_tokens\":${stats.layout_only.new_tokens},\"layout_only_old_tokens\":${stats.layout_only.old_tokens},\"reading_order_changes\":${stats.reading_order.changes},\"reading_order_new_tokens\":${stats.reading_order.new_tokens},\"reading_order_old_tokens\":${stats.reading_order.old_tokens}},\"formatting_only_changes\":${join_json_objects(formatting_items)},\"reading_order_changes\":${join_json_objects(reading_order)},\"schema_version\":13,\"summary\":${summary}}"
+    "{\"artifact_format\":\"pdfdelta-native-compact\",\"artifact_version\":3,\"engine\":\"flow\",\"omitted_fields\":{\"sources\":\"compact reports omit per-glyph sources; use --full-json\"},\"report\":${report},\"source_schema_version\":13}"
+}
+
+fn human_escape(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) || (scalar >= 8234 && scalar <= 8238) || (scalar >= 8294 && scalar <= 8297) {
+            std.text.push(mut out, "\\u{")
+            inspect_hex_u64(mut out, scalar.to_u64())
+            std.text.push(mut out, "}")
+        } else {
+            std.text.push_scalar(mut out, scalar)
+        }
+    }
+    out
+}
+
+fn describe_change_stats(stats: ChangeStats) -> str {
+    "${stats.changes} changes, ${stats.old_tokens} old tokens, ${stats.new_tokens} new tokens"
+}
+
+fn human_change_kind(change: Change) -> str {
+    match change {
+        .Delete { .. } => "delete",
+        .Insert { .. } => "insert",
+        .Replace { .. } => "replace",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+fn describe_pages_human(stream: TokenStream, range: Span) -> str {
+    let pages: Vec<u64> = []
+    for i in range.start..range.end {
+        if i >= stream.tokens.len() {
+            break
+        }
+        let page = stream.tokens[i].page.to_u64() + 1
+        let seen = for existing in pages {
+            if existing == page {
+                break true
+            }
+        } else { false }
+        if !seen {
+            pages.push(page)
+        }
+    }
+    if pages.len() == 0 {
+        return "none"
+    }
+    let out = ""
+    for i in 0..pages.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, "${pages[i]}")
+    }
+    out
+}
+
+fn append_human_tokens(mut out: str, tokens: [Token], start: u64, end: u64) {
+    let first = true
+    for i in start..end {
+        if i >= tokens.len() {
+            break
+        }
+        if !first {
+            std.text.push(mut out, " ")
+        }
+        first = false
+        std.text.push(mut out, human_escape(tokens[i].text))
+    }
+}
+
+fn elided_human_tokens(tokens: [Token], start: u64, end: u64) -> str {
+    let count = if end > start { end - start } else { 0 }
+    let out = ""
+    if count > 80 {
+        append_human_tokens(mut out, tokens, start, start + 40)
+        std.text.push(mut out, " … ")
+        append_human_tokens(mut out, tokens, end - 40, end)
+    } else {
+        append_human_tokens(mut out, tokens, start, end)
+    }
+    out
+}
+
+fn context_line_human(stream: TokenStream, range: Span) -> str {
+    let total = stream.tokens.len()
+    let start = std.num.min(range.start, total)
+    let end = std.num.max(start, std.num.min(range.end, total))
+    let before_start = if start > 8 { start - 8 } else { 0 }
+    let after_end = std.num.min(end + 8, total)
+    let line = ""
+    append_human_tokens(mut line, stream.tokens, before_start, start)
+    if line.len() > 0 {
+        std.text.push(mut line, " ")
+    }
+    std.text.push(mut line, "[")
+    std.text.push(mut line, elided_human_tokens(stream.tokens, start, end))
+    std.text.push(mut line, "]")
+    let after = ""
+    append_human_tokens(mut after, stream.tokens, end, after_end)
+    if after.len() > 0 {
+        std.text.push(mut line, " ")
+        std.text.push(mut line, after)
+    }
+    line
+}
+
+fn assessment_marker_human(assessment: Option<ChangeAssessment>) -> str {
+    if assessment is .None {
+        return ""
+    }
+    let a = assessment ?? ChangeAssessment { confidence: Confidence.High, ambiguity: [] }
+    if a.ambiguity.len() == 0 {
+        return ""
+    }
+    let reasons = ""
+    for i in 0..a.ambiguity.len() {
+        if i > 0 {
+            std.text.push(mut reasons, ", ")
+        }
+        std.text.push(mut reasons, ambiguity_reason_label(a.ambiguity[i]))
+    }
+    " [confidence: ${confidence_label(a.confidence)}; ambiguity: ${reasons}]"
+}
+
+fn fixed2(value: f64) -> str {
+    let scaled = value * 100.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    let sign = if rounded < 0 { "-" } else { "" }
+    let magnitude = if rounded < 0 { 0 - rounded } else { rounded }
+    let fraction = magnitude % 100
+    if fraction < 10 {
+        "${sign}${magnitude / 100}.0${fraction}"
+    } else {
+        "${sign}${magnitude / 100}.${fraction}"
+    }
+}
+
+fn human_page_count(stream: TokenStream) -> u64 {
+    let count: u64 = 0
+    for token in stream.tokens {
+        count = std.num.max(count, token.page.to_u64() + 1)
+    }
+    count
+}
+
+fn write_order_summary_human(mut out: str, side: str, stream: TokenStream) {
+    let pages = human_page_count(stream)
+    if pages > 0 {
+        std.text.push(mut out, "  ${side} order: ${pages} pages, 0 stream, 0 baseline, 0 uncertain\n")
+    }
+}
+
+fn write_human_changes(mut out: str, diff: Diff, old: TokenStream, new: TokenStream, assessments: [ChangeAssessment]) {
+    let listed: u64 = 0
+    for index in 0..diff.changes.len() {
+        let change = diff.changes[index]
+        if change.kind() == 4 || change.kind() == 5 {
+            continue
+        }
+        listed += 1
+        let old_range = change.old_range()
+        let new_range = change.new_range()
+        let assessment: Option<ChangeAssessment> = if index < assessments.len() { .Some(clone_assessment(assessments[index])) } else { .None }
+        std.text.push(mut out, "\n${listed}. ${human_change_kind(change)} old ${describe_pages_human(old, old_range)} -> new ${describe_pages_human(new, new_range)}${assessment_marker_human(assessment)}\n")
+        std.text.push(mut out, "   old: ${context_line_human(old, old_range)}\n")
+        std.text.push(mut out, "   new: ${context_line_human(new, new_range)}\n")
+    }
+}
+
+fn write_human_formatting(mut out: str, formatting: [FormattingChange], old: TokenStream, new: TokenStream) {
+    if formatting.len() == 0 {
+        return
+    }
+    std.text.push(mut out, "\nformatting-only: ${formatting.len()}\n")
+    let limit = std.num.min(formatting.len(), 20)
+    for index in 0..limit {
+        let change = formatting[index]
+        let reasons = ""
+        for i in 0..change.reasons.len() {
+            if i > 0 {
+                std.text.push(mut reasons, ", ")
+            }
+            std.text.push(mut reasons, formatting_reason_label(change.reasons[i]))
+        }
+        let sizes = ""
+        if change.old_size is .Some(old_size) {
+            if change.new_size is .Some(new_size) {
+                sizes = ", font_size old ${fixed2(old_size)} -> new ${fixed2(new_size)}"
+            }
+        }
+        std.text.push(mut out, "  ${index + 1}. ${reasons}${sizes}, pages old ${describe_pages_human(old, change.old)} -> new ${describe_pages_human(new, change.new)}\n")
+        std.text.push(mut out, "     old: [${elided_human_tokens(old.tokens, change.old.start, change.old.end)}]\n")
+        std.text.push(mut out, "     new: [${elided_human_tokens(new.tokens, change.new.start, change.new.end)}]\n")
+    }
+    if formatting.len() > 20 {
+        std.text.push(mut out, "  ... ${formatting.len() - 20} more formatting-only entries in the JSON report\n")
+    }
+}
+
+pub fn flow_human_report(
+    old: TokenStream,
+    new: TokenStream,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+) -> str {
+    let stats = diff.stats()
+    let content_changes = stats.delete.changes + stats.insert.changes + stats.replace.changes
+    let detected = content_changes + stats.moves.changes
+    let out = "text engine: flow (${detected} detected changes, ${formatting.len()} formatting-only)\n"
+    std.text.push(mut out, "flow summary\n")
+    std.text.push(mut out, "  old: ${stats.old_tokens} tokens\n")
+    std.text.push(mut out, "  new: ${stats.new_tokens} tokens\n")
+    std.text.push(mut out, "  equal: ${stats.equal_tokens} tokens\n")
+    std.text.push(mut out, "  delete: ${describe_change_stats(stats.delete)}\n")
+    std.text.push(mut out, "  insert: ${describe_change_stats(stats.insert)}\n")
+    std.text.push(mut out, "  replace: ${describe_change_stats(stats.replace)}\n")
+    std.text.push(mut out, "  move: ${describe_change_stats(stats.moves)}\n")
+    std.text.push(mut out, "  reading-order: ${describe_change_stats(stats.reading_order)}\n")
+    std.text.push(mut out, "  layout-only: ${describe_change_stats(stats.layout_only)}\n")
+    std.text.push(mut out, "  content changes: ${content_changes}\n")
+    std.text.push(mut out, "  moved changes: ${stats.moves.changes}\n")
+    std.text.push(mut out, "  detected changes: ${detected}\n")
+    std.text.push(mut out, "  changes: ${diff.changes.len()}\n")
+    std.text.push(mut out, "  old extraction: complete\n")
+    std.text.push(mut out, "  new extraction: complete\n")
+    write_order_summary_human(mut out, "old", old)
+    write_order_summary_human(mut out, "new", new)
+    std.text.push(mut out, "  old glyph conservation: ${old.conservation.used}/${old.conservation.visible}\n")
+    std.text.push(mut out, "  new glyph conservation: ${new.conservation.used}/${new.conservation.visible}\n")
+    std.text.push(mut out, "  furniture: ${old.furniture.len()} old, ${new.furniture.len()} new masked lines\n")
+    write_human_changes(mut out, diff, old, new, assessments)
+    write_human_formatting(mut out, formatting, old, new)
+    out
+}

@@ -92,7 +92,7 @@ fn render_plain_into(mut out: str, negative: bool, digits: u64, digit_count: u64
     if exp >= p - 1 {
         let i: u64 = 0
         while i < digit_count {
-            std.text.push_byte(mut out, digitbuf[i])
+            std.text.push_byte(mut out, digitbuf[i] & 127u8)
             i += 1
         }
         let z: i64 = 0
@@ -104,12 +104,12 @@ fn render_plain_into(mut out: str, negative: bool, digits: u64, digit_count: u64
         let ipoint = (exp + 1).to_u64()
         let i: u64 = 0
         while i < ipoint {
-            std.text.push_byte(mut out, digitbuf[i])
+            std.text.push_byte(mut out, digitbuf[i] & 127u8)
             i = i + 1
         }
         std.text.push_byte(mut out, 46)
         while i < digit_count {
-            std.text.push_byte(mut out, digitbuf[i])
+            std.text.push_byte(mut out, digitbuf[i] & 127u8)
             i = i + 1
         }
     } else {
@@ -121,7 +121,7 @@ fn render_plain_into(mut out: str, negative: bool, digits: u64, digit_count: u64
         }
         let i: u64 = 0
         while i < digit_count {
-            std.text.push_byte(mut out, digitbuf[i])
+            std.text.push_byte(mut out, digitbuf[i] & 127u8)
             i += 1
         }
     }
@@ -175,6 +175,7 @@ fn render_compact_plain(move compact: str) -> str {
     render_plain(parsed.0, significant, significant_count, parsed.3)
 }
 
+@derive(Copy)
 struct CompactDecimalInfo {
     significant_digits: u64,
     decimal_exponent: i64,
@@ -183,7 +184,6 @@ struct CompactDecimalInfo {
 
 fn compact_decimal_info(text: [u8]) -> CompactDecimalInfo fails { PdfError } {
     let start: u64 = if text.len() > 0 && text[0] == 45 { 1 } else { 0 }
-    let mantissa_end = text.len()
     let scientific = false
     let in_exponent = false
     let exponent_sign: i64 = 1
@@ -206,7 +206,6 @@ fn compact_decimal_info(text: [u8]) -> CompactDecimalInfo fails { PdfError } {
                 fail PdfError.Syntax
             }
         } else if b == 101 || b == 69 {
-            mantissa_end = i
             scientific = true
             in_exponent = true
         } else if b == 46 {

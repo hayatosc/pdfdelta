@@ -27,13 +27,13 @@ def run(cmd, timeout):
         proc = subprocess.run(
             cmd,
             stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
             timeout=timeout,
             preexec_fn=limit_memory if os.name == "posix" else None,
         )
-        return proc.returncode, proc.stdout
+        return proc.returncode, proc.stdout, proc.stderr
     except subprocess.TimeoutExpired:
-        return "timeout", b""
+        return "timeout", b"", b""
 
 
 def mutate(data, op, seed):
@@ -95,16 +95,18 @@ def main():
     parser.add_argument("--jobs", type=int, default=0)
     parser.add_argument("--workers", type=int, default=max(1, min(4, os.cpu_count() or 1)))
     parser.add_argument("--timeout", type=float, default=4.0)
+    parser.add_argument("--pdf", action="append", default=[])
+    parser.add_argument("--repetitions", type=int, default=20)
     args = parser.parse_args()
 
     root = args.root.resolve()
     rust = args.rust or str(root / "target/debug/pdfbench")
     blood = args.blood or str(root / "blood/pdfdelta")
-    pdfs = sorted((root / "fixtures").rglob("*.pdf"))
+    pdfs = [pathlib.Path(p).resolve() for p in args.pdf] if args.pdf else sorted((root / "fixtures").rglob("*.pdf"))
     jobs = []
     for pdf_index, pdf in enumerate(pdfs):
         for op_index, op in enumerate(OPS):
-            for repetition in range(20):
+            for repetition in range(args.repetitions):
                 jobs.append(
                     (
                         str(pdf),
@@ -139,6 +141,8 @@ def main():
                             len(blood_result[1]),
                             hashlib.sha256(rust_result[1]).hexdigest()[:12],
                             hashlib.sha256(blood_result[1]).hexdigest()[:12],
+                            hashlib.sha256(rust_result[2]).hexdigest()[:12],
+                            hashlib.sha256(blood_result[2]).hexdigest()[:12],
                         )
                     )
             if done % 200 == 0:

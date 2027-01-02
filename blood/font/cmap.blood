@@ -801,7 +801,7 @@ priv fn cmap_parser_parse(move p0: CMapParser) -> ToUnicodeCMap fails { PdfError
         _ => false,
     }
     if !closed {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "CMap wrapper has an unclosed scope")
     }
 
     let any_codespaces = false
@@ -911,7 +911,7 @@ priv fn cmap_is_truncated_prefix(c: ToUnicodeCMap, code: [u8]) -> bool {
 
 /// Test-only decode mirror of the Rust `#[cfg(test)]` decoder: longest-match
 /// source lookup with mapped-text byte budgeting.
-priv fn cmap_decode(c: ToUnicodeCMap, input: [u8], max_mapped_text_bytes: u64) -> Vec<DecodedCode> fails { PdfError } {
+priv fn cmap_decode(c: ToUnicodeCMap, input: [u8], max_mapped_text_bytes: u64) -> Vec<DecodedCode> fails { PdfError } ensures { r => r.len() <= input.len() } {
     let decoded = Vec.new<DecodedCode>()
     let cursor: u64 = 0
     let mapped_text_bytes: u64 = 0
@@ -940,11 +940,11 @@ priv fn cmap_decode(c: ToUnicodeCMap, input: [u8], max_mapped_text_bytes: u64) -
         let mapping = match entry {
             .Some(UnicodeMapping.Mapped(text)) => {
                 if mapped_text_bytes > std.u64.MAX - text.len() {
-                    fail PdfError.LimitCmapEntries
+                    fail PdfError.LimitDecodedUnicodeTextBytes { limit: max_mapped_text_bytes }
                 }
                 mapped_text_bytes += text.len()
                 if mapped_text_bytes > max_mapped_text_bytes {
-                    fail PdfError.LimitCmapEntries
+                    fail PdfError.LimitDecodedUnicodeTextBytes { limit: max_mapped_text_bytes }
                 }
                 UnicodeMapping.Mapped(move text)
             },
@@ -1143,7 +1143,7 @@ pub fn parse_identity_cid_encoding(input: [u8], limits: CMapLimits) -> IdentityC
         _ => false,
     }
     if !closed {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "CMap wrapper has an unclosed scope")
     }
     let .Some(space_pair) = codespace else {
         fail PdfError.UnresolvedContent
@@ -1211,7 +1211,12 @@ priv fn cmap_expect_unmapped(code: DecodedCode, source: [u8]) {
 
 priv fn cmap_expect_unresolved(input: [u8]) {
     let r = try parse_to_unicode(input, cmap_test_limits())
-    assert r is .Err(PdfError.UnresolvedContent)
+    let ok = match r {
+        .Err(PdfError.UnresolvedContent) => true,
+        .Err(PdfError.Message { kind, .. }) => kind == 1,
+        _ => false,
+    }
+    assert ok
 }
 
 priv fn cmap_expect_unsupported(input: [u8]) {
@@ -1470,5 +1475,5 @@ test "preserves isolated surrogates and enforces limits" {
     let repeated_input = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <00610062006300640065006600670068> endbfchar")
     let repeated_mapping = parse_to_unicode(repeated_input, cmap_test_limits())?
     let rr = try cmap_decode(repeated_mapping, [65, 65, 65, 65], 31)
-    assert rr is .Err(PdfError.LimitCmapEntries)
+    assert rr is .Err(PdfError.LimitDecodedUnicodeTextBytes { .. })
 }

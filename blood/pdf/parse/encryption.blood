@@ -142,6 +142,7 @@ const SASLPREP_UNASSIGNED_PACKED: [u64; 396] = [
     0x1a0000dfffd, 0x1c0000e0000, 0x1c0004e001f, 0x1c0100efffd,
 ]
 
+@derive(Copy)
 pub enum PdfCryptMethod {
     Identity,
     Rc4,
@@ -651,7 +652,16 @@ fn build_encryption_state(
                 fail PdfError.UnsupportedEncryption
             }
         },
-        _ => fail PdfError.UnsupportedEncryption,
+        .None => {
+            let encryption_shaped = dict_has_key(encrypt_dict, [79])
+                && dict_has_key(encrypt_dict, [85])
+                && dict_has_key(encrypt_dict, [80])
+            if encryption_shaped {
+                fail pdf_error_message(3, "missing required dictionary key \"Filter\"")
+            }
+            fail PdfError.UnsupportedEncryption
+        },
+        .Some(_) => fail pdf_error_message(3, "object has wrong type; expected type Name"),
     }
     let version = match dict_get(encrypt_dict, [86]) {
         .Some(PdfObj.Integer(v)) => v,
@@ -1002,14 +1012,14 @@ fn decrypt_pdf_object(state: PdfEncryptionState, num: u32, gen: u16, move obj: P
             PdfObj.String(decrypt_crypt_data(method, state, num, gen, bytes)?)
         },
         PdfObj.Stream(dict, content, start) => {
-            if dict_type_is(dict.clone(), [88, 82, 101, 102]) {
+            if dict_type_is(dict, [88, 82, 101, 102]) {
                 return PdfObj.Stream(dict, content, start)
             }
-            if dict_type_is(dict.clone(), [77, 101, 116, 97, 100, 97, 116, 97]) && !state.encrypt_metadata {
+            if dict_type_is(dict, [77, 101, 116, 97, 100, 97, 116, 97]) && !state.encrypt_metadata {
                 return PdfObj.Stream(dict, content, start)
             }
             let default_method = lookup_crypt_method(state, state.stream_filter, PdfCryptMethod.Rc4)
-            let method = override_stream_method(state, dict.clone()) ?? default_method
+            let method = override_stream_method(state, dict) ?? default_method
             let plaintext = decrypt_crypt_data(method, state, num, gen, content)?
             dict_set(mut dict, [76u8, 101, 110, 103, 116, 104].to_vec(), PdfObj.Integer(plaintext.len().to_i64()))
             PdfObj.Stream(dict, plaintext, start)
@@ -1028,14 +1038,14 @@ fn decrypt_loaded_objects(mut store: ObjStore, state: PdfEncryptionState) fails 
         if key == encrypt_key {
             continue
         }
-        let obj: PdfObj = store.objects.get(key) ?? continue
+        let obj: PdfObj = store.objects.remove(key) ?? continue
         let num = (key / 65536).to_u32()
         let gen = (key % 65536).to_u16()
-        store.objects.insert(key, decrypt_pdf_object(state, num, gen, obj.clone(), 0)?)
+        store.objects.insert(key, decrypt_pdf_object(state, num, gen, obj, 0)?)
     }
 }
 
-fn encryption_test_state(version: i64, length: i64, include_length: bool) -> std.Option<PdfEncryptionState> fails { PdfError } {
+priv fn encryption_test_state(version: i64, length: i64, include_length: bool) -> std.Option<PdfEncryptionState> fails { PdfError } {
     let file_id = [1u8, 2, 3, 4].to_vec()
     let owner = std.slice.to_vec([0u8; 32])
     let file_key = encryption_file_key_r4([], owner, 0 - 4, file_id, 4, 128, true)?
@@ -1058,7 +1068,7 @@ fn encryption_test_state(version: i64, length: i64, include_length: bool) -> std
 
 
 
-fn encryption_owner_hash_r4(
+priv fn encryption_owner_hash_r4(
     owner_password: [u8],
     user_password: [u8],
     revision: i64,
@@ -1087,7 +1097,7 @@ fn encryption_owner_hash_r4(
     result
 }
 
-fn encryption_test_state_credentials(
+priv fn encryption_test_state_credentials(
     owner_password: str,
     user_password: str,
     supplied_password: Option<str>,
@@ -1113,7 +1123,7 @@ fn encryption_test_state_credentials(
 }
 
 
-fn encryption_test_hex(text: str) -> Vec<u8> {
+priv fn encryption_test_hex(text: str) -> Vec<u8> {
     let bytes = std.bytes.of_str(text)
     let out: Vec<u8> = Vec.with_capacity(bytes.len() / 2)
     let i: u64 = 0
@@ -1128,7 +1138,7 @@ fn encryption_test_hex(text: str) -> Vec<u8> {
     out
 }
 
-fn encryption_test_state_r56(revision: i64, supplied_password: Option<str>) -> std.Option<PdfEncryptionState> fails { PdfError } {
+priv fn encryption_test_state_r56(revision: i64, supplied_password: Option<str>) -> std.Option<PdfEncryptionState> fails { PdfError } {
     let owner = if revision == 5 {
         encryption_test_hex("183d5953a45564acf9763b996aecf087d72bb04628bca9c9a6534795472edc34101112131415161718191a1b1c1d1e1f")
     } else {

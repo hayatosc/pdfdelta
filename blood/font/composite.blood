@@ -588,6 +588,7 @@ fn cff_standard_strings() -> Vec<Vec<u8>> {
     out
 }
 
+@derive(Copy)
 struct CffTopDict {
     charset: Option<i64>,
     encoding: Option<i64>,
@@ -1137,7 +1138,7 @@ fn cff_iter_outlines(charstrings: CffCidCharStrings) -> Vec<(u16, Vec<u8>)> {
     out
 }
 
-fn cff_cid_len(charstrings: CffCidCharStrings) -> u64 {
+priv fn cff_cid_len(charstrings: CffCidCharStrings) -> u64 {
     charstrings.cid_to_gid.len()
 }
 
@@ -1192,7 +1193,7 @@ fn composite_widths_overlap(widths: [(u16, f64)], start: u16, end: u16) -> bool 
 
 fn composite_validate_width_overlap(widths: [(u16, f64)], start: u16, end: u16) -> () fails { PdfError } {
     if composite_widths_overlap(widths, start, end) {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "CID font W ranges overlap")
     }
 }
 
@@ -1326,7 +1327,7 @@ fn composite_vertical_load(pdf: ParsedPdfDoc, descendant: PdfDictPairs, limits: 
             _ => fail PdfError.UnresolvedContent,
         }
         if composite_vertical_overlap(parsed, start, end) {
-            fail PdfError.UnresolvedContent
+            fail pdf_error_message(1, "CID font W2 ranges overlap")
         }
         composite_reserve_widths(horizontal_entries + parsed.len(), (end - start).to_u64() + 1, limits.max_cid_width_entries)?
         let next_triple: u64 = 0
@@ -1472,7 +1473,7 @@ fn composite_tables_key(reference: ObjectRef) -> u64 {
 fn composite_load_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: FontDecoderLimits) -> CompositeLoadedEncoding fails { PdfError } {
     let encoding_obj = match dict_get(dictionary, std.bytes.of_str("Encoding")) {
         .Some(obj) => obj,
-        .None => fail PdfError.UnresolvedContent,
+        .None => fail pdf_error_message(1, "Type0 font has no Encoding"),
     }
     let resolved = font_resolve_object(pdf, move encoding_obj.clone(), limits.max_indirections)?
     match resolved {
@@ -1486,7 +1487,8 @@ fn composite_load_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: 
             if name == std.bytes.of_str("UniJIS-UTF16-H") {
                 return CompositeLoadedEncoding { writing_mode: WritingMode.Horizontal, encoding: composite_predefined_load(limits)?, decoded_bytes: 188225 }
             }
-            fail PdfError.UnsupportedContent
+            let encoding_name = std.text.from_utf8_lossy(name)
+            fail pdf_error_message(0, "Type0 encoding /${encoding_name} is not supported")
         },
         PdfObj.Stream(_, _, _) => {
             let reference = resolve_stream_reference(pdf, move encoding_obj, limits.max_indirections)?
@@ -1501,8 +1503,8 @@ fn composite_load_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: 
                 decoded_bytes: bytes.len(),
             }
         },
-        PdfObj.Dictionary(_) => fail PdfError.UnsupportedContent,
-        _ => fail PdfError.UnresolvedContent,
+        PdfObj.Dictionary(_) => fail pdf_error_message(0, "direct custom Type0 encoding CMaps are not supported"),
+        _ => fail pdf_error_message(1, "Type0 Encoding is not a name or CMap"),
     }
 }
 
@@ -1511,7 +1513,7 @@ fn composite_load_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: 
 fn composite_load_descendant(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, max_indirections: u64) -> (PdfDictPairs, Option<ObjectRef>) fails { PdfError } {
     let descendants_obj = match dict_get(dictionary, std.bytes.of_str("DescendantFonts")) {
         .Some(obj) => obj,
-        .None => fail PdfError.UnresolvedContent,
+        .None => fail pdf_error_message(1, "Type0 font has no DescendantFonts"),
     }
     let descendants_resolved = font_resolve_object(pdf, move descendants_obj, max_indirections)?
     let descendants = match descendants_resolved {
@@ -1538,10 +1540,11 @@ fn composite_load_descendant(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, max_in
         .Some(PdfObj.Name(name)) => {
             if name == std.bytes.of_str("CIDFontType0") || name == std.bytes.of_str("CIDFontType2") {
             } else {
-                fail PdfError.UnresolvedContent
+                let subtype_name = std.text.from_utf8_lossy(name)
+                fail pdf_error_message(1, "Type0 descendant subtype /${subtype_name} is invalid")
             }
         },
-        _ => fail PdfError.UnresolvedContent,
+        _ => fail pdf_error_message(1, "Type0 descendant font has no valid Subtype"),
     }
     (descendant_dict, reference)
 }
@@ -1624,7 +1627,7 @@ fn composite_collection_cmap_key(name: HayroCMapName) -> u64 {
     }
 }
 
-fn composite_collection_cmap_name(key: u64) -> Option<HayroCMapName> {
+priv fn composite_collection_cmap_name(key: u64) -> Option<HayroCMapName> {
     match key {
         1 => .Some(HayroCMapName.AdobeJapan1Ucs2),
         2 => .Some(HayroCMapName.AdobeGb1Ucs2),
@@ -1833,12 +1836,12 @@ fn composite_load_optional_metric(pdf: ParsedPdfDoc, descriptor: PdfDictPairs, k
 fn composite_load_metrics(pdf: ParsedPdfDoc, descendant: PdfDictPairs, max_indirections: u64) -> (f64, f64) fails { PdfError } {
     let descriptor_obj = match dict_get(descendant, std.bytes.of_str("FontDescriptor")) {
         .Some(obj) => obj,
-        .None => fail PdfError.UnresolvedContent,
+        .None => fail pdf_error_message(1, "CID font has no FontDescriptor"),
     }
     let descriptor_resolved = font_resolve_object(pdf, move descriptor_obj, max_indirections)?
     let descriptor = match descriptor_resolved {
         PdfObj.Dictionary(d) => d,
-        _ => fail PdfError.UnresolvedContent,
+        _ => fail pdf_error_message(1, "CID FontDescriptor is not a dictionary"),
     }
     let ascent = composite_load_optional_metric(pdf, descriptor, std.bytes.of_str("Ascent"), max_indirections)?
     let descent = composite_load_optional_metric(pdf, descriptor, std.bytes.of_str("Descent"), max_indirections)?
@@ -1853,11 +1856,11 @@ fn composite_load_metrics(pdf: ParsedPdfDoc, descendant: PdfDictPairs, max_indir
     }
     let ascent_value = match ascent {
         .Some(value) => value,
-        .None => fail PdfError.UnresolvedContent,
+        .None => fail pdf_error_message(1, "CID font has no ascent metric"),
     }
     let descent_value = match descent {
         .Some(value) => value,
-        .None => fail PdfError.UnresolvedContent,
+        .None => fail pdf_error_message(1, "CID font has no descent metric"),
     }
     (ascent_value, descent_value)
 }
@@ -2078,7 +2081,7 @@ fn composite_collection_mapping(collection_cmaps: std.Map<u64, HayroCMap>, key: 
 }
 
 /// `CompositeFontDecoder::decode`.
-pub fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } {
+priv fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } ensures { r => r.len() <= input.len() } {
     let tables = composite_width_tables_new()
     match dec.collection_unicode_key {
         .Some(key) => {
@@ -2111,7 +2114,7 @@ pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_o
                 fail PdfError.UnresolvedContent
             }
             if input.len() / width > max_output_glyphs {
-                fail PdfError.LimitGlyphs
+                fail PdfError.LimitDecodedCompositeFontGlyphs { limit: max_output_glyphs }
             }
         },
         .None => {},
@@ -2125,7 +2128,7 @@ pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_o
     let position: u64 = 0
     while position < input.len() {
         if glyphs.len() >= max_output_glyphs {
-            fail PdfError.LimitGlyphs
+            fail PdfError.LimitDecodedCompositeFontGlyphs { limit: max_output_glyphs }
         }
         let (width, glyph_id, notdef) = composite_encoding_next_code(dec.encoding, input[position..input.len()])?
         let source = input[position..position + width]
@@ -2177,10 +2180,10 @@ pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_o
                     .Some(value) => {
                         mapped_text_bytes = value
                     },
-                    .None => fail PdfError.LimitGlyphs,
+                    .None => fail PdfError.LimitDecodedUnicodeTextBytes { limit: max_mapped_text_bytes },
                 }
                 if mapped_text_bytes > max_mapped_text_bytes {
-                    fail PdfError.LimitGlyphs
+                    fail PdfError.LimitDecodedUnicodeTextBytes { limit: max_mapped_text_bytes }
                 }
             },
             _ => {},
@@ -2262,7 +2265,7 @@ pub fn composite_cmap_entry_count(dec: CompositeFontDecoder) -> u64 {
 // tests — ports of composite.rs #[cfg(test)] and cff.rs #[cfg(test)]
 // ---------------------------------------------------------------------------
 
-fn ctest_limits() -> FontDecoderLimits {
+priv fn ctest_limits() -> FontDecoderLimits {
     FontDecoderLimits {
         max_indirections: 4,
         max_simple_width_entries: 256,
@@ -2272,11 +2275,11 @@ fn ctest_limits() -> FontDecoderLimits {
     }
 }
 
-fn ctest_to_unicode() -> Vec<u8> {
+priv fn ctest_to_unicode() -> Vec<u8> {
     std.bytes.of_str("1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <01> <0005> <0041> endbfrange")
 }
 
-fn ctest_pdf() -> ParsedPdfDoc {
+priv fn ctest_pdf() -> ParsedPdfDoc {
     ParsedPdfDoc {
         objects: std.Map.new(),
         trailer: dict_new(),
@@ -2289,16 +2292,16 @@ fn ctest_pdf() -> ParsedPdfDoc {
     }
 }
 
-fn ctest_insert_object(mut pdf: ParsedPdfDoc, num: u32, move obj: PdfObj) {
+priv fn ctest_insert_object(mut pdf: ParsedPdfDoc, num: u32, move obj: PdfObj) {
     pdf.objects.insert(num.to_u64() * 65536, obj)
 }
 
-fn ctest_insert_stream(mut pdf: ParsedPdfDoc, num: u32, move bytes: Vec<u8>) {
+priv fn ctest_insert_stream(mut pdf: ParsedPdfDoc, num: u32, move bytes: Vec<u8>) {
     let len = bytes.len()
     pdf.objects.insert(num.to_u64() * 65536, PdfObj.Stream(dict_new(), bytes, len))
 }
 
-fn ctest_font_dictionary() -> PdfDictPairs {
+priv fn ctest_font_dictionary() -> PdfDictPairs {
     let d = dict_new()
     dict_set(mut d, std.bytes.of_str("Subtype"), PdfObj.Name(std.bytes.of_str("Type0")))
     dict_set(mut d, std.bytes.of_str("Encoding"), PdfObj.Name(std.bytes.of_str("Identity-H")))
@@ -2307,7 +2310,7 @@ fn ctest_font_dictionary() -> PdfDictPairs {
     d
 }
 
-fn ctest_descendant_with_widths(move widths: PdfObj) -> PdfObj {
+priv fn ctest_descendant_with_widths(move widths: PdfObj) -> PdfObj {
     let descriptor = dict_new()
     dict_set(mut descriptor, std.bytes.of_str("Ascent"), PdfObj.Integer(880))
     dict_set(mut descriptor, std.bytes.of_str("Descent"), PdfObj.Integer(0 - 120))
@@ -2319,7 +2322,7 @@ fn ctest_descendant_with_widths(move widths: PdfObj) -> PdfObj {
     PdfObj.Dictionary(d)
 }
 
-fn ctest_mock_with_descendant(move descendant: PdfObj) -> ParsedPdfDoc {
+priv fn ctest_mock_with_descendant(move descendant: PdfObj) -> ParsedPdfDoc {
     let pdf = ctest_pdf()
     let to_unicode = ctest_to_unicode()
     ctest_insert_stream(mut pdf, 1, move to_unicode)
@@ -2327,26 +2330,26 @@ fn ctest_mock_with_descendant(move descendant: PdfObj) -> ParsedPdfDoc {
     pdf
 }
 
-fn ctest_load(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: FontDecoderLimits) -> LoadedCompositeFont fails { PdfError } {
+priv fn ctest_load(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: FontDecoderLimits) -> LoadedCompositeFont fails { PdfError } {
     let tables = composite_width_tables_new()
     composite_load_shared(pdf, dictionary, limits, mut tables)?
 }
 
-fn ctest_expect_mapped(mapping: UnicodeMapping, text: str) {
+priv fn ctest_expect_mapped(mapping: UnicodeMapping, text: str) {
     match mapping {
         UnicodeMapping.Mapped(t) => assert t == text,
         _ => assert false,
     }
 }
 
-fn ctest_expect_unmapped(mapping: UnicodeMapping) {
+priv fn ctest_expect_unmapped(mapping: UnicodeMapping) {
     match mapping {
         UnicodeMapping.Unmapped => {},
         _ => assert false,
     }
 }
 
-fn ctest_unijis_fixture() -> (ParsedPdfDoc, PdfDictPairs, FontDecoderLimits) {
+priv fn ctest_unijis_fixture() -> (ParsedPdfDoc, PdfDictPairs, FontDecoderLimits) {
     let widths = PdfObj.Array([
         PdfObj.Integer(34),
         PdfObj.Array([PdfObj.Integer(510)].to_vec()),
@@ -2431,6 +2434,7 @@ test "composite unijis preserves canonical unicode sequences and notdef evidence
             false
         } catch {
             PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
             e => fail e,
         }
     }
@@ -2438,14 +2442,14 @@ test "composite unijis preserves canonical unicode sequences and notdef evidence
         let _ = composite_decode(loaded.decoder, [0, 65, 0, 66], 1, 100)?
         false
     } catch {
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         e => fail e,
     }
     assert try {
         let _ = composite_decode(loaded.decoder, [130, 166], 1, 6)?
         false
     } catch {
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedUnicodeTextBytes { .. } => true,
         e => fail e,
     }
 }
@@ -2469,6 +2473,7 @@ test "composite unijis explicit tounicode takes priority without filling gaps" {
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         e => fail e,
     }
 }
@@ -2494,7 +2499,7 @@ test "composite unijis charges bundled maps against existing limits" {
     } catch {
         PdfError.LimitTotalDecodedBytes { .. } => true,
         PdfError.LimitCmapEntries { .. } => true,
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         PdfError.LimitCidWidthEntries { .. } => true,
         e => fail e,
     }
@@ -2511,7 +2516,7 @@ test "composite unijis charges bundled maps against existing limits" {
     } catch {
         PdfError.LimitTotalDecodedBytes { .. } => true,
         PdfError.LimitCmapEntries { .. } => true,
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         PdfError.LimitCidWidthEntries { .. } => true,
         e => fail e,
     }
@@ -2528,7 +2533,7 @@ test "composite unijis charges bundled maps against existing limits" {
     } catch {
         PdfError.LimitTotalDecodedBytes { .. } => true,
         PdfError.LimitCmapEntries { .. } => true,
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         PdfError.LimitCidWidthEntries { .. } => true,
         e => fail e,
     }
@@ -2545,7 +2550,7 @@ test "composite unijis charges bundled maps against existing limits" {
     } catch {
         PdfError.LimitTotalDecodedBytes { .. } => true,
         PdfError.LimitCmapEntries { .. } => true,
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         PdfError.LimitCidWidthEntries { .. } => true,
         e => fail e,
     }
@@ -2562,7 +2567,7 @@ test "composite unijis charges bundled maps against existing limits" {
     } catch {
         PdfError.LimitTotalDecodedBytes { .. } => true,
         PdfError.LimitCmapEntries { .. } => true,
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         PdfError.LimitCidWidthEntries { .. } => true,
         e => fail e,
     }
@@ -2602,11 +2607,12 @@ test "composite unijis validates collection and declared supplement" {
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         e => fail e,
     }
 }
 
-fn ctest_replace_cidsysteminfo(mut pdf: ParsedPdfDoc, move key: Vec<u8>, move value: PdfObj) {
+priv fn ctest_replace_cidsysteminfo(mut pdf: ParsedPdfDoc, move key: Vec<u8>, move value: PdfObj) {
     let obj = pdf.objects.get(2 * 65536) ?? PdfObj.Null
     match obj {
         PdfObj.Dictionary(d) => {
@@ -2623,12 +2629,13 @@ fn ctest_replace_cidsysteminfo(mut pdf: ParsedPdfDoc, move key: Vec<u8>, move va
     }
 }
 
-fn ctest_unresolved_or_unsupported(pdf: ParsedPdfDoc, font: PdfDictPairs, limits: FontDecoderLimits) -> bool fails { PdfError } {
+priv fn ctest_unresolved_or_unsupported(pdf: ParsedPdfDoc, font: PdfDictPairs, limits: FontDecoderLimits) -> bool fails { PdfError } {
     try {
         let _ = ctest_load(pdf, font, limits)?
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         PdfError.UnsupportedContent { .. } => true,
         e => fail e,
     }
@@ -2853,13 +2860,14 @@ test "composite rejects odd identity h input and bounds glyphs" {
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         e => fail e,
     }
     assert try {
         let _ = composite_decode(loaded.decoder, [0, 1, 0, 2], 1, 18446744073709551615)?
         false
     } catch {
-        PdfError.LimitGlyphs { .. } => true,
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => true,
         e => fail e,
     }
 }
@@ -2963,7 +2971,7 @@ test "composite decodes identity v per cid vertical metrics" {
     }
 }
 
-fn ctest_vertical_fixture(move metrics: PdfObj) -> (ParsedPdfDoc, PdfDictPairs) {
+priv fn ctest_vertical_fixture(move metrics: PdfObj) -> (ParsedPdfDoc, PdfDictPairs) {
     let PdfObj.Dictionary(descendant) = ctest_descendant_with_widths(PdfObj.Array([])) else { assert false }
     dict_set(mut descendant, std.bytes.of_str("W2"), move metrics)
     let font = ctest_font_dictionary()
@@ -2971,11 +2979,11 @@ fn ctest_vertical_fixture(move metrics: PdfObj) -> (ParsedPdfDoc, PdfDictPairs) 
     (ctest_mock_with_descendant(PdfObj.Dictionary(descendant)), font)
 }
 
-fn ctest_nan() -> f64 {
+priv fn ctest_nan() -> f64 {
     0.0 / 0.0
 }
 
-fn ctest_ints(move values: Vec<i64>) -> PdfObj {
+priv fn ctest_ints(move values: Vec<i64>) -> PdfObj {
     let out: Vec<PdfObj> = []
     for value in values {
         out.push(PdfObj.Integer(value))
@@ -3004,6 +3012,7 @@ test "composite rejects malformed vertical metric tables" {
             false
         } catch {
             PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
             e => fail e,
         }
     }
@@ -3118,6 +3127,7 @@ test "composite rejects unsupported encodings and descendants" {
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         e => fail e,
     }
     let encodings: Vec<PdfObj> = [
@@ -3132,6 +3142,7 @@ test "composite rejects unsupported encodings and descendants" {
             false
         } catch {
             PdfError.UnsupportedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 0,
             e => fail e,
         }
     }
@@ -3142,6 +3153,7 @@ test "composite rejects unsupported encodings and descendants" {
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         e => fail e,
     }
     let descendants_cases: Vec<PdfObj> = [PdfObj.Null, PdfObj.Array([])]
@@ -3153,6 +3165,7 @@ test "composite rejects unsupported encodings and descendants" {
             false
         } catch {
             PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
             e => fail e,
         }
     }
@@ -3165,6 +3178,7 @@ test "composite rejects unsupported encodings and descendants" {
         false
     } catch {
         PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
         e => fail e,
     }
     let harmless_keys = ctest_font_dictionary()
@@ -3223,6 +3237,7 @@ test "composite rejects invalid or overlapping width entries" {
             false
         } catch {
             PdfError.UnresolvedContent { .. } => true,
+            PdfError.Message { kind, .. } => kind == 1,
             e => fail e,
         }
     }
@@ -3249,20 +3264,20 @@ test "composite bounds width entries and indirections" {
         e => fail e,
     }
     // Divergence from Rust: the Blood backend resolve collapses reference
-    // chains and reports ReferenceCycle for a self-referential object, where
-    // Rust's one-level resolution exhausts the font indirection limit.
+    // chains and reports a rich reference-cycle error for a self-referential
+    // object, where Rust's one-level resolution exhausts the font indirection limit.
     let cyclic = ctest_mock_with_descendant(ctest_descendant_with_widths(PdfObj.Reference(3, 0)))
     ctest_insert_object(mut cyclic, 3, PdfObj.Reference(3, 0))
     assert try {
         let _ = ctest_load(cyclic, ctest_font_dictionary(), ctest_limits())?
         false
     } catch {
-        PdfError.ReferenceCycle { .. } => true,
+        PdfError.ResolveObjectReferenceCycle { .. } => true,
         e => fail e,
     }
 }
 
-fn ctest_predefined_fixture(ordering: [u8], with_to_unicode: bool) -> (ParsedPdfDoc, PdfDictPairs) {
+priv fn ctest_predefined_fixture(ordering: [u8], with_to_unicode: bool) -> (ParsedPdfDoc, PdfDictPairs) {
     let PdfObj.Dictionary(descendant) = ctest_descendant_with_widths(PdfObj.Array([])) else { assert false }
     let info = dict_new()
     dict_set(mut info, std.bytes.of_str("Registry"), PdfObj.String(std.bytes.of_str("Adobe")))
@@ -3318,7 +3333,7 @@ test "composite unknown ordering has no predefined identity" {
 // cff.rs test fixtures
 // ---------------------------------------------------------------------------
 
-fn cff_test_build_index(move items: Vec<Vec<u8>>) -> Vec<u8> {
+priv fn cff_test_build_index(move items: Vec<Vec<u8>>) -> Vec<u8> {
     let count = items.len()
     let data: Vec<u8> = []
     let offsets: Vec<u8> = [1]
@@ -3341,11 +3356,11 @@ fn cff_test_build_index(move items: Vec<Vec<u8>>) -> Vec<u8> {
     index
 }
 
-fn cff_test_dict_int(value: u64) -> Vec<u8> {
+priv fn cff_test_dict_int(value: u64) -> Vec<u8> {
     [28, (value / 256).to_u8(), (value % 256).to_u8()]
 }
 
-fn cff_test_fixture_program(include_encoding: bool) -> Vec<u8> {
+priv fn cff_test_fixture_program(include_encoding: bool) -> Vec<u8> {
     let header: Vec<u8> = [1, 0, 4, 4]
     let name_index = cff_test_build_index([std.bytes.of_str("TestFont")])
     let dict_len: u64 = if include_encoding { 12 } else { 8 }
@@ -3400,7 +3415,7 @@ fn cff_test_fixture_program(include_encoding: bool) -> Vec<u8> {
     program
 }
 
-fn cff_test_fixture_cid_program() -> Vec<u8> {
+priv fn cff_test_fixture_cid_program() -> Vec<u8> {
     let header: Vec<u8> = [1, 0, 4, 4]
     let name_index = cff_test_build_index([std.bytes.of_str("TestCidFont")])
     let top_index_len = 2 + 1 + 2 + 13
@@ -3489,7 +3504,7 @@ test "cff a missing encoding operator selects standard encoding" {
     assert encoding.differences.len() == 0
 }
 
-fn cff_test_with_predefined(move program: Vec<u8>, operator: u8, value: u16) -> Vec<u8> {
+priv fn cff_test_with_predefined(move program: Vec<u8>, operator: u8, value: u16) -> Vec<u8> {
     let i: u64 = 0
     while i + 3 < program.len() {
         if program[i] == 28 && program[i + 3] == operator {

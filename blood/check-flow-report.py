@@ -1,0 +1,86 @@
+#!/usr/bin/env python3
+import subprocess
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[1]
+RUST = ROOT / "target" / "debug" / "pdfdelta"
+BLOOD = ROOT / "blood" / "pdfdelta"
+
+
+def write_pdf(path: Path, lines):
+    objects = []
+    parts = []
+    y = 720
+    for text, size, x in lines:
+        escaped = text.replace("\\", "\\\\").replace("(", "\\(").replace(")", "\\)")
+        parts.append(f"BT /F1 {size} Tf {x} {y} Td ({escaped}) Tj ET")
+        y -= 20
+    content = "\n".join(parts).encode()
+    objects.extend([
+        b"<< /Type /Catalog /Pages 2 0 R >>",
+        b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>",
+        b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+        b"<< /Length " + str(len(content)).encode() + b" >>\nstream\n" + content + b"\nendstream",
+    ])
+    out = bytearray(b"%PDF-1.7\n")
+    offsets = {}
+    for number, body in enumerate(objects, 1):
+        offsets[number] = len(out)
+        out += f"{number} 0 obj\n".encode() + body + b"\nendobj\n"
+    xref = len(out)
+    out += f"xref\n0 {len(objects) + 1}\n".encode() + b"0000000000 65535 f \n"
+    for number in range(1, len(objects) + 1):
+        out += f"{offsets[number]:010d} 00000 n \n".encode()
+    out += f"trailer\n<< /Size {len(objects) + 1} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n".encode()
+    path.write_bytes(out)
+
+
+def run(binary, args):
+    result = subprocess.run([str(binary), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    return result.returncode, result.stdout, result.stderr
+
+
+def compare_case(work: Path, name: str, old_lines, new_lines, shift_new=False):
+    old = work / f"{name}-old.pdf"
+    new = work / f"{name}-new.pdf"
+    write_pdf(old, old_lines)
+    write_pdf(new, new_lines)
+    if shift_new:
+        new.write_bytes(new.read_bytes().replace(b"72 720 Td", b"72 700 Td"))
+
+    rust_human = run(RUST, ["flow", old, new])
+    blood_human = run(BLOOD, ["flow", old, new])
+    if rust_human != blood_human:
+        raise AssertionError(f"{name}: human output differs")
+
+    rust_json = work / f"{name}-rust.json"
+    blood_json = work / f"{name}-blood.json"
+    rust_report = run(RUST, ["flow", "--json", rust_json, old, new, "--quiet"])
+    blood_report = run(BLOOD, ["flow", "--json", blood_json, old, new, "--quiet"])
+    if rust_report != blood_report:
+        raise AssertionError(f"{name}: command result differs")
+    if rust_json.read_bytes() != blood_json.read_bytes():
+        raise AssertionError(f"{name}: compact JSON differs")
+    print(f"{name}: ok")
+
+
+def main():
+    with tempfile.TemporaryDirectory(prefix="pdfdelta-flow-report-") as temporary:
+        work = Path(temporary)
+        compare_case(work, "insertion", [("hello world", 12, 72)], [("hello brave world", 12, 72)])
+        compare_case(work, "deletion", [("alpha beta gamma", 12, 72)], [("alpha gamma", 12, 72)])
+        compare_case(work, "replacement", [("alpha beta gamma", 12, 72)], [("alpha delta gamma", 12, 72)])
+        compare_case(
+            work,
+            "move",
+            [("one two", 12, 72), ("three four", 12, 72), ("five six", 12, 72)],
+            [("three four", 12, 72), ("one two", 12, 72), ("five six", 12, 72)],
+        )
+        compare_case(work, "font-size", [("hello world", 12, 72)], [("hello world", 14, 72)])
+        compare_case(work, "position", [("hello world", 12, 72)], [("hello world", 12, 72)], shift_new=True)
+
+
+if __name__ == "__main__":
+    main()

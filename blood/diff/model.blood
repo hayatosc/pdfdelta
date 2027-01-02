@@ -13,14 +13,28 @@ pub struct EvidenceRect {
     y1: f64,
 }
 
+/// Canonical first-source-glyph position evidence of one token.
+@derive(Copy, Eq)
+pub struct TokenPosition {
+    baseline_x: u64,
+    baseline_y: u64,
+    direction_x: u64,
+    direction_y: u64,
+}
+
 /// One word or punctuation token in document reading order.
 pub struct Token {
     text: str,
     page: u32,
     bounds: Option<EvidenceRect>,
     block: u64,
+    uncertain: bool,
     line_break_after: bool,
+    font_size: Option<f64>,
+    raw: Option<str>,
+    position: Option<TokenPosition>,
     page_break_after: bool,
+    normalization: u8,
 }
 
 /// A half-open token range, the port of `Range<usize>`.
@@ -159,8 +173,13 @@ priv fn tok(text: str) -> Token {
         page: 0,
         bounds: .None,
         block: 0,
+        uncertain: false,
         line_break_after: false,
+        font_size: .None,
+        raw: .None,
+        position: .None,
         page_break_after: false,
+        normalization: 0,
     }
 }
 

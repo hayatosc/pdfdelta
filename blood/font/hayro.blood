@@ -184,7 +184,7 @@ pub fn hayro_cmap_name_from_bytes(name: [u8]) -> HayroCMapName {
 }
 
 /// `CMapName::to_bytes`; the custom variant echoes its bytes back.
-pub fn hayro_cmap_name_to_bytes(n: HayroCMapName) -> Vec<u8> {
+priv fn hayro_cmap_name_to_bytes(n: HayroCMapName) -> Vec<u8> {
     match n {
         HayroCMapName.N83pvRksjH => b"83pv-RKSJ-H".to_vec(),
         HayroCMapName.N90msRksjH => b"90ms-RKSJ-H".to_vec(),
@@ -268,7 +268,7 @@ pub fn hayro_cid_family_from_registry_ordering(registry: [u8], ordering: [u8]) -
 }
 
 /// `CidFamily::unicode_cmap`.
-pub fn hayro_cid_family_unicode_cmap(f: HayroCidFamily) -> Option<HayroCMapName> {
+priv fn hayro_cid_family_unicode_cmap(f: HayroCidFamily) -> Option<HayroCMapName> {
     match f {
         HayroCidFamily.AdobeJapan1 => .Some(HayroCMapName.UniJisUtf16H),
         HayroCidFamily.AdobeGB1 => .Some(HayroCMapName.UniGbUtf16H),
@@ -2755,21 +2755,21 @@ fn hayro_bc_parse_bf_segment(
 
 const HAYRO_TEST_PREAMBLE: [u8; 206] = b"/CIDSystemInfo 3 dict dup begin\n  /Registry (Adobe) def\n  /Ordering (Japan1) def\n  /Supplement 0 def\nend def\n/CMapName /Test def\n/WMode 0 def\n2 begincodespacerange\n<00> <FF>\n<0000> <FFFF>\nendcodespacerange\n"
 
-fn hayro_test_parse_with_preamble(body: [u8]) -> HayroCMap {
+priv fn hayro_test_parse_with_preamble(body: [u8]) -> HayroCMap {
     let data: Vec<u8> = []
     data.push_bytes(HAYRO_TEST_PREAMBLE)
     data.push_bytes(body)
     hayro_cmap_parse(data) ?? assert false
 }
 
-fn hayro_test_cid(cmap: HayroCMap, code: u32, byte_len: u8) -> u64 {
+priv fn hayro_test_cid(cmap: HayroCMap, code: u32, byte_len: u8) -> u64 {
     match hayro_lookup_cid_code(cmap, code, byte_len) {
         .Some(v) => v.to_u64() + 1,
         .None => 0,
     }
 }
 
-fn hayro_test_collection_check(cmap: HayroCMap, want_family: u64, want_supplement: i32) {
+priv fn hayro_test_collection_check(cmap: HayroCMap, want_family: u64, want_supplement: i32) {
     match cmap.metadata.character_collection {
         .Some(cc) => {
             let fam = match cc.family {
@@ -3031,7 +3031,7 @@ test "hayro single byte bfrange destination" {
 
 // ── tests ported from hayro-cmap src/lib.rs bcmap_tests ───────────────────
 
-fn hayro_test_parse_embedded(name: HayroCMapName) -> HayroCMap {
+priv fn hayro_test_parse_embedded(name: HayroCMapName) -> HayroCMap {
     let data = hayro_load_embedded(name) ?? assert false
     hayro_cmap_parse(data) ?? assert false
 }

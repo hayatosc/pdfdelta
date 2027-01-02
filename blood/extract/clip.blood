@@ -330,9 +330,9 @@ pub fn curvedpolygonclip_work(clip: CurvedPolygonClip) -> u64 {
 fn clip_point_chord_distance(point: Vec2, from: Vec2, to: Vec2) -> std.Option<f64> {
     let dx = to.x - from.x
     let dy = to.y - from.y
-    let length = std.f64.hypot(dx, dy)
+    let length = pdfdelta.oracle_hypot(dx, dy)
     if !std.f64.is_finite(length) || length <= std.f64.EPSILON {
-        let direct = std.f64.hypot(point.x - from.x, point.y - from.y)
+        let direct = pdfdelta.oracle_hypot(point.x - from.x, point.y - from.y)
         if std.f64.is_finite(direct) {
             return std.Option.Some(direct)
         }
@@ -508,9 +508,9 @@ pub fn polygonclip_work(clip: PolygonClip) -> u64 {
 fn clip_point_on_segment(a: Vec2, b: Vec2, point: Vec2, margin: f64) -> bool {
     let dx = b.x - a.x
     let dy = b.y - a.y
-    let length = std.f64.hypot(dx, dy)
+    let length = pdfdelta.oracle_hypot(dx, dy)
     if !std.f64.is_finite(length) || length <= std.f64.EPSILON {
-        return std.f64.hypot(point.x - a.x, point.y - a.y) <= margin
+        return pdfdelta.oracle_hypot(point.x - a.x, point.y - a.y) <= margin
     }
     let distance = std.f64.abs((point.x - a.x) * dy - (point.y - a.y) * dx) / length
     if !std.f64.is_finite(distance) || distance > margin {
@@ -1594,6 +1594,7 @@ pub fn clipregion_glyph_status(reg: ClipRegion, glyph: Rect) -> ClipGlyphOutcome
 // ================================================================
 
 /// The interpreter's shared extraction-work counter (Rust `&mut usize`).
+@derive(Copy)
 pub struct ClipWork {
     pub used: u64,
 }
@@ -1601,6 +1602,7 @@ pub struct ClipWork {
 /// Internal budget mirroring both convex_witness.rs and witness.rs Budget:
 /// charge adds exactly when the checked total fits the limit, otherwise the
 /// budget is marked exhausted and nothing is charged.
+@derive(Copy)
 pub struct ClipBudget {
     pub used: u64,
     pub limit: u64,
@@ -2016,7 +2018,7 @@ pub fn preparedorthogonal_finish(prepared: PreparedOrthogonal, even_odd: bool) -
 }
 
 /// Test-convenience constructor mirroring the Rust cfg(test) from_segments.
-pub fn orthogonalgrid_from_segments(
+priv fn orthogonalgrid_from_segments(
     segments: [PathSegment],
     even_odd: bool,
 ) -> std.Option<OrthogonalGrid> {
@@ -3871,6 +3873,7 @@ fn matrixbounds_transform(
 }
 
 /// Accumulated paint bounds: a merged hull or unknown.
+@derive(Copy)
 pub struct PaintBounds {
     pub rectangle: std.Option<Rect>,
     pub unknown: bool,
@@ -4132,17 +4135,17 @@ pub fn paint_path_paint_bounds(
 // exercised by split_start_rectangle.rs)
 // ================================================================
 
-fn clip_approximately_equal(left: f64, right: f64) -> bool {
+priv fn clip_approximately_equal(left: f64, right: f64) -> bool {
     let scale = std.f64.max(std.f64.max(std.f64.abs(left), std.f64.abs(right)), 1.0)
     std.f64.abs(left - right) <= 64.0 * std.f64.EPSILON * scale
 }
 
-fn clip_points_approximately_equal(left: Vec2, right: Vec2) -> bool {
+priv fn clip_points_approximately_equal(left: Vec2, right: Vec2) -> bool {
     clip_approximately_equal(left.x, right.x) && clip_approximately_equal(left.y, right.y)
 }
 
 /// (near, exact): exact when equal and finite, otherwise only near.
-fn clip_coordinate_match(left: f64, right: f64) -> (bool, bool) {
+priv fn clip_coordinate_match(left: f64, right: f64) -> (bool, bool) {
     if left == right && std.f64.is_finite(left) {
         (true, true)
     } else {
@@ -4152,7 +4155,7 @@ fn clip_coordinate_match(left: f64, right: f64) -> (bool, bool) {
 
 /// (bit, exact): the corner bit of a point inside a rectangle, or None when
 /// the point matches neither side.
-fn clip_rectangle_corner_bit(point: Vec2, rectangle: Rect) -> std.Option<(u64, bool)> {
+priv fn clip_rectangle_corner_bit(point: Vec2, rectangle: Rect) -> std.Option<(u64, bool)> {
     let x_match_min = clip_coordinate_match(point.x, rectangle.min.x)
     let x: u64 = 0
     let exact_x = false
@@ -4186,7 +4189,7 @@ fn clip_rectangle_corner_bit(point: Vec2, rectangle: Rect) -> std.Option<(u64, b
 
 /// Recognizes a four-edge axis-aligned rectangle and records whether every
 /// edge-endpoint match was exact.
-fn clip_rectangle_from_segments(segments: Vec<PathSegment>) -> std.Option<(Rect, ClipCertainty)> {
+priv fn clip_rectangle_from_segments(segments: Vec<PathSegment>) -> std.Option<(Rect, ClipCertainty)> {
     let exact = true
     for i in 0..4 {
         let near_x = clip_coordinate_match(segments[i].to.x, segments[(i + 1) % 4].from.x)
@@ -4243,7 +4246,7 @@ pub struct PathClipInput {
     pub has_unclosed_prior_subpath: bool,
 }
 
-pub fn pathclipinput_new() -> PathClipInput {
+priv fn pathclipinput_new() -> PathClipInput {
     PathClipInput {
         segments: [],
         current_point: std.Option.None,
@@ -4257,14 +4260,14 @@ pub fn pathclipinput_new() -> PathClipInput {
     }
 }
 
-fn pathclipinput_finish_subpath_certificate(mut input: PathClipInput) {
+priv fn pathclipinput_finish_subpath_certificate(mut input: PathClipInput) {
     input.has_unclosed_prior_subpath = input.has_unclosed_prior_subpath
         || (input.current_subpath_has_segment && !opt_vec2_eq(input.current_point, input.subpath_start))
 }
 
 /// Rust CurrentPath::move_to (line-only projection: subpath starts list and
 /// boundary retention live in the interpreter).
-pub fn pathclipinput_move_to(mut input: PathClipInput, point: Vec2) {
+priv fn pathclipinput_move_to(mut input: PathClipInput, point: Vec2) {
     pathclipinput_finish_subpath_certificate(mut input)
     if input.current_point is std.Option.Some(_) || !input.segments.is_empty() {
         input.clip_rectangle = std.Option.None
@@ -4276,7 +4279,7 @@ pub fn pathclipinput_move_to(mut input: PathClipInput, point: Vec2) {
 
 /// Rust CurrentPath::line_to for line-only paths; false when no current
 /// point exists (Rust raises Error::Unresolved).
-pub fn pathclipinput_line_to(mut input: PathClipInput, point: Vec2) -> bool {
+priv fn pathclipinput_line_to(mut input: PathClipInput, point: Vec2) -> bool {
     if input.current_point is std.Option.None {
         return false
     }
@@ -4292,7 +4295,7 @@ pub fn pathclipinput_line_to(mut input: PathClipInput, point: Vec2) -> bool {
 }
 
 /// Rust CurrentPath::clipping_rectangle.
-pub fn pathclipinput_clipping_rectangle(
+priv fn pathclipinput_clipping_rectangle(
     input: PathClipInput,
 ) -> std.Option<(Rect, ClipCertainty)> {
     if input.clip_rectangle is std.Option.Some(rectangle) {
@@ -4312,7 +4315,7 @@ pub fn pathclipinput_clipping_rectangle(
     }
 }
 
-fn pathclipinput_line_built_clipping_rectangle(
+priv fn pathclipinput_line_built_clipping_rectangle(
     input: PathClipInput,
 ) -> std.Option<(Rect, ClipCertainty)> {
     if input.has_unsupported_segments || input.drawn_subpaths != 1 {
@@ -4339,7 +4342,7 @@ fn pathclipinput_line_built_clipping_rectangle(
 }
 
 /// Rust CurrentPath::clipping_quad.
-pub fn pathclipinput_clipping_quad(input: PathClipInput) -> std.Option<Quad> {
+priv fn pathclipinput_clipping_quad(input: PathClipInput) -> std.Option<Quad> {
     if input.has_unsupported_segments || input.drawn_subpaths != 1 {
         return std.Option.None
     }
@@ -4365,7 +4368,7 @@ pub fn pathclipinput_clipping_quad(input: PathClipInput) -> std.Option<Quad> {
 
 /// Rust CurrentPath::strict_rectangle: four chained closed strictly
 /// axis-aligned segments forming a strictly convex quad.
-pub fn clip_strict_rectangle(segments: [PathSegment]) -> std.Option<Rect> {
+priv fn clip_strict_rectangle(segments: [PathSegment]) -> std.Option<Rect> {
     if segments.len() != 4 {
         return std.Option.None
     }
@@ -4390,7 +4393,7 @@ pub fn clip_strict_rectangle(segments: [PathSegment]) -> std.Option<Rect> {
 }
 
 /// Certifies an implicitly closed rectangle starting inside one edge.
-pub fn pathclipinput_split_start_clipping_rectangle(input: PathClipInput) -> std.Option<Rect> {
+priv fn pathclipinput_split_start_clipping_rectangle(input: PathClipInput) -> std.Option<Rect> {
     if input.has_unsupported_segments || input.drawn_subpaths != 1
         || input.has_unclosed_prior_subpath || input.primitive_certainty != ClipCertainty.Exact
     {
@@ -4428,14 +4431,14 @@ pub fn pathclipinput_split_start_clipping_rectangle(input: PathClipInput) -> std
     ])
 }
 
-fn clip_strictly_between(point: f64, a: f64, b: f64) -> bool {
+priv fn clip_strictly_between(point: f64, a: f64, b: f64) -> bool {
     (a < point && point < b) || (b < point && point < a)
 }
 
 /// Pays for a complete optional certificate or preserves the old refusal.
 /// Failed attempted geometry keeps its charge; unaffordable work is not
 /// started.
-pub fn pathclipinput_prepaid_split_start_rectangle(
+priv fn pathclipinput_prepaid_split_start_rectangle(
     input: PathClipInput,
     mut meter: ClipWork,
     limit: u64,
@@ -4555,15 +4558,15 @@ pub fn pathclipinput_clipping_edge_notch(input: PathClipInput) -> std.Option<Rec
 // Ported Rust #[cfg(test)] tests
 // ================================================================
 
-fn cliptest_point(x: f64, y: f64) -> Vec2 {
+priv fn cliptest_point(x: f64, y: f64) -> Vec2 {
     Vec2 { x, y }
 }
 
-fn cliptest_rect(x: f64, y: f64, xx: f64, yy: f64) -> Rect {
+priv fn cliptest_rect(x: f64, y: f64, xx: f64, yy: f64) -> Rect {
     Rect { min: Vec2 { x, y }, max: Vec2 { x: xx, y: yy } }
 }
 
-fn cliptest_diamond(x: f64) -> Quad {
+priv fn cliptest_diamond(x: f64) -> Quad {
     let std.Option.Some(q) = quad_new([
         cliptest_point(x - 4.0, 0.0),
         cliptest_point(x, -4.0),
@@ -4575,7 +4578,7 @@ fn cliptest_diamond(x: f64) -> Quad {
     q
 }
 
-fn cliptest_l_points() -> Vec<Vec2> {
+priv fn cliptest_l_points() -> Vec<Vec2> {
     [
         cliptest_point(0.0, 0.0),
         cliptest_point(4.0, 0.0),
@@ -4586,7 +4589,7 @@ fn cliptest_l_points() -> Vec<Vec2> {
     ]
 }
 
-fn cliptest_notch_points() -> Vec<Vec2> {
+priv fn cliptest_notch_points() -> Vec<Vec2> {
     [
         cliptest_point(0.0, 0.0),
         cliptest_point(1.0, 0.0),
@@ -4599,28 +4602,28 @@ fn cliptest_notch_points() -> Vec<Vec2> {
     ]
 }
 
-fn cliptest_expect_status(outcome: ClipGlyphOutcome, expected: GlyphPathClipStatus) {
+priv fn cliptest_expect_status(outcome: ClipGlyphOutcome, expected: GlyphPathClipStatus) {
     match outcome {
         ClipGlyphOutcome.OkStatus(s) => assert s == expected,
         _ => assert false,
     }
 }
 
-fn cliptest_expect_error(outcome: ClipGlyphOutcome) {
+priv fn cliptest_expect_error(outcome: ClipGlyphOutcome) {
     match outcome {
         ClipGlyphOutcome.OkStatus(_) => assert false,
         _ => {},
     }
 }
 
-fn cliptest_expect_unresolved(outcome: ClipGlyphOutcome) {
+priv fn cliptest_expect_unresolved(outcome: ClipGlyphOutcome) {
     match outcome {
         ClipGlyphOutcome.UnresolvedReason(_) => {},
         _ => assert false,
     }
 }
 
-fn cliptest_is_unsupported(reg: ClipRegion) -> bool {
+priv fn cliptest_is_unsupported(reg: ClipRegion) -> bool {
     match reg {
         ClipRegion.Unsupported(_) => true,
         ClipRegion.UnsupportedBounded(_, _) => true,
@@ -4628,7 +4631,7 @@ fn cliptest_is_unsupported(reg: ClipRegion) -> bool {
     }
 }
 
-fn cliptest_polygon(points: Vec<(f64, f64)>, even_odd: bool) -> PolygonClip {
+priv fn cliptest_polygon(points: Vec<(f64, f64)>, even_odd: bool) -> PolygonClip {
     let segments: Vec<PathSegment> = []
     let count = points.len()
     for index in 0..count {
@@ -4645,7 +4648,7 @@ fn cliptest_polygon(points: Vec<(f64, f64)>, even_odd: bool) -> PolygonClip {
     clip
 }
 
-fn cliptest_ring(even_odd: bool) -> PolygonClip {
+priv fn cliptest_ring(even_odd: bool) -> PolygonClip {
     let segments: Vec<PathSegment> = []
     let rings: Vec<Vec<(f64, f64)>> = [
         [(0.0, 0.0), (10.0, 0.0), (10.0, 10.0), (0.0, 10.0)],
@@ -4668,7 +4671,7 @@ fn cliptest_ring(even_odd: bool) -> PolygonClip {
     clip
 }
 
-fn cliptest_circle_edges(radius: f64) -> Vec<BoundaryEdge> {
+priv fn cliptest_circle_edges(radius: f64) -> Vec<BoundaryEdge> {
     let k = radius * 0.5522847498307934
     let quads: Vec<Vec<(f64, f64)>> = [
         [(radius, 0.0), (radius, k), (k, radius), (0.0, radius)],
@@ -4687,7 +4690,7 @@ fn cliptest_circle_edges(radius: f64) -> Vec<BoundaryEdge> {
     edges
 }
 
-fn cliptest_curved_circle(radius: f64, even_odd: bool) -> CurvedPolygonClip {
+priv fn cliptest_curved_circle(radius: f64, even_odd: bool) -> CurvedPolygonClip {
     let std.Option.Some(clip) = curvedpolygonclip_new(
         cliptest_circle_edges(radius),
         even_odd,
@@ -5266,7 +5269,7 @@ test "clip unsupported bounds keep intersection and exclude only disjoint glyphs
 // orthogonal.rs tests
 // ----------------------------------------------------------------
 
-fn orthtest_ring(points: Vec<(f64, f64)>) -> Vec<PathSegment> {
+priv fn orthtest_ring(points: Vec<(f64, f64)>) -> Vec<PathSegment> {
     let segments: Vec<PathSegment> = []
     let count = points.len()
     for index in 0..count {
@@ -5280,7 +5283,7 @@ fn orthtest_ring(points: Vec<(f64, f64)>) -> Vec<PathSegment> {
     segments
 }
 
-fn orthtest_square() -> Vec<PathSegment> {
+priv fn orthtest_square() -> Vec<PathSegment> {
     orthtest_ring([(0.0, 0.0), (4.0, 0.0), (4.0, 4.0), (0.0, 4.0)])
 }
 
@@ -5476,7 +5479,7 @@ test "clip orthogonal cells reject invalid edges and bound proof metadata" {
 // witness.rs tests
 // ----------------------------------------------------------------
 
-fn wittest_op(move name: Vec<u8>) -> pdfdelta.Operation {
+priv fn wittest_op(move name: Vec<u8>) -> pdfdelta.Operation {
     pdfdelta.Operation {
         operands: [],
         operator: name,
@@ -5485,7 +5488,7 @@ fn wittest_op(move name: Vec<u8>) -> pdfdelta.Operation {
     }
 }
 
-fn wittest_ops(names: Vec<Vec<u8>>) -> Vec<pdfdelta.Operation> {
+priv fn wittest_ops(names: Vec<Vec<u8>>) -> Vec<pdfdelta.Operation> {
     let ops: Vec<pdfdelta.Operation> = []
     for name in names {
         ops.push(wittest_op(name.clone()))
@@ -5493,7 +5496,7 @@ fn wittest_ops(names: Vec<Vec<u8>>) -> Vec<pdfdelta.Operation> {
     ops
 }
 
-fn wittest_source(bytes: Vec<u8>) -> std.Option<FrozenPath> {
+priv fn wittest_source(bytes: Vec<u8>) -> std.Option<FrozenPath> {
     let cp = pdfdelta.content_parser_new(pdfdelta.content_limits_default(), 1000, 10000)
     let parsed: std.Option<Vec<pdfdelta.Operation>> = try pdfdelta.parse_fragment(mut cp, bytes)
     if parsed is std.Option.None {
@@ -5524,14 +5527,14 @@ fn wittest_source(bytes: Vec<u8>) -> std.Option<FrozenPath> {
     )
 }
 
-fn wittest_ip(x: i64, y: i64) -> IntPair {
+priv fn wittest_ip(x: i64, y: i64) -> IntPair {
     IntPair {
         x: XInt { big: std.bigint.BigInt.from_i64(x) },
         y: XInt { big: std.bigint.BigInt.from_i64(y) },
     }
 }
 
-fn wittest_curve(points: Vec<(i64, i64)>) -> Vec<IntPair> {
+priv fn wittest_curve(points: Vec<(i64, i64)>) -> Vec<IntPair> {
     let curve: Vec<IntPair> = []
     for p in points {
         curve.push(wittest_ip(p.0, p.1))
@@ -5539,7 +5542,7 @@ fn wittest_curve(points: Vec<(i64, i64)>) -> Vec<IntPair> {
     curve
 }
 
-fn wittest_expect_bool_opt(actual: std.Option<bool>, expected: std.Option<bool>) {
+priv fn wittest_expect_bool_opt(actual: std.Option<bool>, expected: std.Option<bool>) {
     match expected {
         std.Option.Some(want) => match actual {
             std.Option.Some(got) => assert got == want,
@@ -5869,14 +5872,14 @@ struct ConvexOracleCase {
     tag: str,
 }
 
-fn convextest_cases() -> Vec<ConvexOracleCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn convextest_cases() -> Vec<ConvexOracleCase> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let text = std.sys.Fs.read_text(
         "../crates/pdfdelta-core/src/source/content_stream/clipping/convex_witness/oracle.json",
     )?
     std.json.decode(text)?
 }
 
-fn convextest_geometry(case: ConvexOracleCase) -> (Rect, ClipRegion) {
+priv fn convextest_geometry(case: ConvexOracleCase) -> (Rect, ClipRegion) {
     let glyph = Rect {
         min: Vec2 {
             x: std.f64.from_bits(case.glyph_bits[0]),
@@ -5901,7 +5904,7 @@ fn convextest_geometry(case: ConvexOracleCase) -> (Rect, ClipRegion) {
     (glyph, reg)
 }
 
-fn convextest_ddpm() -> (Rect, ConvexClip) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+priv fn convextest_ddpm() -> (Rect, ConvexClip) needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, std.json.Bad } {
     let corpus = convextest_cases()?
     let case = corpus[0].clone()
     let (glyph, reg) = convextest_geometry(case)
@@ -5912,7 +5915,7 @@ fn convextest_ddpm() -> (Rect, ConvexClip) needs { std.sys.Fs } fails { std.sys.
     }
 }
 
-fn cliptest_status_name(status: GlyphPathClipStatus) -> str {
+priv fn cliptest_status_name(status: GlyphPathClipStatus) -> str {
     match status {
         GlyphPathClipStatus.Unclipped => "Unclipped",
         GlyphPathClipStatus.Inside => "Inside",
@@ -6110,7 +6113,7 @@ struct SplitOracle {
     truth_bits: str,
 }
 
-fn splittest_fixture() -> Vec<Vec2> {
+priv fn splittest_fixture() -> Vec<Vec2> {
     [
         cliptest_point(0.0, 3.0),
         cliptest_point(0.0, 0.0),
@@ -6120,7 +6123,7 @@ fn splittest_fixture() -> Vec<Vec2> {
     ]
 }
 
-fn splittest_path(points: Vec<Vec2>) -> PathClipInput {
+priv fn splittest_path(points: Vec<Vec2>) -> PathClipInput {
     let input = pathclipinput_new()
     pathclipinput_move_to(mut input, points[0])
     for i in 1..points.len() {
@@ -6390,7 +6393,7 @@ test "clip split start rectangle prepaid work never publishes partial certificat
     assert meter3.used == 18446744073709551615
 }
 
-fn paintinterval_mul_reference(a: PaintInterval, b: PaintInterval) -> PaintInterval {
+priv fn paintinterval_mul_reference(a: PaintInterval, b: PaintInterval) -> PaintInterval {
     if !paintinterval_finite(a) || !paintinterval_finite(b) {
         return paintinterval_unknown()
     }

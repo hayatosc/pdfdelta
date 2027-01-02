@@ -15,6 +15,7 @@ pub const MAX_PAGES: u64 = 100000
 const MAX_RECONSTRUCTED_OBJECTS: u64 = 1000000
 const MAX_TRAILER_CANDIDATES: u64 = 16
 
+@derive(Copy)
 pub struct ParseLimits {
     pub max_input_bytes: u64,
     pub max_objects: u64,
@@ -51,6 +52,7 @@ struct ObjStore {
     objects: std.Map<u64, PdfObj>,
     budget_error: std.Option<PdfError>,
     budget_remaining_objects: u64,
+    dropped_objstreams: Vec<(u32, u16, PdfDictPairs, Vec<u8>)>,
 }
 
 fn obj_key(num: u32, gen: u16) -> u64 {
@@ -92,13 +94,11 @@ fn search_substring_rev(data: [u8], needle: [u8], start_pos: u64) -> std.Option<
     let pos = hi + 1
     while pos > start_pos {
         pos -= 1
-        let match_all = true
-        for i in 0..needle.len() {
+        let match_all = for i in 0..needle.len() {
             if data[pos + i] != needle[i] {
-                match_all = false
-                break
+                break false
             }
-        }
+        } else { true }
         if match_all {
             return .Some(pos)
         }
@@ -410,7 +410,7 @@ fn loader_get_object(
                     let container_obj = loader_get_object(data, ctx, container, 0, mut already_seen)?
                     match container_obj {
                         PdfObj.Stream(dict, content, _start) => {
-                            let decoded = decode_stream_bytes(dict.clone(), content.clone(), ctx.max_decoded_stream_bytes)?
+                            let decoded = decode_stream_bytes(dict, content, ctx.max_decoded_stream_bytes)?
                             let members = parse_object_stream_members(dict, decoded)?
                             let want = obj_key(num, 0)
                             let found: std.Option<PdfObj> = .None
@@ -464,8 +464,13 @@ fn finish_stream(
     let length_value = dict_get(dict, [76, 101, 110, 103, 116, 104])
     match length_value {
         .Some(v) => {
-            match resolve_length_value(data, ctx, v, mut already_seen)? {
-                .Some(length) => {
+            let resolved_length: std.Option<std.Option<i64>> = try {
+                .Some(resolve_length_value(data, ctx, v, mut already_seen)?)
+            } catch {
+                _ => .None,
+            }
+            match resolved_length {
+                .Some(.Some(length)) => {
                     if length < 0 {
                         fail PdfError.StreamLength
                     }
@@ -486,9 +491,7 @@ fn finish_stream(
                     return recover_stream(mut c, dict, recover_stream_length, recovery_end, content_start)
                         ?? fail PdfError.StreamLength
                 },
-                .None => {
-                    PdfObj.Stream(dict, [], content_start)
-                },
+                _ => PdfObj.Stream(dict, [], content_start),
             }
         },
         .None => PdfObj.Stream(dict, [], content_start),
@@ -589,13 +592,7 @@ fn parse_object_stream_members(
         fail PdfError.InvalidObjectStream
     }
     let index_end = first.to_u64()
-    let utf8_ok = try {
-        std.bytes.to_str(content[0..index_end])?
-        true
-    } catch {
-        std.Malformed => false,
-    }
-    if !utf8_ok {
+    if !std.bytes.is_valid_utf8(content[0..index_end]) {
         fail PdfError.InvalidObjectStream
     }
     // lopdf reads /N with `?` before parsing members: a missing or
@@ -673,7 +670,7 @@ fn split_ascii_whitespace(range: [u8]) -> Vec<Vec<u8>> {
 
 /// Parses the xref section and trailer at `offset`, either classic or as a
 /// cross-reference stream indirect object.
-fn xref_and_trailer_at(data: [u8], offset: u64) -> std.Option<(Xref, PdfDictPairs)> {
+fn xref_and_trailer_at(data: [u8], offset: u64) -> (Xref, PdfDictPairs) fails { PdfError } {
     let c = cursor_at(data, offset)
     let classic: std.Option<(Xref, PdfDictPairs)> = try {
         let xref = parse_xref_table(mut c)?
@@ -691,7 +688,7 @@ fn xref_and_trailer_at(data: [u8], offset: u64) -> std.Option<(Xref, PdfDictPair
         _ => .None,
     }
     if classic.is_some() {
-        return classic
+        return classic ?? fail PdfError.InvalidXref
     }
     let empty_ctx = ParseCtx { xref: xref_new(0), xref_start: 0, normal_offsets: [], max_decoded_stream_bytes: MAX_DECODED_STREAM_BYTES, max_total_object_stream_bytes: MAX_TOTAL_OBJECT_STREAM_BYTES }
     let end = data.len()
@@ -702,7 +699,7 @@ fn xref_and_trailer_at(data: [u8], offset: u64) -> std.Option<(Xref, PdfDictPair
     } catch {
         _ => .None,
     }
-    let obj = parsed ?? return .None
+    let obj = parsed ?? fail PdfError.Syntax
     match obj {
         PdfObj.Stream(dict, content, _start) => {
             let decoded: std.Option<Vec<u8>> = try {
@@ -710,13 +707,13 @@ fn xref_and_trailer_at(data: [u8], offset: u64) -> std.Option<(Xref, PdfDictPair
             } catch {
                 _ => .None,
             }
-            let body = decoded ?? return .None
+            let body = decoded ?? fail PdfError.Syntax
             let xref_opt: std.Option<Xref> = try { .Some(decode_xref_stream(dict, body)?) } catch { _ => .None }
-            let xref = xref_opt ?? return .None
+            let xref = xref_opt ?? fail PdfError.InvalidXref
             let trailer = dict_remove_keys(dict)
-            .Some((xref, trailer))
+            (xref, trailer)
         },
-        _ => .None,
+        _ => fail PdfError.InvalidXref,
     }
 }
 
@@ -744,7 +741,7 @@ fn resolve_xref_and_trailer(data: [u8]) -> (Xref, PdfDictPairs, u64) fails { Pdf
         fail PdfError.XrefStart
     }
     let xref_start = correct_xref_offset(data, xref_start_raw)
-    let first = xref_and_trailer_at(data, xref_start) ?? fail PdfError.InvalidXref
+    let first = xref_and_trailer_at(data, xref_start)?
     let xref = first.0
     let trailer = first.1
     let seen: std.Set<u64> = std.Set.new()
@@ -760,7 +757,7 @@ fn resolve_xref_and_trailer(data: [u8]) -> (Xref, PdfDictPairs, u64) fails { Pdf
         }
         seen.insert(key)
         let corrected = correct_xref_offset(data, key)
-        let prev_section = xref_and_trailer_at(data, corrected) ?? fail PdfError.InvalidXref
+        let prev_section = xref_and_trailer_at(data, corrected)?
         xref_merge(mut xref, prev_section.0)
         let xrefs_stm = dict_remove_key_ret(mut trailer, [88, 82, 101, 102, 83, 116, 109])
         match xrefs_stm {
@@ -769,7 +766,7 @@ fn resolve_xref_and_trailer(data: [u8]) -> (Xref, PdfDictPairs, u64) fails { Pdf
                     fail PdfError.XrefStreamStart
                 }
                 let corrected2 = correct_xref_offset(data, v.to_u64())
-                let stm_section = xref_and_trailer_at(data, corrected2) ?? fail PdfError.InvalidXref
+                let stm_section = xref_and_trailer_at(data, corrected2)?
                 xref_merge(mut xref, stm_section.0)
             },
             .Some(_) => {},
@@ -1048,22 +1045,23 @@ fn validate_object_stream_index(
     content: [u8],
     count: u64,
     max_decoded_stream_bytes: u64,
-) -> (Vec<u32>, u64) fails { PdfError } {
+) -> (Vec<u32>, u64) fails { PdfError } ensures { r => r.0.len() == count && r.1 <= max_decoded_stream_bytes } {
     let decoded = decode_validated_stream_bytes(dict, content, max_decoded_stream_bytes)?
     let first = match dict_get(dict, [70, 105, 114, 115, 116]) {
         .Some(PdfObj.Integer(v)) => v,
-        _ => fail PdfError.InvalidObjectStream,
+        .None => fail pdf_error_message(2, "validating object stream First: missing required dictionary key \"First\""),
+        .Some(_) => fail pdf_error_message(2, "validating object stream First: object has wrong type; expected type Integer"),
     }
     if first < 0 {
-        fail PdfError.InvalidObjectStream
+        fail pdf_error_message(2, "validating object stream: First is negative or too large")
     }
     if first.to_u64() > decoded.len() {
-        fail PdfError.InvalidObjectStream
+        fail pdf_error_message(2, "validating object stream: First is out of bounds")
     }
     let index_end = first.to_u64()
     for i in 0..index_end {
         if decoded[i] > 127 {
-            fail PdfError.InvalidObjectStream
+            fail pdf_error_message(2, "validating object stream: index is not ASCII")
         }
     }
     let stripped: Vec<u8> = []
@@ -1100,14 +1098,14 @@ fn validate_object_stream_index(
             continue
         }
         if seen.contains(num) {
-            fail PdfError.InvalidObjectStream
+            fail pdf_error_message(2, "validating object stream: repeated embedded object number")
         }
         seen.insert(num)
         embedded.push(num.to_u32())
         resolved_pairs += 1
     }
     if resolved_pairs != count {
-        fail PdfError.InvalidObjectStream
+        fail pdf_error_message(2, "validating object stream: N declares ${count} entries but the index resolves ${resolved_pairs}")
     }
     (embedded, decoded.len())
 }
@@ -1145,12 +1143,12 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore, expand_object_st
                 }
                 let drop_container = match got.2.clone() {
                     PdfObj.Stream(dict, content, start) => {
-                        let is_objstm = dict_type_is(dict.clone(), [79, 98, 106, 83, 116, 109])
+                        let is_objstm = dict_type_is(dict, [79, 98, 106, 83, 116, 109])
                         if is_objstm && expand_object_streams {
                             let remaining_total = ctx.max_total_object_stream_bytes - objstm_decoded_total
                             let decode_cap = std.num.min(ctx.max_decoded_stream_bytes, remaining_total)
                             let decoded: std.Option<Vec<u8>> = try {
-                                .Some(decode_stream_bytes(dict.clone(), content.clone(), decode_cap)?)
+                                .Some(decode_stream_bytes(dict, content, decode_cap)?)
                             } catch {
                                 _ => .None,
                             }
@@ -1163,7 +1161,7 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore, expand_object_st
                                     }
                                     let members_opt: std.Option<Vec<(u32, PdfObj)>> = if within_total_budget {
                                         try {
-                                            .Some(parse_object_stream_members(dict.clone(), body)?)
+                                            .Some(parse_object_stream_members(dict, body)?)
                                         } catch {
                                             _ => .None,
                                         }
@@ -1172,22 +1170,37 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore, expand_object_st
                                     }
                                     match members_opt {
                                         .Some(list) => {
-                                            for member in list {
-                                                let owner = compressed_containers.get(member.0.to_u64()) ?? 4294967295
-                                                let owned = owner == 4294967295 || owner == got.0
-                                                if !owned {
-                                                    continue
-                                                }
-                                                if budget_charge(mut store) {
-                                                    objstm_members.push(member.clone())
-                                                }
+                                            let declared_count = match dict_get(dict, [78]) {
+                                                .Some(PdfObj.Integer(v)) => v,
+                                                _ => 0,
                                             }
-                                            false
+                                            if list.is_empty() && declared_count > 0 {
+                                                store.dropped_objstreams.push((got.0, got.1, dict.clone(), std.slice.to_vec(content)))
+                                                false
+                                            } else {
+                                                for member in list {
+                                                    let owner = compressed_containers.get(member.0.to_u64()) ?? 4294967295
+                                                    let owned = owner == 4294967295 || owner == got.0
+                                                    if !owned {
+                                                        continue
+                                                    }
+                                                    if budget_charge(mut store) {
+                                                        objstm_members.push(member.clone())
+                                                    }
+                                                }
+                                                false
+                                            }
                                         },
-                                        .None => true,
+                                        .None => {
+                                            store.dropped_objstreams.push((got.0, got.1, dict.clone(), std.slice.to_vec(content)))
+                                            true
+                                        },
                                     }
                                 },
-                                .None => true,
+                                .None => {
+                                    store.dropped_objstreams.push((got.0, got.1, dict.clone(), std.slice.to_vec(content)))
+                                    true
+                                },
                             }
                         } else {
                             if content.is_empty() {
@@ -1215,7 +1228,7 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore, expand_object_st
         }
     }
     for ds in deferred_streams {
-        reread_stream_content(data, mut store, ds.0, ds.1)?
+        reread_stream_content(data, mut store, ds.0, ds.1)
     }
 }
 
@@ -1246,7 +1259,7 @@ fn expand_encrypted_object_streams(ctx: ParseCtx, mut store: ObjStore) fails { P
                                 let remaining_total = ctx.max_total_object_stream_bytes - objstm_decoded_total
                                 let decode_cap = std.num.min(ctx.max_decoded_stream_bytes, remaining_total)
                                 let decoded: std.Option<Vec<u8>> = try {
-                                    .Some(decode_stream_bytes(dict.clone(), content.clone(), decode_cap)?)
+                                    .Some(decode_stream_bytes(dict, content, decode_cap)?)
                                 } catch {
                                     _ => .None,
                                 }
@@ -1256,7 +1269,7 @@ fn expand_encrypted_object_streams(ctx: ParseCtx, mut store: ObjStore) fails { P
                                         if next_total <= ctx.max_total_object_stream_bytes {
                                             objstm_decoded_total = next_total
                                             let parsed: std.Option<Vec<(u32, PdfObj)>> = try {
-                                                .Some(parse_object_stream_members(dict.clone(), body)?)
+                                                .Some(parse_object_stream_members(dict, body)?)
                                             } catch {
                                                 _ => .None,
                                             }
@@ -1297,7 +1310,7 @@ fn expand_encrypted_object_streams(ctx: ParseCtx, mut store: ObjStore) fails { P
 
 /// pdfdelta/lopdf zero-length-stream reread: resolve `/Length` through the
 /// loaded object map, accepting integral reals, then capture the payload.
-fn reread_stream_content(data: [u8], mut store: ObjStore, num: u32, gen: u16) fails { PdfError } {
+fn reread_stream_content(data: [u8], mut store: ObjStore, num: u32, gen: u16) {
     let key = obj_key(num, gen)
     let obj: PdfObj = store.objects.get(key) ?? return
     match obj {
@@ -1359,15 +1372,20 @@ pub fn load_document_with_limits_password(data: [u8], limits: ParseLimits, passw
     let header_pos = find_substring_fwd(data, [37, 80, 68, 70, 45], 0) ?? fail PdfError.InvalidHeader
     let tv = data[header_pos..data.len()]
     let version_token = parse_header(tv)?
+    let primary_xref_error: std.Option<PdfError> = .None
     let resolved: std.Option<(Xref, PdfDictPairs, u64)> = try {
         .Some(resolve_xref_and_trailer(tv)?)
     } catch {
-        _ => .None,
+        e => {
+            primary_xref_error = .Some(e)
+            .None
+        },
     }
     let (xref, trailer, xref_start) = match resolved {
         .Some(triple) => triple,
         .None => {
-            let reconstructed = reconstruct_xref_and_trailer(tv) ?? fail PdfError.InvalidXref
+            let original_error = primary_xref_error ?? PdfError.InvalidXref
+            let reconstructed = reconstruct_xref_and_trailer(tv) ?? fail original_error
             (reconstructed.0, reconstructed.1, 0u64)
         },
     }
@@ -1375,6 +1393,9 @@ pub fn load_document_with_limits_password(data: [u8], limits: ParseLimits, passw
         fail PdfError.LimitObjects
     }
     let encrypted = dict_has_key(trailer, [69, 110, 99, 114, 121, 112, 116])
+    if encrypted && xref.invalid_entry_type {
+        fail PdfError.MissingXrefEntry
+    }
     let offsets: Vec<u64> = []
     for i in 0..xref_len(xref) {
         match xref.entries[i] {
@@ -1394,15 +1415,51 @@ pub fn load_document_with_limits_password(data: [u8], limits: ParseLimits, passw
         objects: std.Map.new(),
         budget_error: .None,
         budget_remaining_objects: limits.max_objects,
+        dropped_objstreams: [],
     }
     load_objects(tv, ctx, mut store, !encrypted)?
     if encrypted {
-        let encryption_opt = build_encryption_state(store.objects, trailer, password)?
-        let encryption = encryption_opt ?? fail PdfError.UnsupportedEncryption
-        decrypt_loaded_objects(mut store, encryption)?
-        expand_encrypted_object_streams(ctx, mut store)?
-        store.objects.remove(obj_key(encryption.encrypt_object_num, encryption.encrypt_object_gen))
-        let _encrypt_removed = dict_remove_key_ret(mut trailer, [69, 110, 99, 114, 121, 112, 116])
+        let encryption_result = try {
+            build_encryption_state(store.objects, trailer, password)?
+        }
+        match encryption_result {
+            .Ok(encryption_opt) => {
+                let encryption = encryption_opt ?? fail PdfError.UnsupportedEncryption
+                decrypt_loaded_objects(mut store, encryption)?
+                expand_encrypted_object_streams(ctx, mut store)?
+                store.objects.remove(obj_key(encryption.encrypt_object_num, encryption.encrypt_object_gen))
+                let _encrypt_removed = dict_remove_key_ret(mut trailer, [69, 110, 99, 114, 121, 112, 116])
+            },
+            .Err(PdfError.UnsupportedEncryption) => {
+                if password.is_some() {
+                    fail PdfError.UnsupportedEncryption
+                }
+                let encrypt_object: std.Option<(u64, PdfObj)> = match dict_get(trailer, [69, 110, 99, 114, 121, 112, 116]) {
+                    .Some(PdfObj.Reference(num, gen)) => {
+                        let key = obj_key(num, gen)
+                        let existing: std.Option<PdfObj> = try {
+                            .Some(store.objects.get(key)?)
+                        } catch {
+                            std.NotFound => .None,
+                        }
+                        match existing {
+                            .Some(obj) => .Some((key, obj.clone())),
+                            .None => .None,
+                        }
+                    },
+                    _ => .None,
+                }
+                store.objects = std.Map.new()
+                match encrypt_object {
+                    .Some(pair) => {
+                        store.objects.insert(pair.0, pair.1)
+                    },
+                    .None => {},
+                }
+                store.dropped_objstreams = []
+            },
+            .Err(e) => fail e,
+        }
     }
     if store.objects.len() > limits.max_objects {
         fail PdfError.LimitObjects
@@ -1425,6 +1482,7 @@ pub fn load_document_with_limits_password(data: [u8], limits: ParseLimits, passw
         version_major: version.0,
         version_minor: version.1,
         version_raw: version_token,
+        dropped_objstreams: store.dropped_objstreams,
     }
 }
 
@@ -1465,9 +1523,10 @@ pub struct LoadedPdf {
     /// Raw `%PDF-` version token bytes exactly as lopdf stores them
     /// (unvalidated digit/dot run; e.g. "1." or "" stay as-is).
     version_raw: Vec<u8>,
+    dropped_objstreams: Vec<(u32, u16, PdfDictPairs, Vec<u8>)>,
 }
 
-pub fn load_document_with_limits(data: [u8], limits: ParseLimits) -> LoadedPdf fails { PdfError } {
+priv fn load_document_with_limits(data: [u8], limits: ParseLimits) -> LoadedPdf fails { PdfError } {
     load_document_with_limits_password(data, limits, .None)?
 }
 
@@ -1475,7 +1534,7 @@ pub fn load_document_with_password(data: [u8], move password: str) -> LoadedPdf 
     load_document_with_limits_password(data, parse_limits_default(), .Some(password))?
 }
 
-pub fn load_document(data: [u8]) -> LoadedPdf fails { PdfError } {
+priv fn load_document(data: [u8]) -> LoadedPdf fails { PdfError } {
     load_document_with_limits(data, parse_limits_default())?
 }
 
@@ -1489,24 +1548,46 @@ pub fn strict_validate_loaded(doc: LoadedPdf, move limits: ParseLimits) fails { 
     let remaining_objects = limits.max_objects
     let remaining_decoded = limits.max_total_object_stream_bytes
     let reserved: std.Map<u64, u64> = std.Map.new()
+    for dropped in doc.dropped_objstreams {
+        let count = match dict_get(dropped.2, [78]) {
+            .Some(PdfObj.Integer(v)) => v,
+            .None => fail pdf_error_message(2, "validating object stream N: missing required dictionary key \"N\""),
+            .Some(_) => fail pdf_error_message(2, "validating object stream N: object has wrong type; expected type Integer"),
+        }
+        if count < 0 {
+            fail pdf_error_message(2, "validating object stream: N is negative or too large")
+        }
+        let validated = validate_object_stream_index(dropped.2, dropped.3, count.to_u64(), limits.max_decoded_stream_bytes) catch {
+            PdfError.UnsupportedStreamDecode => fail pdf_error_message(1, "validating object stream: decompression algorithms"),
+            PdfError.FlateStageEmpty { stage } => fail PdfError.FlateStreamMalformed { object_number: dropped.0, generation: dropped.1, stage: stage, detail: 0 },
+            PdfError.FlateStageBadHeader { stage } => fail PdfError.FlateStreamMalformed { object_number: dropped.0, generation: dropped.1, stage: stage, detail: 1 },
+            PdfError.FlateStageTruncated { stage } => fail PdfError.FlateStreamMalformed { object_number: dropped.0, generation: dropped.1, stage: stage, detail: 2 },
+            PdfError.FlateStageMalformed { stage } => fail PdfError.FlateStreamMalformed { object_number: dropped.0, generation: dropped.1, stage: stage, detail: 3 },
+            e => fail e,
+        }
+        if validated.1 > remaining_decoded {
+            fail PdfError.LimitDecodedObjectStreamBytes
+        }
+    }
     for i in 0..xref_len(doc.xref) {
         let id = doc.xref.ids[i]
         match doc.xref.entries[i] {
             XrefEntry.Normal(_, generation) => {
                 let obj = doc.objects.get(obj_key(id, generation)) ?? continue
                 let is_objstm = match obj.clone() {
-                    PdfObj.Stream(dict, _, _) => dict_type_is(dict.clone(), [79, 98, 106, 83, 116, 109]),
+                    PdfObj.Stream(dict, _, _) => dict_type_is(dict, [79, 98, 106, 83, 116, 109]),
                     _ => false,
                 }
                 if is_objstm {
                     match obj {
                         PdfObj.Stream(dict, content, _) => {
-                            let count = match dict_get(dict.clone(), [78]) {
+                            let count = match dict_get(dict, [78]) {
                                 .Some(PdfObj.Integer(v)) => v,
-                                _ => fail PdfError.InvalidObjectStream,
+                                .None => fail pdf_error_message(2, "validating object stream N: missing required dictionary key \"N\""),
+                                .Some(_) => fail pdf_error_message(2, "validating object stream N: object has wrong type; expected type Integer"),
                             }
                             if count < 0 {
-                                fail PdfError.InvalidObjectStream
+                                fail pdf_error_message(2, "validating object stream: N is negative or too large")
                             }
                             let count64 = count.to_u64()
                             if count64 == 18446744073709551615 {
@@ -1516,7 +1597,13 @@ pub fn strict_validate_loaded(doc: LoadedPdf, move limits: ParseLimits) fails { 
                             if required > remaining_objects {
                                 fail PdfError.LimitObjects
                             }
-                            let validated = validate_object_stream_index(dict.clone(), content.clone(), count64, limits.max_decoded_stream_bytes)?
+                            let validated = validate_object_stream_index(dict, content, count64, limits.max_decoded_stream_bytes) catch {
+                                PdfError.FlateStageEmpty { stage } => fail PdfError.FlateStreamMalformed { object_number: id, generation: generation, stage: stage, detail: 0 },
+                                PdfError.FlateStageBadHeader { stage } => fail PdfError.FlateStreamMalformed { object_number: id, generation: generation, stage: stage, detail: 1 },
+                                PdfError.FlateStageTruncated { stage } => fail PdfError.FlateStreamMalformed { object_number: id, generation: generation, stage: stage, detail: 2 },
+                                PdfError.FlateStageMalformed { stage } => fail PdfError.FlateStreamMalformed { object_number: id, generation: generation, stage: stage, detail: 3 },
+                                e => fail e,
+                            }
                             if validated.1 > remaining_decoded {
                                 fail PdfError.LimitDecodedObjectStreamBytes
                             }
@@ -1582,7 +1669,7 @@ test "compressed object stream length reference decodes container" {
     }
 }
 
-fn prop_build_pdf(bodies: [Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
+priv fn prop_build_pdf(bodies: [Vec<u8>]) -> (Vec<u8>, Vec<u64>) {
     let doc: Vec<u8> = b"%PDF-1.4\n".to_vec()
     let offsets: Vec<u64> = []
     let i: u64 = 0
@@ -1715,6 +1802,8 @@ test "props mutated minimal pdfs fail without trapping" (seed: u64) {
         b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
     ]
     let base = prop_build_pdf(bodies).0
+    let success_count: u64 = 0
+    let failure_count: u64 = 0
     for iter in 0..80 {
         let mutated = base.clone()
         let index = prop_rng_below(mut rng, mutated.len())
@@ -1725,11 +1814,17 @@ test "props mutated minimal pdfs fail without trapping" (seed: u64) {
         } catch {
             _ => .None,
         }
-        let _kept = result
+        if result is .Some(loaded) {
+            assert xref_shape_valid(loaded.xref)
+            success_count += 1
+        } else {
+            failure_count += 1
+        }
     }
+    assert success_count + failure_count == 80
 }
 
-fn lp_load(data: Vec<u8>) -> Option<LoadedPdf> {
+priv fn lp_load(data: Vec<u8>) -> Option<LoadedPdf> {
     try {
         .Some(load_document(data)?)
     } catch {
@@ -1745,13 +1840,14 @@ test "lopdf headers accept binary bytes and CR LF variants" {
         (b"%PDF-1.7\r\n%\xe2\xe3\xcf\xd3\r\n".to_vec(), b"1.7".to_vec()),
         (b"%PDF-2.0\n%\xe2\xe3\xcf\xd3\n".to_vec(), b"2.0".to_vec()),
     ]
+    assert inputs.len() == 5
     for input in inputs {
         let got = try { parse_header(input.0)? } catch { _ => [] }
         lp_assert_bytes(got, input.1)
     }
 }
 
-fn lp_two_page_tree_pdf() -> Vec<u8> {
+priv fn lp_two_page_tree_pdf() -> Vec<u8> {
     let bodies: Vec<Vec<u8>> = [
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [] /Count 0 >>".to_vec(),
@@ -1772,7 +1868,7 @@ test "lopdf reader rejects a short document" {
     assert lp_load(b"%PDF-1.5\n%%EOF\n".to_vec()).is_none()
 }
 
-fn lp_replace_startxref(mut doc: Vec<u8>, value: u64) {
+priv fn lp_replace_startxref(mut doc: Vec<u8>, value: u64) {
     let marker = b"startxref\n"
     let pos: u64 = 0
     let i: u64 = 0
@@ -1819,7 +1915,7 @@ test "lopdf reader recovers when startxref points after xref keyword" {
     assert loaded.objects.len() == 2
 }
 
-fn lp_add_object(mut doc: Vec<u8>, number: u64, body: [u8]) -> u64 {
+priv fn lp_add_object(mut doc: Vec<u8>, number: u64, body: [u8]) -> u64 {
     let offset = doc.len()
     doc.push_bytes(prop_u64_bytes(number))
     doc.push_bytes(b" 0 obj\n")
@@ -1846,7 +1942,9 @@ test "lopdf reader resolves stream length written as real" {
     doc.push_bytes(prop_u64_bytes(xref_pos))
     doc.push_bytes(b"\n%%EOF\n")
     let loaded = lp_load(doc) ?? assert false
-    match loaded.objects.get(4 * 65536) ?? PdfObj.Null {
+    let stream_obj = loaded.objects.get(4 * 65536) ?? PdfObj.Null
+    assert stream_obj is PdfObj.Stream(_, _, _)
+    match stream_obj {
         PdfObj.Stream(_, content, _) => lp_assert_bytes(content, stream_body),
         _ => assert false,
     }

@@ -185,6 +185,7 @@ pub struct GlyphDisplacement {
     pub page_transform: [f64; 6],
 }
 
+@derive(Copy)
 pub struct MarkedContent {
     pub page: u32,
     pub form: Option<ObjectRef>,
@@ -231,6 +232,7 @@ pub enum IssueKind {
 }
 
 /// Issue scopes mirroring ExtractionScope.
+@derive(Copy)
 pub enum IssueScope {
     Document,
     Page(u32),

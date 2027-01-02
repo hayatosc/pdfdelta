@@ -44,7 +44,7 @@ pub fn fontdecodercache_load(mut cache: FontDecoderCache, pdf: ParsedPdfDoc, mov
     match resolved {
         PdfObj.Dictionary(dictionary) => {
             if subtype_is_type0(dictionary) {
-                let loaded = composite_load_shared(pdf, dictionary.clone(), limits, mut cache.widths)?
+                let loaded = composite_load_shared(pdf, dictionary, limits, mut cache.widths)?
                 let external_base_font: Option<Vec<u8>> = if loaded.identity_source is .None && loaded.external_identity_allowed {
                     let bf: Option<PdfObj> = dict_get(dictionary, [66u8, 97, 115, 101, 70, 111, 110, 116].to_vec())
                     match bf {

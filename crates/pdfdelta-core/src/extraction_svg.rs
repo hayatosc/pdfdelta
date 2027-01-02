@@ -6,7 +6,7 @@ use std::{
 use crate::{
     Error, Result,
     extraction_conformance::{PrimitiveExtractionSnapshot, SnapshotGlyph, SnapshotMismatch},
-    model::{DecodedText, PageId},
+    model::{DecodedText, PageId, deterministic_hypot},
 };
 
 use crate::overlay_svg::{hex_preview, xml_escape};
@@ -501,7 +501,7 @@ fn validate_snapshot(side: &str, snapshot: &PrimitiveExtractionSnapshot) -> Resu
         }
         let width = glyph.bbox.max.x - glyph.bbox.min.x;
         let height = glyph.bbox.max.y - glyph.bbox.min.y;
-        let direction_length = glyph.direction.x.hypot(glyph.direction.y);
+        let direction_length = deterministic_hypot(glyph.direction.x, glyph.direction.y);
         if !width.is_finite() || !height.is_finite() {
             return Err(glyph_error("has non-finite bbox dimensions".to_owned()));
         }
@@ -553,7 +553,7 @@ fn baseline_endpoint(glyph: &SnapshotGlyph) -> (f64, f64) {
     let width = glyph.bbox.max.x - glyph.bbox.min.x;
     let height = glyph.bbox.max.y - glyph.bbox.min.y;
     let length = width.max(height).max(MIN_BASELINE_LENGTH);
-    let direction_length = glyph.direction.x.hypot(glyph.direction.y);
+    let direction_length = deterministic_hypot(glyph.direction.x, glyph.direction.y);
     (
         glyph.baseline.x + glyph.direction.x / direction_length * length,
         glyph.baseline.y + glyph.direction.y / direction_length * length,

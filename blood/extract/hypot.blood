@@ -1,28 +1,16 @@
-// Portions of this file are derived from glibc
-// sysdeps/ieee754/dbl-64/e_hypot.c.
-// Copyright (C) 2021-2027 Free Software Foundation, Inc.
-// SPDX-License-Identifier: LGPL-2.1-or-later
-//
-// Modified for Blood on 2027-01-01. This file is distributed in the hope that
-// it will be useful, but WITHOUT ANY WARRANTY; without even the implied
-// warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+// Deterministic Euclidean length using the corrected-fused MyHypot4
+// algorithm published by Carlos F. Borges in "An Improved Algorithm for
+// hypot(a,b)" (https://arxiv.org/abs/1904.09481). Power-of-two scaling keeps
+// intermediate squares inside the finite normal range.
 
 namespace pdfdelta
 
 fn hypot_kernel(ax: f64, ay: f64) -> f64 {
-    let h0 = std.f64.sqrt(ax * ax + ay * ay)
-    let t1: f64 = 0.0
-    let t2: f64 = 0.0
-    if h0 <= 2.0 * ay {
-        let delta = h0 - ay
-        t1 = ax * (2.0 * delta - ax)
-        t2 = (delta - 2.0 * (ax - ay)) * delta
-    } else {
-        let delta = h0 - ax
-        t1 = 2.0 * delta * (ax - 2.0 * ay)
-        t2 = (4.0 * delta - ay) * ay + delta * delta
-    }
-    h0 - (t1 + t2) / (2.0 * h0)
+    let h = std.f64.sqrt(std.f64.fma(ax, ax, ay * ay))
+    let h_sq = h * h
+    let ax_sq = ax * ax
+    let correction = std.f64.fma(0.0 - ay, ay, h_sq - ax_sq) + std.f64.fma(h, h, 0.0 - h_sq) - std.f64.fma(ax, ax, 0.0 - ax_sq)
+    h - correction / (2.0 * h)
 }
 
 pub fn oracle_hypot(x: f64, y: f64) -> f64 {
@@ -57,7 +45,8 @@ pub fn oracle_hypot(x: f64, y: f64) -> f64 {
 }
 
 test "oracle hypot matches correction rounding" {
-    assert std.f64.to_bits(oracle_hypot(2.9997, 9.0)) == 0x4022f935bd07b0edu64
+    assert std.f64.to_bits(oracle_hypot(2.9997, 9.0)) == 0x4022f935bd07b0ecu64
+    assert std.f64.to_bits(oracle_hypot(9.0, 9.87654321098765)) == 0x402ab96714bc7a62u64
 }
 
 test "oracle hypot handles zero infinity and tiny operands" {

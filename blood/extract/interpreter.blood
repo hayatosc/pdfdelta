@@ -10,9 +10,9 @@
 //! PdfError.UnsupportedContent, `Error::Unresolved(_)` to
 //! PdfError.UnresolvedContent, `Error::LimitExceeded` to the closest Limit*
 //! variant and `Error::InvalidConfiguration` to InvalidConfiguration. Error
-//! message text is not replicated (deliberately relaxed); control flow and
-//! error kinds are exact. Because PdfError carries no message, extraction
-//! issues created from errors use the Rust fallback descriptions.
+//! message text is replicated where oracle comparisons exercise it; control
+//! flow and error kinds are exact. Payloadless errors use the Rust fallback
+//! descriptions when converted to extraction issues.
 
 namespace pdfdelta
 
@@ -608,7 +608,7 @@ pub fn currentpath_strict_rectangle(segments: Vec<PathSegment>) -> Option<Rect> 
         segments[1].to,
         segments[2].to,
     ]
-    let _quad = quad_new(points.clone()) ?? return .None
+    let _quad = quad_new(points) ?? return .None
     .Some(bounding_rect4(points))
 }
 
@@ -1060,7 +1060,7 @@ fn glyph_crop_status(glyph: Rect, crop: Rect) -> GlyphCropStatus {
 }
 
 fn normalized_vector(x: f64, y: f64) -> Vec2 fails { PdfError } {
-    let length = oracle_hypot(x, y)
+    let length = pdfdelta.oracle_hypot(x, y)
     if !std.f64.is_finite(length) || length <= F64_EPSILON {
         fail PdfError.UnresolvedContent
     }
@@ -1550,15 +1550,37 @@ fn extraction_issue_new(kind: IssueKind, move scope: IssueScope, move descriptio
     }
 }
 
-/// Non-blank passthrough used by from_error (messages are dropped in this
-/// port since PdfError carries none; the fallback descriptions are used).
+/// Non-blank passthrough used by from_error; payloadless errors use the
+/// Rust fallback descriptions.
 fn extraction_issue_from_error(move scope: IssueScope, error: PdfError) -> ExtractionIssue fails { PdfError } {
     match error {
         PdfError.UnsupportedContent => {
             extraction_issue_new(IssueKind.Unsupported, move scope, "unsupported extraction feature")?
         },
+        PdfError.UnsupportedStreamDecode => {
+            extraction_issue_new(IssueKind.Unsupported, move scope, "decoding stream: decompression algorithms")?
+        },
         PdfError.UnresolvedContent => {
             extraction_issue_new(IssueKind.Unresolved, move scope, "unresolved extraction content")?
+        },
+        PdfError.UnsupportedEncryption => {
+            extraction_issue_new(IssueKind.Unsupported, move scope, "PDF password is missing, invalid, or unsupported")?
+        },
+        PdfError.Message { kind, len, bytes } => {
+            if kind >= 2 {
+                fail PdfError.Message { kind: kind, len: len, bytes: bytes }
+            }
+            let issue_kind = if kind == 0 { IssueKind.Unsupported } else { IssueKind.Unresolved }
+            extraction_issue_new(issue_kind, move scope, pdf_error_message_text(len, bytes))?
+        },
+        PdfError.FlateStreamMalformed { object_number, generation, stage, detail } => {
+            let detail_text = match detail {
+                0 => "encoded payload is empty",
+                1 => "invalid zlib header",
+                2 => "stream ends before the zlib trailer",
+                _ => "deflate decompression error",
+            }
+            extraction_issue_new(IssueKind.Unresolved, move scope, "PDF stream ${object_number} ${generation} R: FlateDecode stage ${stage} is malformed: ${detail_text}")?
         },
         _ => fail error,
     }
@@ -1674,7 +1696,7 @@ pub const EXTERNAL_FONT_MAX_IDENTITY_BYTES: u64 = 4096
 /// ExternalFontIdentities::insert — validation in the exact Rust order
 /// (base font, identity, duplicate, count), then tagged SHA-256 insertion.
 /// `identities` stays sorted by base_font bytes (BTreeMap semantics).
-fn external_font_identities_insert(mut identities: Vec<(Vec<u8>, Vec<u8>)>, base_font: [u8], identity: [u8]) fails { PdfError } {
+pub fn external_font_identities_insert(mut identities: Vec<(Vec<u8>, Vec<u8>)>, base_font: [u8], identity: [u8]) fails { PdfError } {
     if base_font.len() == 0 || base_font.len() > EXTERNAL_FONT_MAX_BASE_FONT_BYTES {
         fail PdfError.InvalidConfiguration
     }
@@ -1742,7 +1764,7 @@ fn sort_identity_pairs(mut v: Vec<(Vec<u8>, Vec<u8>)>) {
 }
 
 /// ExternalFontIdentities::insert_hash — same validation order.
-fn external_font_identities_insert_hash(mut identities: Vec<(Vec<u8>, Vec<u8>)>, base_font: [u8], move identity: Vec<u8>) fails { PdfError } {
+priv fn external_font_identities_insert_hash(mut identities: Vec<(Vec<u8>, Vec<u8>)>, base_font: [u8], move identity: Vec<u8>) fails { PdfError } {
     if base_font.len() == 0 || base_font.len() > EXTERNAL_FONT_MAX_BASE_FONT_BYTES {
         fail PdfError.InvalidConfiguration
     }
@@ -2443,7 +2465,12 @@ fn extraction_apply_operation(
         if size == 0.0 {
             fail PdfError.UnresolvedContent
         }
-        let font = scoped_map_get(resources.fonts, name) ?? fail PdfError.UnresolvedContent
+        let font_entry = scoped_map_get(resources.fonts, name)
+        if font_entry.is_none() {
+            let resource_name = std.text.from_utf8_lossy(name)
+            fail pdf_error_message(1, "content operator Tf at index ${operation.index}: font resource /${resource_name} is not defined")
+        }
+        let font = font_entry ?? fail PdfError.UnresolvedContent
         let key = BoundFontKey.Resource(resources.fonts.scope_id, name.clone())
         let bound = extraction_bind_font(mut ext, key, font)?
         state.graphics.font = .Some(bound)
@@ -2563,7 +2590,9 @@ fn extraction_apply_operation(
             .Some(failure) => {
                 let is_soft = match failure.error {
                     PdfError.UnsupportedContent => true,
+                    PdfError.UnsupportedStreamDecode => true,
                     PdfError.UnresolvedContent => true,
+                    PdfError.FlateStreamMalformed { .. } => true,
                     _ => false,
                 }
                 if !is_soft {
@@ -2622,7 +2651,7 @@ fn extraction_apply_operation(
     if op_eq(operator, "EX") {
         no_operands(operation)?
         if state.compatibility_depth == 0 {
-            fail PdfError.UnresolvedContent
+            fail pdf_error_message(1, "content operator EX at index ${operation.index}: compatibility-section underflow")
         }
         state.compatibility_depth = state.compatibility_depth - 1
         return
@@ -2630,7 +2659,8 @@ fn extraction_apply_operation(
     if is_ignored_operator(operator) || state.compatibility_depth > 0 {
         return
     }
-    fail PdfError.UnsupportedContent
+    let unknown_operator = std.text.from_utf8_lossy(operator)
+    fail pdf_error_message(0, "content operator ${unknown_operator} at index ${operation.index}")
 }
 
 // ---------------------------------------------------------------------------
@@ -3243,7 +3273,7 @@ fn extraction_emit_vector_line(
 ) fails { PdfError } {
     let delta_x = segment.to.x - segment.from.x
     let delta_y = segment.to.y - segment.from.y
-    if std.f64.hypot(delta_x, delta_y) <= F64_EPSILON {
+    if pdfdelta.oracle_hypot(delta_x, delta_y) <= F64_EPSILON {
         return
     }
     if ext.vector_lines.len() >= ext.limits.max_vector_lines {
@@ -3575,7 +3605,7 @@ fn extraction_emit_glyph(
     let direction_vec = matrix_transform_vector(text_rendering, direction_x, direction_y)?
     let direction = normalized_vector(direction_vec.0, direction_vec.1)?
     let font_vec = matrix_transform_vector(text_rendering, 0.0, 1.0)?
-    let effective_font_size = oracle_hypot(font_vec.0, font_vec.1)
+    let effective_font_size = pdfdelta.oracle_hypot(font_vec.0, font_vec.1)
     if !std.f64.is_finite(effective_font_size) || effective_font_size <= F64_EPSILON {
         fail PdfError.UnresolvedContent
     }
@@ -4466,8 +4496,8 @@ fn extraction_summarize_content_object(mut ext: Extraction, object: PdfObj, dept
             let node = extraction_load_content_reference(mut ext, ObjectRef { object_number: num, generation: gen }, depth, mut active)?
             cachedcontentnode_summary(node)
         },
-        PdfObj.Stream(_, _, _) => fail PdfError.UnsupportedContent,
-        _ => fail PdfError.UnresolvedContent,
+        PdfObj.Stream(_, _, _) => fail pdf_error_message(0, "direct page content streams cannot retain object provenance"),
+        _ => fail pdf_error_message(1, "page Contents is not a stream or stream array"),
     }
 }
 
@@ -4508,7 +4538,7 @@ fn extraction_load_content_reference(mut ext: Extraction, reference: ObjectRef, 
         }
     }
     if active.contains(terminal_key) {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "cyclic page Contents reference ${terminal.object_number} ${terminal.generation}")
     }
     active.push(terminal_key)
     // The closure: any error must still remove the active mark.
@@ -4539,7 +4569,7 @@ fn extraction_load_content_reference(mut ext: Extraction, reference: ObjectRef, 
                     nesting_depth: nesting_depth,
                 })
             },
-            _ => fail PdfError.UnresolvedContent,
+            _ => fail pdf_error_message(1, "page Contents is not a stream or stream array"),
         }
         extraction_ensure_content_stream_count(ext, result[0].stream_count, ext.limits.max_stream_invocations)?
         extraction_ensure_content_nesting_depth(ext, depth, result[0].nesting_depth)?
@@ -4577,8 +4607,8 @@ fn extraction_materialize_content_object(ext: Extraction, object: PdfObj, mut st
             let node = ext.content_stream_cache.get(key) ?? fail PdfError.UnresolvedContent
             extraction_materialize_content_node(ext, node, mut streams, materialization_limit)?
         },
-        PdfObj.Stream(_, _, _) => fail PdfError.UnsupportedContent,
-        _ => fail PdfError.UnresolvedContent,
+        PdfObj.Stream(_, _, _) => fail pdf_error_message(0, "direct page content streams cannot retain object provenance"),
+        _ => fail pdf_error_message(1, "page Contents is not a stream or stream array"),
     }
 }
 
@@ -4697,7 +4727,7 @@ fn extraction_indirect_resources(mut ext: Extraction, reference: ObjectRef) -> R
     let resolved = backend_resolve(ext.pdf, terminal)?
     let dictionary = match resolved.clone() {
         PdfObj.Dictionary(d) => d,
-        _ => fail PdfError.UnresolvedContent,
+        _ => fail pdf_error_message(1, "Resources does not resolve to a dictionary"),
     }
     let resources = extraction_resources_from_dictionary(mut ext, dictionary)?
     let _ = ext.resource_cache.insert(terminal_key, resources.clone())
@@ -4774,7 +4804,7 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
         },
     }
     if bounds_value.len() == 0 {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "page has no CropBox or MediaBox")
     }
     let numbers = extraction_rectangle_value(ext, bounds_value[0].clone())?
     let x0 = numbers[0]
@@ -4788,7 +4818,7 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
     let width = max_x - min_x
     let height = max_y - min_y
     if !std.f64.is_finite(width) || !std.f64.is_finite(height) || width <= 0.0 || height <= 0.0 {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "page box must have finite positive dimensions")
     }
     let rotation: i64 = 0
     match dict_get(dictionary, std.bytes.of_str("Rotate")) {
@@ -4799,7 +4829,7 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
     let rem = rotation % 360
     let normalized = if rem < 0 { rem + 360 } else { rem }
     if normalized % 90 != 0 {
-        fail PdfError.UnsupportedContent
+        fail pdf_error_message(0, "page rotation ${rotation} is not a multiple of 90 degrees")
     }
     let crop = matrix_translation(neg_f64(min_x), neg_f64(min_y))?
     let rotation_matrix = matrix_identity()
@@ -4812,7 +4842,7 @@ fn extraction_page_geometry(ext: Extraction, dictionary: PdfDictPairs) -> PageGe
     } else if normalized == 270 {
         rotation_matrix = matrix_new(0.0, 1.0, 0.0 - 1.0, 0.0, height, 0.0)?
     } else {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "normalized page rotation is outside the supported set")
     }
     let transform = matrix_concatenate(rotation_matrix, crop)?
     let canonical_width = width
@@ -5077,13 +5107,13 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
     extraction_finish_marked_content(mut ext, state)
 
     if state.in_text {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "page ${page.object_number} has an unterminated text object")
     }
     if state.graphics_stack.len() != 0 {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "page ${page.object_number} has an unbalanced graphics-state stack")
     }
     if state.compatibility_depth != 0 {
-        fail PdfError.UnresolvedContent
+        fail pdf_error_message(1, "page ${page.object_number} has an unterminated compatibility section")
     }
     if ext.page_has_unexamined_image {
         let any_visible = false
@@ -5099,7 +5129,7 @@ fn extraction_extract_page(mut ext: Extraction, page: ObjectRef, page_id: u32) f
             if ext.glyphs.len() != glyph_start {
                 scope = IssueScope.PageGlyphGap(page_id, glyph_start, .None)
             }
-            let issue = extraction_issue_from_error(scope, PdfError.UnresolvedContent)?
+            let issue = extraction_issue_from_error(scope, pdf_error_message(1, "page has a potentially visible image and no comparison-visible native glyphs; image text presence is unexamined"))?
             ext.issues.push(issue)
         }
     }
@@ -5279,7 +5309,7 @@ pub fn extraction_page_bounds(move pdf: ParsedPdfDoc, move limits: ExtractionLim
 
 const TEST_F64_EPSILON: f64 = 0.0000000000000002220446049250313080847263336181640625
 
-fn test_geometry() -> PageGeometry {
+priv fn test_geometry() -> PageGeometry {
     PageGeometry {
         transform: matrix_identity(),
         crop_bounds: Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 500.0, y: 500.0 } },
@@ -5287,7 +5317,7 @@ fn test_geometry() -> PageGeometry {
     }
 }
 
-fn v2(x: f64, y: f64) -> Vec2 {
+priv fn v2(x: f64, y: f64) -> Vec2 {
     Vec2 { x: x, y: y }
 }
 
@@ -5719,11 +5749,11 @@ test "separated_cutout_path_rejects_open_skewed_extra_and_curved_components" {
     assert currentpath_clipping_separated_cutout(path).is_none()
 }
 
-fn test_corners(y: f64) -> Vec<Vec2> {
+priv fn test_corners(y: f64) -> Vec<Vec2> {
     [v2(0.0, y), v2(10.0, y), v2(10.0, y + 2.0), v2(0.0, y + 2.0)]
 }
 
-fn test_pair(second: Vec<Vec2>) -> CurrentPath {
+priv fn test_pair(second: Vec<Vec2>) -> CurrentPath {
     let path = currentpath_default()
     currentpath_append_rectangle(mut path, test_corners(0.0), .None, ClipCertainty.Unproven)
     currentpath_append_rectangle(mut path, second, .None, ClipCertainty.Unproven)
@@ -5751,11 +5781,11 @@ test "rectangle_pair_proof_rejects_touching_skewed_open_and_extra_paths" {
 
 // --- Ported DAG tests (fixtures over the shared ParsedPdfDoc) ------------
 
-fn mock_stream_object() -> PdfObj {
+priv fn mock_stream_object() -> PdfObj {
     PdfObj.Stream(dict_new(), [], 0)
 }
 
-fn mock_pdf_from_objects(move objects: std.Map<u64, PdfObj>) -> ParsedPdfDoc {
+priv fn mock_pdf_from_objects(move objects: std.Map<u64, PdfObj>) -> ParsedPdfDoc {
     ParsedPdfDoc {
         objects: objects,
         trailer: dict_new(),
@@ -5768,15 +5798,15 @@ fn mock_pdf_from_objects(move objects: std.Map<u64, PdfObj>) -> ParsedPdfDoc {
     }
 }
 
-fn mock_ref(num: u32) -> PdfObj {
+priv fn mock_ref(num: u32) -> PdfObj {
     PdfObj.Reference(num, 0)
 }
 
-fn txt_mock_insert(mut objects: std.Map<u64, PdfObj>, num: u32, move obj: PdfObj) {
+priv fn txt_mock_insert(mut objects: std.Map<u64, PdfObj>, num: u32, move obj: PdfObj) {
     let _ = objects.insert(num.to_u64() * 65536, move obj)
 }
 
-fn mock_pdf_alternating() -> ParsedPdfDoc {
+priv fn mock_pdf_alternating() -> ParsedPdfDoc {
     let objects: std.Map<u64, PdfObj> = std.Map.new()
     txt_mock_insert(mut objects, 100, mock_stream_object())
     txt_mock_insert(mut objects, 101, PdfObj.Array([mock_ref(100)]))
@@ -5809,7 +5839,7 @@ test "counts_alternating_content_references_and_arrays" {
     assert streams[0].generation == 0
 }
 
-fn mock_pdf_depth_fixture() -> ParsedPdfDoc {
+priv fn mock_pdf_depth_fixture() -> ParsedPdfDoc {
     let objects: std.Map<u64, PdfObj> = std.Map.new()
     txt_mock_insert(mut objects, 105, PdfObj.Null)
     txt_mock_insert(mut objects, 106, PdfObj.Array([]))
@@ -5883,7 +5913,10 @@ test "does_not_cache_cyclic_content_nodes" {
     match res {
         .Err(e) => {
             match e {
-                PdfError.UnresolvedContent => {},
+                PdfError.Message { kind, len, bytes } => {
+                    assert kind == 1
+                    assert pdf_error_message_text(len, bytes) == "cyclic page Contents reference 120 0"
+                },
                 _ => assert false,
             }
         },

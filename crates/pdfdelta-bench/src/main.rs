@@ -85,6 +85,8 @@ enum Command {
     FlowTsvDump {
         /// PDF input.
         input: PathBuf,
+        /// Optional PDF password.
+        password: Option<String>,
     },
     /// Diff two token-stream TSV dumps and print the canonical script encoding.
     FlowTsvDiff {
@@ -100,6 +102,8 @@ enum Command {
     FlowObjDump {
         /// PDF input.
         input: PathBuf,
+        /// Optional PDF password.
+        password: Option<String>,
     },
     /// Dump the extracted glyph inventory of one PDF in the TSV oracle format.
     ///
@@ -108,6 +112,8 @@ enum Command {
     FlowGlyphDump {
         /// PDF input.
         input: PathBuf,
+        /// Optional PDF password.
+        password: Option<String>,
     },
     /// Audit an exported agent review bundle and measure what it costs to read.
     ///
@@ -558,25 +564,28 @@ fn main() -> ExitCode {
             }
             Ok(0)
         })(),
-        Some(Command::FlowTsvDump { input }) => (|| {
+        Some(Command::FlowTsvDump { input, password }) => (|| {
             let dump =
-                pdfdelta_bench::flow_tsv::dump_tokens(&input).map_err(|error| error.to_string())?;
+                pdfdelta_bench::flow_tsv::dump_tokens_with_password(&input, password.as_deref())
+                    .map_err(|error| error.to_string())?;
             stdout
                 .write_all(dump.as_bytes())
                 .map_err(|error| format!("cannot write token dump: {error}"))?;
             Ok(0)
         })(),
-        Some(Command::FlowObjDump { input }) => (|| {
-            let dump = pdfdelta_bench::obj_dump::dump_objects(&input)
-                .map_err(|error| error.to_string())?;
+        Some(Command::FlowObjDump { input, password }) => (|| {
+            let dump =
+                pdfdelta_bench::obj_dump::dump_objects_with_password(&input, password.as_deref())
+                    .map_err(|error| error.to_string())?;
             stdout
                 .write_all(dump.as_bytes())
                 .map_err(|error| format!("cannot write object dump: {error}"))?;
             Ok(0)
         })(),
-        Some(Command::FlowGlyphDump { input }) => (|| {
+        Some(Command::FlowGlyphDump { input, password }) => (|| {
             let dump =
-                pdfdelta_bench::flow_tsv::dump_glyphs(&input).map_err(|error| error.to_string())?;
+                pdfdelta_bench::flow_tsv::dump_glyphs_with_password(&input, password.as_deref())
+                    .map_err(|error| error.to_string())?;
             stdout
                 .write_all(dump.as_bytes())
                 .map_err(|error| format!("cannot write glyph dump: {error}"))?;

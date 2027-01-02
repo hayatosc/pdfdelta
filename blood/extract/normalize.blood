@@ -5141,12 +5141,120 @@ fn norm_normalize_blocks_impl(
     normalized_blocks
 }
 
+fn norm_normalize_blocks_impl_parallel(
+    document: GlyphDocument,
+    lines: [NormLineInput],
+    blocks: [NormBlockInput],
+    retain_comparison_evidence: bool,
+) -> Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> needs { std.tasks.Tasks } fails { PdfError } {
+    let glyphs = norm_index_glyphs(document)?
+    let line_index = norm_line_index_new(lines)?
+    let block_ids: std.Set<u64> = std.Set.new()
+    let assigned_lines = match norm_line_index_dense_len(line_index) {
+        .Some(len) => {
+            let v: Vec<bool> = []
+            for _i in 0..len {
+                v.push(false)
+            }
+            NormSeen.Dense(v)
+        },
+        .None => NormSeen.Hashed(std.Set.new()),
+    }
+    let assigned_glyphs = match norm_glyph_index_dense_len(glyphs) {
+        .Some(len) => {
+            let v: Vec<bool> = []
+            for _i in 0..len {
+                v.push(false)
+            }
+            NormSeen.Dense(v)
+        },
+        .None => NormSeen.Hashed(std.Set.new()),
+    }
+
+    let normalized_blocks: Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> = []
+    let raw_chunk: Vec<(u64, NormBlockRole, NormRawBlock, Vec<u32>)> = []
+    let build_error = for block in blocks {
+        if !block_ids.insert(block.id) {
+            fail PdfError.UnresolvedContent
+        }
+        if block.lines.len() == 0 {
+            fail PdfError.UnresolvedContent
+        }
+        let built: Option<NormRawBlock> = try {
+            Option.Some(norm_build_raw_block(document, block, lines, line_index, glyphs, mut assigned_lines, mut assigned_glyphs)?)
+        } catch {
+            PdfError.UnresolvedContent => Option.None,
+            e => fail e,
+        }
+        match built {
+            .Some(raw) => {
+                let pages = norm_block_pages(block, lines, line_index)
+                raw_chunk.push((block.id, block.role, raw, pages))
+                if raw_chunk.len() == 64 {
+                    let chunk = std.mem.take(mut raw_chunk)
+                    let normalized_results = std.tasks.par_map_dynamic(chunk.view_of(), 1) { item: (u64, NormBlockRole, NormRawBlock, Vec<u32>) =>
+                        try { norm_normalize_block(item.0, item.1, item.2.clone(), item.3.clone(), document, glyphs, retain_comparison_evidence)? }
+                    }
+                    for result in move normalized_results {
+                        normalized_blocks.push(result?)
+                    }
+                }
+            },
+            .None => break true,
+        }
+    } else {
+        false
+    }
+    if raw_chunk.len() > 0 {
+        let chunk = std.mem.take(mut raw_chunk)
+        let normalized_results = std.tasks.par_map_dynamic(chunk.view_of(), 1) { item: (u64, NormBlockRole, NormRawBlock, Vec<u32>) =>
+            try { norm_normalize_block(item.0, item.1, item.2.clone(), item.3.clone(), document, glyphs, retain_comparison_evidence)? }
+        }
+        for result in move normalized_results {
+            normalized_blocks.push(result?)
+        }
+    }
+    if build_error {
+        fail PdfError.UnresolvedContent
+    }
+    if norm_seen_len(assigned_lines) != norm_line_index_len(line_index) {
+        fail PdfError.UnresolvedContent
+    }
+    if norm_seen_len(assigned_glyphs) != norm_glyph_index_len(glyphs) {
+        fail PdfError.UnresolvedContent
+    }
+    normalized_blocks
+}
+
+pub fn normalize_blocks_for_diff_parallel(
+    document: GlyphDocument,
+    lines: [NormLineInput],
+    blocks: [NormBlockInput],
+) -> Vec<ComparableBlock> needs { std.tasks.Tasks } fails { PdfError } {
+    let impls = norm_normalize_blocks_impl_parallel(document, lines, blocks, false)?
+    let out: Vec<ComparableBlock> = []
+    for item_view in impls {
+        let (text, evidence) = item_view.clone()
+        let raw_tokens: Vec<Option<str>> = []
+        let normalization: Vec<u8> = []
+        match move evidence {
+            .Some((rt, nm)) => {
+                raw_tokens = rt
+                normalization = nm
+            },
+            .None => (),
+        }
+        out.push(ComparableBlock { text, raw_tokens, normalization })
+    }
+    out
+}
+
 pub fn normalize_blocks(
     document: GlyphDocument,
     lines: [NormLineInput],
     blocks: [NormBlockInput],
 ) -> Vec<BlockText> fails { PdfError } {
-    let impls = norm_normalize_blocks_impl(document, lines, blocks, true)?
+    let impls = norm_normalize_blocks_impl(document, lines, blocks, false)?
     let out: Vec<BlockText> = []
     for item in impls {
         out.push(item.0.clone())
@@ -5159,7 +5267,7 @@ pub fn normalize_blocks_for_diff(
     lines: [NormLineInput],
     blocks: [NormBlockInput],
 ) -> Vec<ComparableBlock> fails { PdfError } {
-    let impls = norm_normalize_blocks_impl(document, lines, blocks, false)?
+    let impls = norm_normalize_blocks_impl(document, lines, blocks, true)?
     let out: Vec<ComparableBlock> = []
     for item_view in impls {
         let (text, evidence) = item_view.clone()
@@ -6330,11 +6438,25 @@ fn norm_push_font_size(mut sizes: Vec<f64>, glyph_id: u64, document: GlyphDocume
     }
 }
 
+fn norm_optional_font_signatures_valid(signatures: Option<Vec<FontSizeSignature>>, expected: u64) -> bool {
+    match signatures {
+        .Some(list) => list.len() == expected,
+        .None => true,
+    }
+}
+
+fn norm_optional_position_signatures_valid(signatures: Option<Vec<PositionSignature>>, expected: u64) -> bool {
+    match signatures {
+        .Some(list) => list.len() == expected,
+        .None => true,
+    }
+}
+
 fn norm_canonical_font_size_signatures(
     tokens: [(ComparableToken, TextSource)],
     document: GlyphDocument,
     glyphs: NormGlyphIndex,
-) -> Option<Vec<FontSizeSignature>> fails { PdfError } {
+) -> Option<Vec<FontSizeSignature>> fails { PdfError } ensures { r => norm_optional_font_signatures_valid(r, tokens.len()) } {
     let signatures: Vec<FontSizeSignature> = []
     for pair in tokens {
         let source = pair.1
@@ -6367,7 +6489,7 @@ fn norm_canonical_position_signatures(
     tokens: [(ComparableToken, TextSource)],
     document: GlyphDocument,
     glyphs: NormGlyphIndex,
-) -> Option<Vec<PositionSignature>> fails { PdfError } {
+) -> Option<Vec<PositionSignature>> fails { PdfError } ensures { r => norm_optional_position_signatures_valid(r, tokens.len()) } {
     let signatures: Vec<PositionSignature> = []
     for pair in tokens {
         let source = pair.1
@@ -6735,7 +6857,7 @@ test "bound overflow is a limit" {
     assert result == 0
 }
 
-fn prop_normalization_masks_bruteforce(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
+priv fn prop_normalization_masks_bruteforce(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
     let masks: Vec<u8> = []
     for _ in 0..tokens.len() {
         masks.push(0)
@@ -6812,7 +6934,7 @@ test "props normalization mask sweep equals brute force" (seed: u64) {
     }
 }
 
-fn prop_masks_ignore_zero_width(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
+priv fn prop_masks_ignore_zero_width(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
     let out = norm_normalization_masks(tokens, events)
     for i in 0..tokens.len() {
         match tokens[i].0 {
@@ -6823,7 +6945,7 @@ fn prop_masks_ignore_zero_width(tokens: [(ComparableToken, TextSource)], events:
     out
 }
 
-fn prop_norm_mask_tape_case(mut t: std.Tape, mutant: bool) -> bool {
+priv fn prop_norm_mask_tape_case(mut t: std.Tape, mutant: bool) -> bool {
     let token_count = 3 + t.pick(14)
     let tokens: Vec<(ComparableToken, TextSource)> = []
     let scalar_count: u64 = 0

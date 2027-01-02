@@ -686,13 +686,11 @@ priv fn unmapped_token_text(font_hash: [u8], glyph_id: u16) -> str {
 /// path ever reads displacements, so the difference against
 /// `Document::filtered_displacements` is unobservable (documented deviation).
 pub fn visible_document(move document: GlyphDocument) -> GlyphDocument {
-    let has_hidden = false
-    for glyph in document.items {
+    let has_hidden = for glyph in document.items {
         if !glyph_is_comparison_visible(glyph) {
-            has_hidden = true
-            break
+            break true
         }
-    }
+    } else { false }
     if !has_hidden {
         return GlyphDocument {
             items: document.items,
@@ -1033,8 +1031,13 @@ priv fn clone_token(t: pdfdelta.Token) -> pdfdelta.Token {
         page: t.page,
         bounds: t.bounds,
         block: t.block,
+        uncertain: t.uncertain,
         line_break_after: t.line_break_after,
+        font_size: t.font_size,
+        raw: t.raw.clone(),
+        position: t.position,
         page_break_after: t.page_break_after,
+        normalization: t.normalization,
     }
 }
 
@@ -1151,7 +1154,94 @@ priv fn emit_fallback_tokens(glyph: Glyph, block: u64, mut out: Vec<(pdfdelta.To
     }
 }
 
+priv fn token_position_of(p: PositionSignature) -> pdfdelta.TokenPosition {
+    pdfdelta.TokenPosition {
+        baseline_x: p.baseline_x,
+        baseline_y: p.baseline_y,
+        direction_x: p.direction_x,
+        direction_y: p.direction_y,
+    }
+}
+
+priv fn token_font_size(signatures: Option<Vec<FontSizeSignature>>, start: u64, end: u64) -> Option<f64> {
+    if signatures is .None || end > (signatures ?? []).len() || start >= end {
+        return .None
+    }
+    let list = signatures ?? []
+    let size_bits: Option<u64> = .None
+    let i = start
+    while i < end {
+        for bits in list[i].bits {
+            if size_bits is .None {
+                size_bits = .Some(bits)
+            } else if (size_bits ?? 0) != bits {
+                return .None
+            }
+        }
+        i += 1
+    }
+    if size_bits is .Some(bits) {
+        .Some(std.f64.from_bits(bits))
+    } else {
+        .None
+    }
+}
+
+priv fn token_raw_text(raw_tokens: Vec<Option<str>>, start: u64, end: u64) -> Option<str> {
+    if end > raw_tokens.len() || start >= end {
+        return .None
+    }
+    let raw = ""
+    let i = start
+    while i < end {
+        if raw_tokens[i] is .None {
+            return .None
+        }
+        std.text.push(mut raw, raw_tokens[i] ?? "")
+        i += 1
+    }
+    .Some(raw)
+}
+
+priv fn source_position(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.TokenPosition> {
+    if source.atoms.len() == 0 {
+        return .None
+    }
+    let glyph_id: Option<u64> = match source.atoms[0] {
+        .Glyph(id) => .Some(id),
+        .SyntheticSpace(first, _second) => .Some(first),
+        .LineBreak(first, _second) => .Some(first),
+    }
+    if glyph_id is .None {
+        return .None
+    }
+    let found = glyph_lookup_get(glyphs, glyph_id ?? 0)
+    if found is .None {
+        return .None
+    }
+    let glyph = items[found ?? 0]
+    match position_signature_new(glyph.baseline, glyph.direction) {
+        .Some(position) => .Some(token_position_of(position)),
+        .None => .None,
+    }
+}
+
+priv fn indexed_position(positions: Option<Vec<PositionSignature>>, index: u64) -> Option<pdfdelta.TokenPosition> {
+    if positions is .None {
+        return .None
+    }
+    let list = positions ?? []
+    if index >= list.len() {
+        return .None
+    }
+    .Some(token_position_of(list[index]))
+}
+
 priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str, glyph: Glyph, block: u64) {
+    let position: Option<pdfdelta.TokenPosition> = match position_signature_new(glyph.baseline, glyph.direction) {
+        .Some(p) => .Some(token_position_of(p)),
+        .None => .None,
+    }
     out.push((
         pdfdelta.Token {
             text,
@@ -1163,8 +1253,13 @@ priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str,
                 y1: glyph.bbox.max.y,
             }),
             block,
+            uncertain: true,
             line_break_after: false,
+            font_size: .Some(glyph.font_size),
+            raw: .None,
+            position,
             page_break_after: false,
+            normalization: 0,
         },
         glyph.id,
     ))
@@ -1198,8 +1293,13 @@ priv fn block_tokens(
                     page: source_page(source, glyphs, items) ?? fallback_page,
                     bounds: source_bounds(source, glyphs, items),
                     block: block_index,
+                    uncertain: true,
                     line_break_after: break_after[index],
+                    font_size: token_font_size(block.text.font_size_signatures, index, index + 1),
+                    raw: .None,
+                    position: source_position(source, glyphs, items),
                     page_break_after: page_break_after[index],
+                    normalization: if index < block.normalization.len() { block.normalization[index] } else { 0 },
                 })
                 if retain_sources {
                     out_sources.push(glyph_sources)
@@ -1217,6 +1317,7 @@ priv fn block_tokens(
                     let bounds = source_bounds(tokens[index].1, glyphs, items)
                     let line_break = break_after[index]
                     let page_break = page_break_after[index]
+                    let normalization = if index < block.normalization.len() { block.normalization[index] } else { 0 }
                     let token_start = index
                     index += 1
                     if is_word {
@@ -1237,6 +1338,7 @@ priv fn block_tokens(
                                         merge_bounds(mut bounds, source_bounds(tokens[index].1, glyphs, items))
                                         line_break = line_break || break_after[index]
                                         page_break = page_break || page_break_after[index]
+                                        normalization = normalization | (if index < block.normalization.len() { block.normalization[index] } else { 0 })
                                         index += 1
                                     }
                                 },
@@ -1258,8 +1360,13 @@ priv fn block_tokens(
                         page: final_page,
                         bounds,
                         block: block_index,
+                        uncertain: false,
                         line_break_after: line_break,
+                        font_size: token_font_size(block.text.font_size_signatures, token_start, index),
+                        raw: token_raw_text(block.raw_tokens, token_start, index),
+                        position: indexed_position(block.text.position_signatures, token_start),
                         page_break_after: page_break,
+                        normalization,
                     })
                     if retain_sources {
                         out_sources.push(glyph_sources)
@@ -2143,8 +2250,13 @@ priv fn test_token(page: u32, text: str, y: f64, line_break: bool) -> pdfdelta.T
         page,
         bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 10.0, y1: y + 10.0 }),
         block: 0,
+        uncertain: false,
         line_break_after: line_break,
+        font_size: .None,
+        raw: .None,
+        position: .None,
         page_break_after: false,
+        normalization: 0,
     }
 }
 
@@ -2154,8 +2266,13 @@ priv fn test_plain_token(page: u32, text: str) -> pdfdelta.Token {
         page,
         bounds: .None,
         block: 0,
+        uncertain: false,
         line_break_after: false,
+        font_size: .None,
+        raw: .None,
+        position: .None,
         page_break_after: false,
+        normalization: 0,
     }
 }
 
@@ -2572,6 +2689,36 @@ test "block tokens merge alphanumeric runs and drop whitespace" {
     }
 }
 
+test "block tokens retain formatting evidence without changing token identity" {
+    let glyphs = fixture_glyphs_for(3, 0)
+    let lookup = glyph_lookup_new(glyphs)
+    let block = simple_block("abc", 3, [0])
+    let signature = font_size_signature_new([12.0]) ?? FontSizeSignature { bits: [] }
+    block.text.font_size_signatures = .Some([signature.clone(), signature.clone(), signature])
+    let pos0 = position_signature_new(Vec2 { x: 0.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+    let pos1 = position_signature_new(Vec2 { x: 6.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+    let pos2 = position_signature_new(Vec2 { x: 12.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+    block.text.position_signatures = .Some([pos0, pos1, pos2])
+    block.raw_tokens = [.Some("a-"), .Some("b-"), .Some("c")]
+    block.normalization = [1, 2, 4]
+    let bt = block_tokens(0, block, lookup, glyphs, false)?
+    assert bt.0.len() == 1
+    assert bt.0[0].text == "abc"
+    assert !bt.0[0].uncertain
+    if bt.0[0].font_size is .Some(size) {
+        assert size == 12.0
+    } else {
+        assert false
+    }
+    assert (bt.0[0].raw ?? "") == "a-b-c"
+    assert bt.0[0].normalization == 7
+    assert bt.0[0].position.is_some()
+    if bt.0[0].position is .Some(position) {
+        assert position.baseline_x == pos0.baseline_x
+        assert position.direction_x == pos0.direction_x
+    }
+}
+
 test "cjk text is tokenised per scalar" {
     // Port of the tokenization half of lib.rs `cjk_text_is_tokenised_per_scalar`:
     // "日本語abc漢字、かな。" -> ["日","本","語","abc","漢","字","、","か","な","。"]
@@ -2757,6 +2904,18 @@ test "stream fallback emits unreferenced glyphs in content order" {
     }
     // The synthetic token's block is the block count.
     assert stream.tokens[4].block == 1
+    assert stream.tokens[3].uncertain
+    if stream.tokens[3].font_size is .Some(size) {
+        assert size == 10.0
+    } else {
+        assert false
+    }
+    if stream.tokens[3].position is .Some(position) {
+        assert position.baseline_x == std.f64.to_bits(12.0)
+        assert position.direction_x == std.f64.to_bits(1.0)
+    } else {
+        assert false
+    }
     assert stream.conservation.visible == 4
 }
 
@@ -2813,8 +2972,13 @@ priv fn fixture_line_token(text: str, page: u32, y: f64) -> pdfdelta.Token {
         page,
         bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 }),
         block: 0,
+        uncertain: false,
         line_break_after: true,
+        font_size: .None,
+        raw: .None,
+        position: .None,
         page_break_after: false,
+        normalization: 0,
     }
 }
 
@@ -2993,8 +3157,13 @@ priv fn oracle_tokens(seed: u64) -> Vec<pdfdelta.Token> {
                     page,
                     bounds,
                     block: 0,
+                    uncertain: false,
                     line_break_after: t + 1 == ntok,
+                    font_size: .None,
+                    raw: .None,
+                    position: .None,
                     page_break_after: false,
+                    normalization: 0,
                 })
             }
         }
@@ -3643,7 +3812,7 @@ priv fn conv_comparable_block(b: pdfdelta.ComparableBlock) -> ComparableBlock {
 /// `tokens_with_options` with default options, end to end: visible glyphs ->
 /// line reconstruction -> block reconstruction -> normalization -> token
 /// stream with furniture stripping.
-pub fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } {
+priv fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
     let visible = visible_document(move document)
     let lines = pdfdelta.reconstruct_lines(visible, pdfdelta.line_options_default())?
     let layout_blocks = pdfdelta.reconstruct_blocks(visible, lines, pdfdelta.block_options_default())?
@@ -3670,4 +3839,54 @@ pub fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { 
         converted.push(conv_comparable_block(cb))
     }
     tokens_from_normalized(visible, converted)?
+}
+
+pub fn tokens_for_document_parallel(move document: GlyphDocument) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
+    let visible = visible_document(move document)
+    let lines = pdfdelta.reconstruct_lines_parallel(visible, pdfdelta.line_options_default())?
+    let layout_blocks = pdfdelta.reconstruct_blocks_parallel(visible, lines, pdfdelta.block_options_default())?
+    let norm_lines: Vec<pdfdelta.NormLineInput> = []
+    for line in lines {
+        let spaces: Vec<pdfdelta.NormSyntheticSpace> = []
+        for space in line.synthetic_spaces {
+            spaces.push(pdfdelta.NormSyntheticSpace { preceding: space.preceding, following: space.following })
+        }
+        norm_lines.push(pdfdelta.NormLineInput { id: line.id, page: line.page, glyphs: line.glyphs.clone(), synthetic_spaces: spaces })
+    }
+    let norm_blocks: Vec<pdfdelta.NormBlockInput> = []
+    for block in layout_blocks {
+        let role = match block.role {
+            pdfdelta.BlockRole.Body => pdfdelta.NormBlockRole.Body,
+            pdfdelta.BlockRole.RepeatedHeader => pdfdelta.NormBlockRole.RepeatedHeader,
+            pdfdelta.BlockRole.RepeatedFooter => pdfdelta.NormBlockRole.RepeatedFooter,
+        }
+        norm_blocks.push(pdfdelta.NormBlockInput { id: block.id, lines: block.lines.clone(), role: role })
+    }
+    let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, norm_lines, norm_blocks)?
+    let converted: Vec<ComparableBlock> = []
+    for cb in comparable {
+        converted.push(conv_comparable_block(cb))
+    }
+    tokens_from_normalized(visible, converted)?
+}
+
+test "parallel line reconstruction matches serial token streams" {
+    let all: Vec<Glyph> = [
+        fixture_glyph(1, "alpha", 0, 0.0, 100.0, 5.0, 10.0),
+        fixture_glyph(2, "beta", 0, 30.0, 100.0, 5.0, 10.0),
+        fixture_glyph(3, "gamma", 1, 0.0, 100.0, 5.0, 10.0),
+        fixture_glyph(4, "delta", 1, 30.0, 100.0, 5.0, 10.0),
+    ]
+    let serial = tokens_for_document(copy_glyph_document(all))?
+    let parallel = provide { std.tasks.PoolTasks } {
+        tokens_for_document_parallel(copy_glyph_document(all))?
+    }
+    assert token_texts(serial.tokens) == token_texts(parallel.tokens)
+    assert serial.tokens.len() == parallel.tokens.len()
+    for i in 0..serial.tokens.len() {
+        assert serial.tokens[i].page == parallel.tokens[i].page
+        assert serial.tokens[i].block == parallel.tokens[i].block
+        assert serial.tokens[i].line_break_after == parallel.tokens[i].line_break_after
+        assert serial.tokens[i].page_break_after == parallel.tokens[i].page_break_after
+    }
 }
