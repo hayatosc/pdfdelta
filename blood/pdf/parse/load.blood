@@ -1352,7 +1352,7 @@ fn resolve_in_map(
 }
 
 /// Public entry: load a whole PDF into an object map plus trailer.
-pub fn load_document_with_limits(data: [u8], limits: ParseLimits) -> LoadedPdf fails { PdfError } {
+pub fn load_document_with_limits_password(data: [u8], limits: ParseLimits, password: Option<str>) -> LoadedPdf fails { PdfError } {
     if data.len() > limits.max_input_bytes {
         fail PdfError.LimitInputBytes
     }
@@ -1397,7 +1397,7 @@ pub fn load_document_with_limits(data: [u8], limits: ParseLimits) -> LoadedPdf f
     }
     load_objects(tv, ctx, mut store, !encrypted)?
     if encrypted {
-        let encryption_opt = build_encryption_state(store.objects, trailer)?
+        let encryption_opt = build_encryption_state(store.objects, trailer, password)?
         let encryption = encryption_opt ?? fail PdfError.UnsupportedEncryption
         decrypt_loaded_objects(mut store, encryption)?
         expand_encrypted_object_streams(ctx, mut store)?
@@ -1465,6 +1465,14 @@ pub struct LoadedPdf {
     /// Raw `%PDF-` version token bytes exactly as lopdf stores them
     /// (unvalidated digit/dot run; e.g. "1." or "" stay as-is).
     version_raw: Vec<u8>,
+}
+
+pub fn load_document_with_limits(data: [u8], limits: ParseLimits) -> LoadedPdf fails { PdfError } {
+    load_document_with_limits_password(data, limits, .None)?
+}
+
+pub fn load_document_with_password(data: [u8], move password: str) -> LoadedPdf fails { PdfError } {
+    load_document_with_limits_password(data, parse_limits_default(), .Some(password))?
 }
 
 pub fn load_document(data: [u8]) -> LoadedPdf fails { PdfError } {

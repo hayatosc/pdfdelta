@@ -541,8 +541,12 @@ fn strict_header_version(raw: [u8]) -> PdfVersionInfo fails { PdfError } {
 }
 
 pub fn backend_load(data: [u8], move limits: ParseLimits) -> ParsedPdfDoc fails { PdfError } {
+    backend_load_with_password(data, move limits, .None)?
+}
+
+pub fn backend_load_with_password(data: [u8], move limits: ParseLimits, password: Option<str>) -> ParsedPdfDoc fails { PdfError } {
     let load_limits = limits.clone()
-    let doc = load_document_with_limits(data, load_limits)?
+    let doc = load_document_with_limits_password(data, load_limits, password)?
     backend_build(move doc, move limits)?
 }
 

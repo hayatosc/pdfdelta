@@ -191,14 +191,25 @@ fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoErr
 
 
 /// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
-fn flow_extract_tokens(data: [u8]) -> Vec<Token> fails { PdfError } {
-    let pdf = backend_load(data, parse_limits_default())?
+fn flow_extract_tokens_password(data: [u8], password: Option<str>) -> Vec<Token> fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
     let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
     if outcome.issues.len() > 0 {
         fail PdfError.UnresolvedContent
     }
     let stream = tokens_for_document(outcome.document)?
     stream.tokens
+}
+
+fn flow_extract_tokens(data: [u8]) -> Vec<Token> fails { PdfError } {
+    flow_extract_tokens_password(data, .None)?
+}
+
+fn optional_password(args: Vec<str>, index: u64) -> Option<str> {
+    if args.len() > index {
+        return .Some(args[index].clone())
+    }
+    .None
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
@@ -241,11 +252,11 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             },
         }
     }
-    if args.len() == 2 && args[0] == "pdfobj-dump" {
+    if (args.len() == 2 || args.len() == 3) && args[0] == "pdfobj-dump" {
         // Validation harness: canonical object-level oracle dump of one PDF.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let doc = load_document(std.bytes.Bytes.view_of(bytes))?
+            let doc = load_document_with_limits_password(std.bytes.Bytes.view_of(bytes), parse_limits_default(), optional_password(args, 2))?
             let text = dump_objects(doc)
             write_stdout(text)?
             0
@@ -296,12 +307,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             },
         }
     }
-    if args.len() == 2 && args[0] == "pdfglyph-dump" {
+    if (args.len() == 2 || args.len() == 3) && args[0] == "pdfglyph-dump" {
         // Extraction-level oracle: canonical glyph/vector-line inventory of
         // one PDF, byte-identical to `pdfbench flow-glyph-dump`.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let pdf = backend_load(std.bytes.Bytes.view_of(bytes), parse_limits_default())?
+            let pdf = backend_load_with_password(std.bytes.Bytes.view_of(bytes), parse_limits_default(), optional_password(args, 2))?
             let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
                 write_extraction_incomplete(outcome.issues[0])
@@ -323,12 +334,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             },
         }
     }
-    if args.len() == 2 && args[0] == "pdftokens-dump" {
+    if (args.len() == 2 || args.len() == 3) && args[0] == "pdftokens-dump" {
         // Token-pipeline oracle: canonical comparison token stream of one
         // PDF, byte-identical to `pdfbench flow-tsv-dump`.
         return try {
             let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
-            let pdf = backend_load(std.bytes.Bytes.view_of(bytes), parse_limits_default())?
+            let pdf = backend_load_with_password(std.bytes.Bytes.view_of(bytes), parse_limits_default(), optional_password(args, 2))?
             let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
             if outcome.issues.len() > 0 {
                 write_extraction_incomplete(outcome.issues[0])
@@ -351,15 +362,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
             },
         }
     }
-    if args.len() == 3 && args[0] == "pdfflow-diff" {
+    if (args.len() == 3 || args.len() == 5) && args[0] == "pdfflow-diff" {
         // End-to-end oracle: extract + tokenize + diff two PDFs, printing
         // the canonical script encoding (`pdfbench flow-tsv-diff` parity
         // driven entirely by the Blood-native pipeline).
         return try {
             let old_bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
             let new_bytes = std.sys.Fs.read_regular_bounded(args[2], MAX_DUMP_BYTES)?
-            let old_tokens = flow_extract_tokens(std.bytes.Bytes.view_of(old_bytes))?
-            let new_tokens = flow_extract_tokens(std.bytes.Bytes.view_of(new_bytes))?
+            let old_tokens = flow_extract_tokens_password(std.bytes.Bytes.view_of(old_bytes), optional_password(args, 3))?
+            let new_tokens = flow_extract_tokens_password(std.bytes.Bytes.view_of(new_bytes), optional_password(args, 4))?
             let result = provide { std.tasks.PoolTasks } {
                 diff(old_tokens, new_tokens)
             }
