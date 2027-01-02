@@ -189,11 +189,11 @@ pub fn changes_eq(a: [Change], b: [Change]) -> bool {
 /// first-seen order over `old` then `new`.
 pub fn intern_tokens(old: [Token], new: [Token]) -> (Vec<u32>, Vec<u32>) {
     let ids: Map<str, u32> = Map.new()
-    let old_ids: Vec<u32> = []
+    let old_ids: Vec<u32> = Vec.with_capacity(old.len())
     for token in old {
         old_ids.push(intern(mut ids, token.text))
     }
-    let new_ids: Vec<u32> = []
+    let new_ids: Vec<u32> = Vec.with_capacity(new.len())
     for token in new {
         new_ids.push(intern(mut ids, token.text))
     }

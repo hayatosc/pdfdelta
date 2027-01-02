@@ -38,19 +38,31 @@ pub fn identityhasher_raw(mut h: IdentityHasher, bytes: [u8]) {
     std.crypto.Sha256.update(mut h.hash, bytes)
 }
 
-fn le_bytes_u64(value: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < 8 {
-        out.push(((value / pow2_u64(i * 8)) % 256).to_u8())
-        i = i + 1
-    }
-    out
+fn le_bytes_u64(value: u64) -> [u8; 8] {
+    [
+        (value % 256).to_u8(),
+        ((value / 256) % 256).to_u8(),
+        ((value / 65536) % 256).to_u8(),
+        ((value / 16777216) % 256).to_u8(),
+        ((value / 4294967296) % 256).to_u8(),
+        ((value / 1099511627776) % 256).to_u8(),
+        ((value / 281474976710656) % 256).to_u8(),
+        ((value / 72057594037927936) % 256).to_u8(),
+    ]
 }
 
 pub fn identityhasher_bytes(mut h: IdentityHasher, bytes: [u8]) {
     std.crypto.Sha256.update(mut h.hash, le_bytes_u64(bytes.len()))
     std.crypto.Sha256.update(mut h.hash, bytes)
+}
+
+fn identityhasher_operator(mut h: IdentityHasher, operator: OperatorBytes) {
+    identityhasher_u64(mut h, operator_len(operator))
+    if operator.len != 255 {
+        std.crypto.Sha256.update(mut h.hash, operator.bytes[0..operator.len.to_u64()])
+    } else if operator.overflow is .Some(bytes) {
+        std.crypto.Sha256.update(mut h.hash, bytes.view().view_of())
+    }
 }
 
 pub fn identityhasher_u8(mut h: IdentityHasher, value: u8) {
@@ -113,7 +125,7 @@ fn hash_origin_point(mut h: IdentityHasher, point: Vec2, origin: Option<Vec2>) {
 pub fn path_paint_payload(path: CurrentPath, operation: Operation, state: InterpreterState, origin: Option<Vec2>) -> [u8; 32] {
     let h = identityhasher_new()
     identityhasher_bytes(mut h, std.bytes.of_str("path"))
-    identityhasher_bytes(mut h, operation.operator)
+    identityhasher_operator(mut h, operation.operator)
     identityhasher_u32(mut h, (path.drawn_subpaths % 4294967296).to_u32())
     identityhasher_u64(mut h, path.subpath_starts.len())
     for point in path.subpath_starts {
@@ -160,7 +172,7 @@ fn paint_identity(kind: NonTextPaintKind, geometry: PageGeometry, operation: Ope
         identityhasher_u8(mut h, paint_kind_tag(kind))
         identityhasher_rect(mut h, geometry.crop_bounds)
         identityhasher_u16(mut h, geometry.rotation)
-        identityhasher_bytes(mut h, operation.operator)
+        identityhasher_operator(mut h, operation.operator)
         identityhasher_u8(mut h, if bounds.is_some() { 1 } else { 0 })
         if bounds is .Some(b) {
             identityhasher_rect(mut h, b)
@@ -178,7 +190,7 @@ fn paint_shape(kind: NonTextPaintKind, operation: Operation, payload: Option<Vec
         let h = identityhasher_new()
         identityhasher_raw(mut h, std.bytes.of_str("non-text-paint-shape-v1"))
         identityhasher_u8(mut h, paint_kind_tag(kind))
-        identityhasher_bytes(mut h, operation.operator)
+        identityhasher_operator(mut h, operation.operator)
         identityhasher_bytes(mut h, pl)
         .Some(identityhasher_finish_hex(move h))
     } else {
@@ -1174,7 +1186,6 @@ pub struct DecodedRun {
     pub ascent: f64,
     pub descent: f64,
     pub writing_mode: WritingMode,
-    pub glyphs: Vec<DecodedGlyph>,
 }
 
 pub struct ExtGStateSelection {
@@ -1437,6 +1448,7 @@ pub struct Extraction {
     pub cmap_entries: u64,
     pub cid_width_entries: u64,
     pub font_decoder_cache: FontDecoderCache,
+    pub decoded_glyph_scratch: Vec<DecodedGlyph>,
     pub next_font_id: u32,
     pub next_scope_id: u64,
     pub render_order: u32,
@@ -1507,6 +1519,7 @@ fn extraction_new(move pdf: ParsedPdfDoc, move limits: ExtractionLimits) -> Extr
         cmap_entries: 0,
         cid_width_entries: 0,
         font_decoder_cache: fontdecodercache_new(),
+        decoded_glyph_scratch: [],
         next_font_id: 0,
         next_scope_id: 0,
         render_order: 0,
@@ -1943,28 +1956,41 @@ fn extraction_sync_budgets(mut ext: Extraction, parser: ContentParser) {
 // interpret_stream + witness freezing (lines 1107-1274)
 // ---------------------------------------------------------------------------
 
-fn op_eq(op: [u8], text: str) -> bool {
-    if op.len() != text.len() {
+fn op_eq(op: OperatorBytes, text: str) -> bool {
+    if op.len != 255 {
+        let len = op.len.to_u64()
+        if len != text.len() {
+            return false
+        }
+        if len == 1 {
+            return op.bytes[0] == text.byte(0)
+        }
+        if len == 2 {
+            return op.bytes[0] == text.byte(0) && op.bytes[1] == text.byte(1)
+        }
+        if len == 3 {
+            return op.bytes[0] == text.byte(0) && op.bytes[1] == text.byte(1) && op.bytes[2] == text.byte(2)
+        }
+        for i in 0..len {
+            if op.bytes[i] != text.byte(i) {
+                return false
+            }
+        }
+        return true
+    }
+    let len = operator_len(op)
+    if len != text.len() {
         return false
     }
-    if op.len() == 1 {
-        return op[0] == text.byte(0)
-    }
-    if op.len() == 2 {
-        return op[0] == text.byte(0) && op[1] == text.byte(1)
-    }
-    if op.len() == 3 {
-        return op[0] == text.byte(0) && op[1] == text.byte(1) && op[2] == text.byte(2)
-    }
-    for i in 0..op.len() {
-        if op[i] != text.byte(i) {
+    for i in 0..len {
+        if operator_byte(op, i) != text.byte(i) {
             return false
         }
     }
     true
 }
 
-fn op_in(op: [u8], names: [str]) -> bool {
+fn op_in(op: OperatorBytes, names: [str]) -> bool {
     for name in names {
         if op_eq(op, name) {
             return true
@@ -1973,28 +1999,28 @@ fn op_in(op: [u8], names: [str]) -> bool {
     false
 }
 
-fn op_is_path_terminator(op: [u8]) -> bool {
-    if op.len() == 1 {
-        let b = op[0]
+fn op_is_path_terminator(op: OperatorBytes) -> bool {
+    if op.len == 1 {
+        let b = op.bytes[0]
         return b == 110 || b == 83 || b == 115 || b == 66 || b == 98 || b == 102 || b == 70
     }
-    if op.len() == 2 {
-        return (op[0] == 66 || op[0] == 98 || op[0] == 102) && op[1] == 42
+    if op.len == 2 {
+        return (op.bytes[0] == 66 || op.bytes[0] == 98 || op.bytes[0] == 102) && op.bytes[1] == 42
     }
     false
 }
 
-fn op_is_path_start(op: [u8]) -> bool {
-    (op.len() == 1 && op[0] == 109) || (op.len() == 2 && op[0] == 114 && op[1] == 101)
+fn op_is_path_start(op: OperatorBytes) -> bool {
+    (op.len == 1 && op.bytes[0] == 109) || (op.len == 2 && op.bytes[0] == 114 && op.bytes[1] == 101)
 }
 
-fn op_is_path_part(op: [u8]) -> bool {
-    if op.len() == 1 {
-        let b = op[0]
+fn op_is_path_part(op: OperatorBytes) -> bool {
+    if op.len == 1 {
+        let b = op.bytes[0]
         return b == 109 || b == 108 || b == 99 || b == 118 || b == 121 || b == 104 || b == 87
     }
-    if op.len() == 2 {
-        return (op[0] == 114 && op[1] == 101) || (op[0] == 87 && op[1] == 42)
+    if op.len == 2 {
+        return (op.bytes[0] == 114 && op.bytes[1] == 101) || (op.bytes[0] == 87 && op.bytes[1] == 42)
     }
     false
 }
@@ -2024,7 +2050,7 @@ fn extraction_interpret_stream(
     let invocation = ext.stream_invocations
     let index: u64 = 0
     while index < operations.len() {
-        let operator = operations[index].operator.view_of()
+        let operator = operations[index].operator
         let terminates = op_is_path_terminator(operator)
         let run_empty = run.len() == 0
         if op_is_path_start(operator) && run_empty
@@ -2105,7 +2131,7 @@ fn extraction_interpret_stream(
         let ri = released
         while ri < keep_from {
             operations[ri].operands = []
-            operations[ri].operator = []
+            operations[ri].operator = operator_bytes_empty()
             ri = ri + 1
         }
         released = keep_from
@@ -2126,7 +2152,7 @@ fn extraction_interpret_stream(
             let ei = released
             while ei <= index {
                 operations[ei].operands = []
-                operations[ei].operator = []
+                operations[ei].operator = operator_bytes_empty()
                 ei = ei + 1
             }
             released = index + 1
@@ -2183,7 +2209,7 @@ fn extraction_freeze_path_source(
     let owned: Vec<Operation> = []
     let i = first
     while i < end {
-        owned.push(std.mem.replace(mut operations[i], Operation { operands: [], operator: [], index: 0, inline_image_digest: .None, inline_image: .None }))
+        owned.push(std.mem.replace(mut operations[i], Operation { operands: [], operator: operator_bytes_empty(), index: 0, inline_image_digest: .None, inline_image: .None }))
         i = i + 1
     }
     frozenpath_new(owned, matrix, origin, even_odd)
@@ -2311,7 +2337,7 @@ fn extraction_apply_operation(
     mut state: InterpreterState,
     form_depth: u64,
 ) fails { PdfError } {
-    let operator = operation.operator.view_of()
+    let operator = operation.operator
     if op_eq(operator, "Tj") {
         require_text_object(operation, state)?
         let bytes = one_string(operation)?
@@ -2735,10 +2761,11 @@ fn extraction_apply_operation(
             }
         }
     }
-    if is_ignored_operator(operator) || state.compatibility_depth > 0 {
+    let operator_vec = operator_to_vec(operator)
+    if is_ignored_operator(operator_vec) || state.compatibility_depth > 0 {
         return
     }
-    let unknown_operator = std.text.from_utf8_lossy(operator)
+    let unknown_operator = std.text.from_utf8_lossy(operator_vec)
     fail pdf_error_message(0, "content operator ${unknown_operator} at index ${operation.index}")
 }
 
@@ -3012,15 +3039,17 @@ fn encoded_object_key(reference: ObjectRef) -> u64 {
     reference.object_number.to_u64() * 65536 + reference.generation.to_u64()
 }
 
-fn encoded_be_u64(value: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let i: u64 = 0
-    while i < 8 {
-        let shift = (7 - i) * 8
-        out.push(((value / pow2_u64(shift)) % 256).to_u8())
-        i += 1
-    }
-    out
+fn encoded_be_u64(value: u64) -> [u8; 8] {
+    [
+        ((value / 72057594037927936) % 256).to_u8(),
+        ((value / 281474976710656) % 256).to_u8(),
+        ((value / 1099511627776) % 256).to_u8(),
+        ((value / 4294967296) % 256).to_u8(),
+        ((value / 16777216) % 256).to_u8(),
+        ((value / 65536) % 256).to_u8(),
+        ((value / 256) % 256).to_u8(),
+        (value % 256).to_u8(),
+    ]
 }
 
 fn encoded_hasher_u64be(mut hasher: IdentityHasher, value: u64) {
@@ -4983,6 +5012,17 @@ fn u64_to_u16_wrap(v: u64) -> u16 {
     (v % 65536).to_u16()
 }
 
+fn decoded_glyph_scratch_dummy() -> DecodedGlyph {
+    DecodedGlyph {
+        raw_code: raw_glyph_code_empty(),
+        mapping: UnicodeMapping.Unmapped,
+        glyph_id: 0,
+        identity: .None,
+        width_1000_em: 0.0,
+        vertical: .None,
+    }
+}
+
 /// show_text (lines 2502-2536).
 fn extraction_show_text(
     mut ext: Extraction,
@@ -4998,11 +5038,13 @@ fn extraction_show_text(
         fail PdfError.UnresolvedContent
     }
     let font = state.graphics.font ?? fail PdfError.UnresolvedContent
-    let run = extraction_decode_font(mut ext, font, bytes, page)?
+    let decoded_glyphs = std.mem.replace(mut ext.decoded_glyph_scratch, [])
+    let run = extraction_decode_font(mut ext, font, bytes, page, mut decoded_glyphs)?
     if run.glyph_name_identity {
         sorted_u32_insert(mut ext.glyph_name_identity_pages, page)
     }
-    for glyph in move run.glyphs {
+    for glyph_index in 0..decoded_glyphs.len() {
+        let glyph = std.mem.replace(mut decoded_glyphs[glyph_index], decoded_glyph_scratch_dummy())
         extraction_emit_glyph(
             mut ext,
             move glyph,
@@ -5017,6 +5059,8 @@ fn extraction_show_text(
             mut state,
         )?
     }
+    decoded_glyphs.clear()
+    ext.decoded_glyph_scratch = decoded_glyphs
 }
 
 /// show_text_array (lines 2538-2598).
@@ -5041,7 +5085,10 @@ fn extraction_show_text_array(
     }
     let font = state.graphics.font ?? fail PdfError.UnresolvedContent
     let empty: Vec<u8> = []
-    let writing_mode = extraction_decode_font(mut ext, font, empty, page)?.writing_mode
+    let empty_decoded_glyphs = std.mem.replace(mut ext.decoded_glyph_scratch, [])
+    let writing_mode = extraction_decode_font(mut ext, font, empty, page, mut empty_decoded_glyphs)?.writing_mode
+    empty_decoded_glyphs.clear()
+    ext.decoded_glyph_scratch = empty_decoded_glyphs
     for item in items {
         match item {
             Operand.PdfString(bytes) => {
@@ -5367,7 +5414,7 @@ fn bound_font_lookup(cache: Vec<(BoundFontKey, BoundFont)>, key: BoundFontKey) -
 }
 
 /// decode_font (lines 2896-3086).
-fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8], page: u32) -> DecodedRun fails { PdfError } {
+fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8], page: u32, mut glyphs: Vec<DecodedGlyph>) -> DecodedRun fails { PdfError } {
     let key = selection.cache_key.clone()
     let initial_cache_index = font_cache_index(ext.font_cache, key)
     if initial_cache_index.is_none() {
@@ -5432,7 +5479,7 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
     let ascent = fontdecoder_ascent_1000_em(ext.font_cache[cached_index].1.decoder)
     let descent = fontdecoder_descent_1000_em(ext.font_cache[cached_index].1.decoder)
     let writing_mode = fontdecoder_writing_mode(ext.font_cache[cached_index].1.decoder)
-    let glyphs = fontdecoder_decode(ext.font_decoder_cache, ext.font_cache[cached_index].1.decoder, bytes, remaining_glyphs, remaining_mapped_text_bytes)?
+    fontdecoder_decode_into(ext.font_decoder_cache, ext.font_cache[cached_index].1.decoder, bytes, remaining_glyphs, remaining_mapped_text_bytes, mut glyphs)?
     let consumed = txt_checked_add_u64(ext.consumed_glyphs, glyphs.len()) ?? fail PdfError.LimitGlyphs
     if consumed > ext.limits.max_glyphs {
         fail PdfError.LimitGlyphs
@@ -5498,7 +5545,6 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
         ascent: ascent,
         descent: descent,
         writing_mode: writing_mode,
-        glyphs: glyphs,
     }
 }
 
@@ -6765,17 +6811,26 @@ pub struct ExtractionOptions {
 }
 
 
+fn reseat_with_capacity<T>(move values: Vec<T>, capacity: u64) -> Vec<T> {
+    let out: Vec<T> = Vec.with_capacity(capacity)
+    for value in move values {
+        out.push(move value)
+    }
+    out
+}
+
 fn extraction_reserve_next_page(mut ext: Extraction, completed_pages: u64, total_pages: u64) {
-    if completed_pages < 32 {
+    if completed_pages != 32 {
         return
     }
     let average_glyphs = (ext.glyphs.len() + completed_pages - 1) / completed_pages
     let estimated_total = std.num.min(std.u64.saturating_mul(average_glyphs, total_pages), ext.limits.max_glyphs)
-    if estimated_total > ext.glyphs.len() && ext.glyphs.cap() < estimated_total {
-        ext.glyphs.reserve(estimated_total - ext.glyphs.len())
+    let reserve_target = std.num.min(std.u64.saturating_add(estimated_total, estimated_total / 4), ext.limits.max_glyphs)
+    if reserve_target > ext.glyphs.len() && ext.glyphs.cap() < reserve_target {
+        ext.glyphs = reseat_with_capacity(move ext.glyphs, reserve_target)
     }
-    if ext.retain_displacements && estimated_total > ext.displacements.len() && ext.displacements.cap() < estimated_total {
-        ext.displacements.reserve(estimated_total - ext.displacements.len())
+    if ext.retain_displacements && reserve_target > ext.displacements.len() && ext.displacements.cap() < reserve_target {
+        ext.displacements = reseat_with_capacity(move ext.displacements, reserve_target)
     }
 }
 
@@ -7078,7 +7133,7 @@ test "transformed_rect envelopes all four corners" {
 test "operand extraction helpers enforce arity and types" {
     let cm = Operation {
         operands: [Operand.Number(1.0), Operand.Number(2.0)],
-        operator: std.bytes.of_str("cm"),
+        operator: operator_bytes_text("cm"),
         index: 0,
         inline_image_digest: .None,
         inline_image: .None,
@@ -7091,7 +7146,7 @@ test "operand extraction helpers enforce arity and types" {
     // Non-finite numbers fail.
     let inf = Operation {
         operands: [Operand.Number(std.f64.INFINITY)],
-        operator: std.bytes.of_str("w"),
+        operator: operator_bytes_text("w"),
         index: 0,
         inline_image_digest: .None,
         inline_image: .None,
@@ -7100,7 +7155,7 @@ test "operand extraction helpers enforce arity and types" {
     // Wrong operand kind fails.
     let named = Operation {
         operands: [Operand.Name(std.bytes.of_str("F1"))],
-        operator: std.bytes.of_str("Tf"),
+        operator: operator_bytes_text("Tf"),
         index: 0,
         inline_image_digest: .None,
         inline_image: .None,
@@ -7112,7 +7167,7 @@ test "operand extraction helpers enforce arity and types" {
     // name_and_number requires exactly (name, finite number).
     let tf = Operation {
         operands: [Operand.Name(std.bytes.of_str("F1")), Operand.Number(12.0)],
-        operator: std.bytes.of_str("Tf"),
+        operator: operator_bytes_text("Tf"),
         index: 0,
         inline_image_digest: .None,
         inline_image: .None,
@@ -7131,7 +7186,7 @@ test "operand extraction helpers enforce arity and types" {
     // quote operands: (word, character, string).
     let quote = Operation {
         operands: [Operand.Number(1.0), Operand.Number(2.0), Operand.PdfString(std.bytes.of_str("hi"))],
-        operator: std.bytes.of_str("\""),
+        operator: operator_bytes_text("\""),
         index: 0,
         inline_image_digest: .None,
         inline_image: .None,
@@ -7173,7 +7228,7 @@ test "paint_identity is stable, kind-sensitive, and payload-gated" {
     let geometry = test_geometry()
     let op = Operation {
         operands: [],
-        operator: std.bytes.of_str("re"),
+        operator: operator_bytes_text("re"),
         index: 3,
         inline_image_digest: .None,
         inline_image: .None,
@@ -7207,7 +7262,7 @@ test "paint_identity is stable, kind-sensitive, and payload-gated" {
     // Operator bytes change the shape identity.
     let op2 = Operation {
         operands: [],
-        operator: std.bytes.of_str("f"),
+        operator: operator_bytes_text("f"),
         index: 3,
         inline_image_digest: .None,
         inline_image: .None,

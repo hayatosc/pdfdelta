@@ -827,19 +827,20 @@ fn cross_axis_update(mut index: CrossAxisIndex, lines: [WorkingLine], line: u64)
 }
 
 /// Writes the lines that may accept the glyph, in ascending line order.
-fn cross_axis_candidates(
+fn cross_axis_candidates_into(
     mut index: CrossAxisIndex,
     lines: [WorkingLine],
     items: [Glyph],
     glyph_index: u64,
     glyph_direction: Vec2,
-) -> Vec<u64> {
-    let out: Vec<u64> = []
+    mut out: Vec<u64>,
+) {
+    out.clear()
     if !index.enabled {
         for i in 0..lines.len() {
             out.push(i)
         }
-        return out
+        return
     }
     index.stamp += 1
     let stamp = index.stamp
@@ -887,7 +888,6 @@ fn cross_axis_candidates(
         }
     }
     out.sort()
-    out
 }
 
 // ---------------------------------------------------------------------------
@@ -897,10 +897,11 @@ fn cross_axis_candidates(
 fn build_page_lines(items: [Glyph], sorted_indices: [u64], options: LineOptions) -> Vec<WorkingLine> {
     let working_lines: Vec<WorkingLine> = []
     let index = cross_axis_index_new(options)
+    let candidates: Vec<u64> = []
     for glyph_index in sorted_indices {
         let glyph = items[glyph_index]
         let glyph_direction = normalize(glyph.direction)
-        let candidates = cross_axis_candidates(mut index, working_lines, items, glyph_index, glyph_direction)
+        cross_axis_candidates_into(mut index, working_lines, items, glyph_index, glyph_direction, mut candidates)
         let best_line: u64 = 18446744073709551615
         let best_score: f64 = 0.0
         for candidate in candidates {

@@ -78,27 +78,17 @@ pub struct DecodedGlyph {
 // common.rs
 // ---------------------------------------------------------------------------
 
-fn be8(x: u64) -> Vec<u8> {
-    let out: Vec<u8> = []
-    let shift: u64 = 56
-    loop {
-        out.push(((x / pow2_u64(shift)) % 256).to_u8())
-        if shift == 0 {
-            break
-        }
-        shift = shift - 8
-    }
-    out
-}
-
-fn pow2_u64(shift: u64) -> u64 {
-    let r: u64 = 1
-    let i: u64 = 0
-    while i < shift {
-        r = r * 2
-        i = i + 1
-    }
-    r
+fn be8(x: u64) -> [u8; 8] {
+    [
+        ((x / 72057594037927936) % 256).to_u8(),
+        ((x / 281474976710656) % 256).to_u8(),
+        ((x / 1099511627776) % 256).to_u8(),
+        ((x / 4294967296) % 256).to_u8(),
+        ((x / 16777216) % 256).to_u8(),
+        ((x / 65536) % 256).to_u8(),
+        ((x / 256) % 256).to_u8(),
+        (x % 256).to_u8(),
+    ]
 }
 
 fn sha256_vec(move h: std.crypto.Sha256) -> Vec<u8> {

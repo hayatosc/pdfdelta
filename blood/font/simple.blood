@@ -1958,10 +1958,16 @@ priv fn decoded_glyph(dec: SimpleFontDecoder, code: u8, move mapping: UnicodeMap
 
 /// `SimpleFontDecoder::decode`.
 pub fn simplefont_decode(dec: SimpleFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64) -> Vec<DecodedGlyph> fails { PdfError } ensures { r => r.len() <= input.len() } {
+    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(input.len())
+    simplefont_decode_into(dec, input, max_output_glyphs, max_mapped_text_bytes, mut glyphs)?
+    glyphs
+}
+
+pub fn simplefont_decode_into(dec: SimpleFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64, mut glyphs: Vec<DecodedGlyph>) fails { PdfError } {
+    glyphs.clear()
     if input.len() > max_output_glyphs {
         fail PdfError.LimitDecodedSimpleFontGlyphs { limit: max_output_glyphs }
     }
-    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(input.len())
     let mapped_text_bytes: u64 = 0
     for code in input {
         let mapping = match dec.to_unicode {
@@ -1986,7 +1992,6 @@ pub fn simplefont_decode(dec: SimpleFontDecoder, input: [u8], max_output_glyphs:
         }
         glyphs.push(decoded_glyph(dec, code, move mapping)?)
     }
-    glyphs
 }
 
 pub fn simplefont_is_type3(dec: SimpleFontDecoder) -> bool {
@@ -8291,6 +8296,34 @@ test "decodes_win_ansi_with_widths_and_descriptor_metrics" {
     assert_glyph(glyphs[2], 0x80, "€", 500.0)
     assert_unmapped(glyphs[3].mapping)
     assert glyphs[3].width_1000_em == 500.0
+}
+
+test "decode into reuses output storage" {
+    let limits = test_limits()
+    let descriptor = tdict([
+        (nb("Ascent"), tint(700)),
+        (nb("Descent"), tint(-200)),
+        (nb("MissingWidth"), tint(500)),
+    ])
+    let font = tdict([
+        (nb("Subtype"), tname("TrueType")),
+        (nb("Encoding"), tname("WinAnsiEncoding")),
+        (nb("FirstChar"), tint(65)),
+        (nb("Widths"), PdfObj.Array([tint(600), tint(610)])),
+        (nb("FontDescriptor"), descriptor),
+    ])
+    let loaded = simplefont_load(mock_pdf_empty(), font, limits)?
+    let scratch: Vec<DecodedGlyph> = []
+    simplefont_decode_into(loaded.decoder, [65, 66, 0x80, 0x81], 4, 18446744073709551615, mut scratch)?
+    assert scratch.len() == 4
+    let capacity = scratch.cap()
+    assert capacity >= 4
+    assert_glyph(scratch[0], 65, "A", 600.0)
+    simplefont_decode_into(loaded.decoder, [65, 66], 2, 18446744073709551615, mut scratch)?
+    assert scratch.len() == 2
+    assert scratch.cap() == capacity
+    assert_glyph(scratch[0], 65, "A", 600.0)
+    assert_glyph(scratch[1], 66, "B", 610.0)
 }
 
 test "decodes_pdf_mac_roman_and_uses_glyph_metrics" {

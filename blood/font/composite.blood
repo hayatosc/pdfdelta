@@ -2108,6 +2108,17 @@ priv fn composite_decode(dec: CompositeFontDecoder, input: [u8], max_output_glyp
 }
 
 pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64, collection_cmaps: std.Map<u64, HayroCMap>) -> Vec<DecodedGlyph> fails { PdfError } {
+    let glyph_capacity = match composite_encoding_fixed_width(dec.encoding) {
+        .Some(width) => input.len() / width,
+        .None => 0,
+    }
+    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(glyph_capacity)
+    composite_decode_with_cmaps_into(dec, input, max_output_glyphs, max_mapped_text_bytes, collection_cmaps, mut glyphs)?
+    glyphs
+}
+
+pub fn composite_decode_with_cmaps_into(dec: CompositeFontDecoder, input: [u8], max_output_glyphs: u64, max_mapped_text_bytes: u64, collection_cmaps: std.Map<u64, HayroCMap>, mut glyphs: Vec<DecodedGlyph>) fails { PdfError } {
+    glyphs.clear()
     match composite_encoding_fixed_width(dec.encoding) {
         .Some(width) => {
             if input.len() % width != 0 {
@@ -2119,11 +2130,6 @@ pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_o
         },
         .None => {},
     }
-    let glyph_capacity = match composite_encoding_fixed_width(dec.encoding) {
-        .Some(width) => input.len() / width,
-        .None => 0,
-    }
-    let glyphs: Vec<DecodedGlyph> = Vec.with_capacity(glyph_capacity)
     let mapped_text_bytes: u64 = 0
     let position: u64 = 0
     while position < input.len() {
@@ -2224,11 +2230,10 @@ pub fn composite_decode_with_cmaps(dec: CompositeFontDecoder, input: [u8], max_o
             vertical: match vertical { .Some(metrics) => .Some(Box.new(metrics)), .None => .None },
         })
     }
-    glyphs
 }
 
-fn composite_u16_be_bytes(value: u16) -> Vec<u8> {
-    [(value.to_u64() / 256).to_u8(), (value.to_u64() % 256).to_u8()].to_vec()
+fn composite_u16_be_bytes(value: u16) -> [u8; 2] {
+    [(value.to_u64() / 256).to_u8(), (value.to_u64() % 256).to_u8()]
 }
 
 pub fn composite_ascent_1000_em(dec: CompositeFontDecoder) -> f64 {

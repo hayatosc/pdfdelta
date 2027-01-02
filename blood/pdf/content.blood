@@ -19,9 +19,84 @@ pub struct InlineImageData {
     data: Vec<u8>,
 }
 
+pub struct OperatorBytes {
+    bytes: [u8; 4],
+    len: u8,
+    overflow: std.Option<Box<Vec<u8>>>,
+}
+
+pub fn operator_bytes_new(bytes: [u8]) -> OperatorBytes {
+    let inline: [u8; 4] = [0, 0, 0, 0]
+    let copy_len = if bytes.len() < 4 { bytes.len() } else { 4 }
+    for index in 0..copy_len {
+        inline[index] = bytes[index]
+    }
+    if bytes.len() <= 4 {
+        return OperatorBytes { bytes: inline, len: bytes.len().to_u8(), overflow: .None }
+    }
+    OperatorBytes { bytes: inline, len: 255, overflow: .Some(Box.new(bytes.to_vec())) }
+}
+
+pub fn operator_bytes_text(text: str) -> OperatorBytes {
+    operator_bytes_new(std.bytes.of_str(text))
+}
+
+pub fn operator_bytes_empty() -> OperatorBytes {
+    OperatorBytes { bytes: [0, 0, 0, 0], len: 0, overflow: .None }
+}
+
+pub fn operator_len(operator: OperatorBytes) -> u64 {
+    if operator.len != 255 {
+        return operator.len.to_u64()
+    }
+    match operator.overflow {
+        .Some(bytes) => bytes.view().len(),
+        .None => 0,
+    }
+}
+
+pub fn operator_byte(operator: OperatorBytes, index: u64) -> u8 {
+    if operator.len != 255 {
+        return operator.bytes[index]
+    }
+    let .Some(bytes) = operator.overflow else { return 0 }
+    bytes.view()[index]
+}
+
+pub fn operator_eq_bytes(operator: OperatorBytes, bytes: [u8]) -> bool {
+    if bytes.len() <= 4 {
+        if operator.len != bytes.len().to_u8() {
+            return false
+        }
+        for index in 0..bytes.len() {
+            if operator.bytes[index] != bytes[index] {
+                return false
+            }
+        }
+        return true
+    }
+    if operator_len(operator) != bytes.len() {
+        return false
+    }
+    for index in 0..bytes.len() {
+        if operator_byte(operator, index) != bytes[index] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn operator_to_vec(operator: OperatorBytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(operator_len(operator))
+    for index in 0..operator_len(operator) {
+        out.push(operator_byte(operator, index))
+    }
+    out
+}
+
 pub struct Operation {
     operands: Vec<Operand>,
-    operator: Vec<u8>,
+    operator: OperatorBytes,
     index: u32,
     inline_image_digest: std.Option<Box<Vec<u8>>>,
     inline_image: std.Option<Box<InlineImageData>>,
@@ -701,7 +776,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                 cp.operator_count += 1
                 if std.slice.eq(token, [66, 73]) {
                     cp.pending_operands = []
-                    let operator_token = std.slice.to_vec(token)
+                    let operator_token = operator_bytes_new(token)
                     let (digest, pixels, inline_image) = skip_inline_image(cp.limits, mut lx, mut cp.operand_budget)?
                     match pixels {
                         .Some(p) => max_inline_image_pixels = std.num.max(max_inline_image_pixels, p),
@@ -718,7 +793,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                 }
                 operations.push(Operation {
                     operands: std.mem.replace(mut cp.pending_operands, []),
-                    operator: std.slice.to_vec(token),
+                    operator: operator_bytes_new(token),
                     index,
                     inline_image_digest: .None,
                     inline_image: .None,
@@ -815,7 +890,7 @@ test "continues an incomplete dictionary across fragments" {
     let second = parse_fragment(mut cp, std.bytes.of_str("(x) >> BDC"))?
     content_finish(cp)?
     assert second.len() == 1
-    assert std.slice.eq(second[0].operator, [66, 68, 67])
+    assert operator_eq_bytes(second[0].operator, [66, 68, 67])
 }
 
 test "rejects an incomplete dictionary repeated in the next fragment" {
@@ -852,7 +927,7 @@ test "parses operands comments and escapes" {
     let ops = parse_fragment(mut cp, input)?
     content_finish(cp)?
     assert ops.len() == 1
-    assert std.slice.eq(ops[0].operator, [84, 106])
+    assert operator_eq_bytes(ops[0].operator, [84, 106])
     assert ops[0].operands.len() == 6
 }
 

@@ -132,7 +132,13 @@ fn mark(mut covered: Vec<bool>, range: Span, is_old: bool) -> Result<(), VerifyE
 }
 
 fn uncovered(covered: [bool]) -> Vec<u64> {
-    let out: Vec<u64> = []
+    let count: u64 = 0
+    for value in covered {
+        if !value {
+            count += 1
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(count)
     for i in 0..covered.len() {
         if !covered[i] {
             out.push(i)

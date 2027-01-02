@@ -2920,6 +2920,78 @@ fn unorm_ccc(cp: u32) -> u32 {
     0
 }
 
+const UNORM_QC_NFC: Vec<u64> = [
+    6442454033, 6492785713, 6568283197, 6585060421, 6601837649, 6668946541,
+    6736055457, 6819941561, 6845107397, 6912216289, 6979325188, 6996102409,
+    7004491024, 7021268245, 7415533008, 7499419128, 7574916636, 13581162837,
+    19830678769, 20065559932, 20921198329, 21130913629, 21172856692, 21198022524,
+    21902665932, 21927831768, 22221433196, 22263376248, 24142425337, 24343752025,
+    24352140637, 24394083700, 25216167673, 25425882973, 26491236697, 27397206793,
+    27556590425, 28437394681, 28647109981, 29611800361, 29653743421, 29787961213,
+    32774307084, 32858193204, 32900136264, 32942079324, 32984022384, 33093074340,
+    33176960460, 33193737688, 33218903520, 33294401028, 33445396044, 33529282164,
+    33571225224, 33613168284, 33655111344, 33764163300, 34745630905, 37320934869,
+    37916526345, 58426682581, 67519937988, 67536715212, 67553492436, 67570269660,
+    67587046884, 67603824108, 67620601332, 68140695276, 68165861112, 68258135844,
+    68274913068, 68342021964, 68409130860, 68476239756, 68543348652, 68568514492,
+    68660789220, 68677566444, 68694343668, 68719509508, 71185761432, 71219315884,
+    75505896612, 75514285224, 92039850864, 104362721897, 534723684404, 537005385792,
+    537022163016, 537047328888, 537139603584, 537156380808, 537181546648, 537223489972,
+    537810692964, 539261922420, 539278699644, 539370974424, 539488414960, 539538746616,
+    539555523844, 539580689680, 539605855544, 585676112617, 586590471325, 591078378745,
+    591288094045, 592101789409, 592126955245, 592185675529, 592210841365, 592227618597,
+    594182165185, 594266051305, 594291217141, 596321261245, 603845846209, 758313747621,
+    784695932321, 999368902032, 1000149042944, 1632088352884,
+]
+
+fn unorm_qc_nfc(cp: u32) -> u8 {
+    let lo: u64 = 0
+    let hi: u64 = UNORM_QC_NFC.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let start = (UNORM_QC_NFC[mid] >> 23).to_u32()
+        if cp < start {
+            hi = mid
+        } else {
+            lo = mid + 1
+        }
+    }
+    if lo == 0 {
+        return 2
+    }
+    let entry = UNORM_QC_NFC[lo - 1]
+    let end = ((entry >> 2) % 2097152).to_u32()
+    if cp <= end {
+        return (entry % 4).to_u8()
+    }
+    2
+}
+
+fn unorm_nfc_quick_range(scalars: [u32], from: u64, to: u64) -> u8 {
+    let last_cc: u32 = 0
+    let result: u8 = 2
+    for index in from..to {
+        let ch = scalars[index]
+        if ch <= 0x7f {
+            last_cc = 0
+            continue
+        }
+        let cc = unorm_ccc(ch)
+        if last_cc > cc && cc != 0 {
+            return 0
+        }
+        let qc = unorm_qc_nfc(ch)
+        if qc == 0 {
+            return 0
+        }
+        if qc == 1 {
+            result = 1
+        }
+        last_cc = cc
+    }
+    result
+}
+
 const UNORM_S_BASE: u32 = 0xAC00
 const UNORM_L_BASE: u32 = 0x1100
 const UNORM_V_BASE: u32 = 0x1161
@@ -6388,7 +6460,7 @@ fn norm_normalize_nfc(move atoms: Vec<NormAtom>) -> Vec<NormFinalPiece> {
         }
         return pieces
     }
-    let pieces: Vec<NormFinalPiece> = []
+    let pieces: Vec<NormFinalPiece> = Vec.with_capacity(atoms.len())
     let mapped_run: Vec<NormAtom> = []
 
     for atom in move atoms {
@@ -6427,9 +6499,6 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
         return
     }
 
-    // ASCII fast path: every scalar own piece except CRLF as one piece.
-    // (is_nfc_quick is an optimization only; the general NFC path below is
-    // observably identical, so only the ASCII fast path is kept explicit.)
     let all_ascii = true
     for atom in run {
         match atom.value {
@@ -6493,22 +6562,34 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
         let (gs, ge) = r
         // atoms slice for this grapheme: run[scalar_offset..+scalar_count] where
         // scalar_offset == gs since every run atom is exactly one scalar
-        let gscal: Vec<u32> = []
-        for i in gs..ge {
-            gscal.push(scalars[i])
-        }
-        let normed = unorm_nfc_scalars(std.Vec.view_of(gscal))
-        // normalized = canonical != grapheme (scalar sequence comparison)
-        let normalized = !norm_scalar_vecs_eq(normed, gscal)
+        let normalized = false
         let value = NormTextPiece.PieceChar(0)
-        if normed.len() == 1 {
-            value = NormTextPiece.PieceChar(normed[0])
-        } else {
-            let s = ""
-            for c in normed {
-                std.text.push_scalar(mut s, c)
+        if unorm_nfc_quick_range(scalars, gs, ge) == 2 {
+            if ge - gs == 1 {
+                value = NormTextPiece.PieceChar(scalars[gs])
+            } else {
+                let text = ""
+                for i in gs..ge {
+                    std.text.push_scalar(mut text, scalars[i])
+                }
+                value = NormTextPiece.PieceStr(text)
             }
-            value = NormTextPiece.PieceStr(s)
+        } else {
+            let gscal: Vec<u32> = []
+            for i in gs..ge {
+                gscal.push(scalars[i])
+            }
+            let normed = unorm_nfc_scalars(std.Vec.view_of(gscal))
+            normalized = !norm_scalar_vecs_eq(normed, gscal)
+            if normed.len() == 1 {
+                value = NormTextPiece.PieceChar(normed[0])
+            } else {
+                let text = ""
+                for c in normed {
+                    std.text.push_scalar(mut text, c)
+                }
+                value = NormTextPiece.PieceStr(text)
+            }
         }
         let kinds: u8 = 0
         for i in gs..ge {
@@ -7497,6 +7578,19 @@ priv fn norm_test_entry(range: ScalarRange, atoms: u64) -> SourceMapEntry {
     }
 }
 
+test "nfc quick check covers yes maybe and no cases" {
+    assert unorm_qc_nfc(0x4e00) == 2
+    assert unorm_qc_nfc(0xac00) == 2
+    assert unorm_qc_nfc(0x00e9) == 2
+    assert unorm_qc_nfc(0x0301) == 1
+    assert unorm_qc_nfc(0x2126) == 0
+    assert unorm_nfc_quick_range([0x4e00], 0, 1) == 2
+    assert unorm_nfc_quick_range([0x0065, 0x0301], 0, 2) == 1
+    assert unorm_nfc_quick_range([0x2126], 0, 1) == 0
+    assert unorm_nfc("é") == "é"
+    assert unorm_nfc("Ω") == "Ω"
+}
+
 test "bound covers range times atoms" {
     let block = norm_test_block(
         "a",
@@ -7571,6 +7665,22 @@ priv fn prop_normalization_masks_bruteforce(tokens: [(ComparableToken, TextSourc
         }
     }
     masks
+}
+
+test "props nfc quick yes implies normalization identity" (seed: u64) {
+    let rng = prop_rng_new(seed, 102)
+    let choices: Vec<u32> = [0x0061, 0x4e00, 0xac00, 0x00e9, 0x0301, 0x2126, 0x1161, 0x11a8]
+    for _round in 0..120 {
+        let len = 1 + prop_rng_below(mut rng, 8)
+        let scalars: Vec<u32> = []
+        for _i in 0..len {
+            scalars.push(choices[prop_rng_below(mut rng, choices.len())])
+        }
+        if unorm_nfc_quick_range(scalars, 0, scalars.len()) == 2 {
+            let normed = unorm_nfc_scalars(scalars)
+            assert norm_scalar_vecs_eq(normed, scalars)
+        }
+    }
 }
 
 test "props normalization mask sweep equals brute force" (seed: u64) {

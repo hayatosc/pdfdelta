@@ -3116,17 +3116,17 @@ pub fn frozenpath_retention_work(operations: [pdfdelta.Operation]) -> std.Option
     let op_count = operations.len()
     for index in 0..op_count {
         let op = operations[index]
-        let expected: u64 = if bytes_eq(op.operator, [109]) || bytes_eq(op.operator, [108]) {
+        let expected: u64 = if pdfdelta.operator_eq_bytes(op.operator, [109]) || pdfdelta.operator_eq_bytes(op.operator, [108]) {
             2
-        } else if bytes_eq(op.operator, [99]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [99]) {
             6
-        } else if bytes_eq(op.operator, [118]) || bytes_eq(op.operator, [121])
-            || bytes_eq(op.operator, [114, 101])
+        } else if pdfdelta.operator_eq_bytes(op.operator, [118]) || pdfdelta.operator_eq_bytes(op.operator, [121])
+            || pdfdelta.operator_eq_bytes(op.operator, [114, 101])
         {
             4
-        } else if bytes_eq(op.operator, [104]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [104]) {
             0
-        } else if (bytes_eq(op.operator, [87]) || bytes_eq(op.operator, [87, 42]))
+        } else if (pdfdelta.operator_eq_bytes(op.operator, [87]) || pdfdelta.operator_eq_bytes(op.operator, [87, 42]))
             && index + 1 == op_count
         {
             0
@@ -3148,7 +3148,7 @@ pub fn frozenpath_retention_work(operations: [pdfdelta.Operation]) -> std.Option
         let std.Option.Some(with_header) = chk_add_u64(bytes, 80) else { return std.Option.None }
         let std.Option.Some(with_operator) = chk_add_u64(
             with_header,
-            rust_operator_capacity(op.operator.len()),
+            rust_operator_capacity(pdfdelta.operator_len(op.operator)),
         ) else { return std.Option.None }
         let operand_capacity = rust_operand_capacity(op.operands.len())
         let std.Option.Some(operand_bytes) = chk_mul_u64(operand_capacity, 32) else {
@@ -3160,7 +3160,7 @@ pub fn frozenpath_retention_work(operations: [pdfdelta.Operation]) -> std.Option
         bytes = next
     }
     let last_op = operations[op_count - 1]
-    if !bytes_eq(last_op.operator, [87]) && !bytes_eq(last_op.operator, [87, 42]) {
+    if !pdfdelta.operator_eq_bytes(last_op.operator, [87]) && !pdfdelta.operator_eq_bytes(last_op.operator, [87, 42]) {
         return std.Option.None
     }
     let std.Option.Some(headers) = chk_mul_u64(op_count, 80) else { return std.Option.None }
@@ -3172,15 +3172,15 @@ pub fn frozenpath_retention_work(operations: [pdfdelta.Operation]) -> std.Option
 fn frozenpath_edge_capacity(operations: [pdfdelta.Operation]) -> std.Option<u64> {
     let count: u64 = 0
     for op in operations {
-        let addend: std.Option<u64> = if bytes_eq(op.operator, [114, 101]) {
+        let addend: std.Option<u64> = if pdfdelta.operator_eq_bytes(op.operator, [114, 101]) {
             std.Option.Some(4)
-        } else if bytes_eq(op.operator, [108]) || bytes_eq(op.operator, [104])
-            || bytes_eq(op.operator, [99]) || bytes_eq(op.operator, [118])
-            || bytes_eq(op.operator, [121])
+        } else if pdfdelta.operator_eq_bytes(op.operator, [108]) || pdfdelta.operator_eq_bytes(op.operator, [104])
+            || pdfdelta.operator_eq_bytes(op.operator, [99]) || pdfdelta.operator_eq_bytes(op.operator, [118])
+            || pdfdelta.operator_eq_bytes(op.operator, [121])
         {
             std.Option.Some(1)
-        } else if bytes_eq(op.operator, [109]) || bytes_eq(op.operator, [87])
-            || bytes_eq(op.operator, [87, 42])
+        } else if pdfdelta.operator_eq_bytes(op.operator, [109]) || pdfdelta.operator_eq_bytes(op.operator, [87])
+            || pdfdelta.operator_eq_bytes(op.operator, [87, 42])
         {
             std.Option.Some(0)
         } else {
@@ -3248,7 +3248,7 @@ pub fn frozenpath_new(
         }
         previous_index = std.Option.Some(op.index)
         last_index = op.index
-        last_is_wstar = bytes_eq(op.operator, [87, 42])
+        last_is_wstar = pdfdelta.operator_eq_bytes(op.operator, [87, 42])
     }
     if op_count == 0 {
         return std.Option.None
@@ -3293,7 +3293,7 @@ pub fn frozenpath_new(
             }
             slot += 1
         }
-        if bytes_eq(op.operator, [109]) {
+        if pdfdelta.operator_eq_bytes(op.operator, [109]) {
             if current is std.Option.Some(_) && !opt_vec2_eq(current, start) {
                 return std.Option.None
             }
@@ -3302,7 +3302,7 @@ pub fn frozenpath_new(
             }
             start = std.Option.Some(point)
             current = start
-        } else if bytes_eq(op.operator, [108]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [108]) {
             let std.Option.Some(to) = witness_transform(matrix, values[0], values[1]) else { return std.Option.None }
             if current is std.Option.None {
                 return std.Option.None
@@ -3310,7 +3310,7 @@ pub fn frozenpath_new(
             let std.Option.Some(cur) = current else { return std.Option.None }
             edges.push(WitnessEdge.Line(cur, to))
             current = std.Option.Some(to)
-        } else if bytes_eq(op.operator, [99]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [99]) {
             if current is std.Option.None {
                 return std.Option.None
             }
@@ -3321,7 +3321,7 @@ pub fn frozenpath_new(
             let cubic_controls: Vec<Vec2> = [cur, c1, c2, c3]
             edges.push(WitnessEdge.Cubic(cubic_controls))
             current = std.Option.Some(c3)
-        } else if bytes_eq(op.operator, [118]) || bytes_eq(op.operator, [121]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [118]) || pdfdelta.operator_eq_bytes(op.operator, [121]) {
             let std.Option.Some(to) = witness_transform(matrix, values[2], values[3]) else { return std.Option.None }
             let std.Option.Some(control) = witness_transform(matrix, values[0], values[1]) else {
                 return std.Option.None
@@ -3330,14 +3330,14 @@ pub fn frozenpath_new(
                 return std.Option.None
             }
             let std.Option.Some(cur) = current else { return std.Option.None }
-            let controls: Vec<Vec2> = if bytes_eq(op.operator, [118]) {
+            let controls: Vec<Vec2> = if pdfdelta.operator_eq_bytes(op.operator, [118]) {
                 [cur, cur, control, to]
             } else {
                 [cur, control, to, to]
             }
             edges.push(WitnessEdge.Cubic(controls))
             current = std.Option.Some(to)
-        } else if bytes_eq(op.operator, [104]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [104]) {
             if !opt_vec2_eq(current, start) {
                 if current is std.Option.None {
                     return std.Option.None
@@ -3350,7 +3350,7 @@ pub fn frozenpath_new(
                 edges.push(WitnessEdge.Line(cur, st))
             }
             current = start
-        } else if bytes_eq(op.operator, [114, 101]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [114, 101]) {
             if current is std.Option.Some(_) && !opt_vec2_eq(current, start) {
                 return std.Option.None
             }
@@ -3368,7 +3368,7 @@ pub fn frozenpath_new(
             }
             start = std.Option.Some(corner0)
             current = start
-        } else if bytes_eq(op.operator, [87]) || bytes_eq(op.operator, [87, 42]) {
+        } else if pdfdelta.operator_eq_bytes(op.operator, [87]) || pdfdelta.operator_eq_bytes(op.operator, [87, 42]) {
         } else {
             return std.Option.None
         }
@@ -3700,15 +3700,15 @@ pub fn near_text_demand(operations: [pdfdelta.Operation], mut meter: ClipWork, l
         let std.Option.Some(t) = total else { return false }
         meter.used = t
         let operator = operation.operator
-        if bytes_eq(operator, [66, 84]) || bytes_eq(operator, [84, 106])
-            || bytes_eq(operator, [84, 74]) || bytes_eq(operator, [39]) || bytes_eq(operator, [34])
+        if pdfdelta.operator_eq_bytes(operator, [66, 84]) || pdfdelta.operator_eq_bytes(operator, [84, 106])
+            || pdfdelta.operator_eq_bytes(operator, [84, 74]) || pdfdelta.operator_eq_bytes(operator, [39]) || pdfdelta.operator_eq_bytes(operator, [34])
         {
             return true
         }
-        if bytes_eq(operator, [109]) || bytes_eq(operator, [108]) || bytes_eq(operator, [99])
-            || bytes_eq(operator, [118]) || bytes_eq(operator, [121]) || bytes_eq(operator, [104])
-            || bytes_eq(operator, [114, 101]) || bytes_eq(operator, [87])
-            || bytes_eq(operator, [87, 42]) || bytes_eq(operator, [110])
+        if pdfdelta.operator_eq_bytes(operator, [109]) || pdfdelta.operator_eq_bytes(operator, [108]) || pdfdelta.operator_eq_bytes(operator, [99])
+            || pdfdelta.operator_eq_bytes(operator, [118]) || pdfdelta.operator_eq_bytes(operator, [121]) || pdfdelta.operator_eq_bytes(operator, [104])
+            || pdfdelta.operator_eq_bytes(operator, [114, 101]) || pdfdelta.operator_eq_bytes(operator, [87])
+            || pdfdelta.operator_eq_bytes(operator, [87, 42]) || pdfdelta.operator_eq_bytes(operator, [110])
         {
             continue
         }
@@ -5482,7 +5482,7 @@ test "clip orthogonal cells reject invalid edges and bound proof metadata" {
 priv fn wittest_op(move name: Vec<u8>) -> pdfdelta.Operation {
     pdfdelta.Operation {
         operands: [],
-        operator: name,
+        operator: pdfdelta.operator_bytes_new(name),
         index: 0,
         inline_image_digest: std.Option.None,
         inline_image: std.Option.None,
@@ -5513,7 +5513,7 @@ priv fn wittest_source(bytes: Vec<u8>) -> std.Option<FrozenPath> {
     }
     let last = operations[operations.len() - 1]
     let terminator = last.index + 1
-    let even_odd = bytes_eq(last.operator, [87, 42])
+    let even_odd = pdfdelta.operator_eq_bytes(last.operator, [87, 42])
     frozenpath_new(
         move operations,
         pdfdelta.matrix_identity(),
