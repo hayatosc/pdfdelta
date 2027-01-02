@@ -66,6 +66,24 @@ def compare_case(work: Path, name: str, old_lines, new_lines, shift_new=False):
     if rust_json.read_bytes() != blood_json.read_bytes():
         raise AssertionError(f"{name}: compact JSON differs")
 
+    rust_full = work / f"{name}-rust-full.json"
+    blood_full = work / f"{name}-blood-full.json"
+    rust_full_report = run(RUST, ["flow", "--json", rust_full, "--full-json", old, new, "--quiet"])
+    blood_full_report = run(BLOOD, ["flow", "--json", blood_full, "--full-json", old, new, "--quiet"])
+    if rust_full_report != blood_full_report:
+        raise AssertionError(f"{name}: full command result differs")
+    if rust_full.read_bytes() != blood_full.read_bytes():
+        raise AssertionError(f"{name}: full JSON differs")
+
+    rust_full_gz = work / f"{name}-rust-full.json.gz"
+    blood_full_gz = work / f"{name}-blood-full.json.gz"
+    rust_full_gz_report = run(RUST, ["flow", "--json", rust_full_gz, "--full-json", old, new, "--quiet"])
+    blood_full_gz_report = run(BLOOD, ["flow", "--json", blood_full_gz, "--full-json", old, new, "--quiet"])
+    if rust_full_gz_report != blood_full_gz_report:
+        raise AssertionError(f"{name}: gzip full command result differs")
+    if gzip.decompress(rust_full_gz.read_bytes()) != gzip.decompress(blood_full_gz.read_bytes()):
+        raise AssertionError(f"{name}: gzip full JSON payload differs")
+
     rust_gz = work / f"{name}-rust.json.gz"
     blood_gz = work / f"{name}-blood.json.gz"
     rust_gz_report = run(RUST, ["flow", "--json", rust_gz, old, new, "--quiet"])

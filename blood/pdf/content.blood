@@ -712,6 +712,7 @@ pub fn parse_fragment(mut cp: ContentParser, input: [u8]) -> Vec<Operation> fail
 
 pub fn parse_fragment_into(mut cp: ContentParser, input: [u8], mut operations: Vec<Operation>) fails { PdfError } {
     operations.clear()
+    cp.operator_count = 0
     let retrying = !cp.pending_fragment.is_empty()
     let buffered: Vec<u8> = if retrying {
         let b = std.mem.take(mut cp.pending_fragment)
@@ -1019,3 +1020,16 @@ test "captures inline image entries and terminal-excluding data" {
 }
 
 
+
+
+test "operator indices reset for each content stream fragment" {
+    let parser = content_parser_new(content_limits_default(), 1000, 1000)
+    let first = parse_fragment(mut parser, std.bytes.of_str("BT ET"))?
+    let second = parse_fragment(mut parser, std.bytes.of_str("q Q"))?
+    assert first.len() == 2
+    assert first[0].index == 0
+    assert first[1].index == 1
+    assert second.len() == 2
+    assert second[0].index == 0
+    assert second[1].index == 1
+}

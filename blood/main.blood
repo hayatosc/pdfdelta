@@ -680,6 +680,8 @@ struct FlowPairResult {
     new_image_identity_pages: Vec<u64>,
     old_image_identity_rules: Vec<(u64, u8)>,
     new_image_identity_rules: Vec<(u64, u8)>,
+    old_source_document: Option<GlyphDocument>,
+    new_source_document: Option<GlyphDocument>,
 }
 
 fn flow_extract_outcome_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TextExtractionOutcome fails { PdfError } {
@@ -709,11 +711,13 @@ struct FlowExtractedSide {
     image_issue_pages: Vec<u32>,
     encoded_image_pages: Vec<(u32, str)>,
     pixel_image_pages: Vec<(u32, str)>,
+    source_document: Option<GlyphDocument>,
 }
 
-fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> FlowExtractedSide needs { std.tasks.Tasks } fails { PdfError } {
+fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64, retain_sources: bool) -> FlowExtractedSide needs { std.tasks.Tasks } fails { PdfError } {
     let outcome = flow_extract_outcome_password(data, password, move identities, limit_scale)?
-    let side = order_candidates_for_document(move outcome.document)?
+    let source_document: Option<GlyphDocument> = if retain_sources { .Some(copy_glyph_document(outcome.document.items)) } else { .None }
+    let side = order_candidates_for_document_retention(move outcome.document, retain_sources)?
     FlowExtractedSide {
         side,
         image_issue_pages: flow_image_issue_pages(outcome.issues),
@@ -721,6 +725,7 @@ fn flow_extract_side_password(data: [u8], password: Option<str>, move identities
         pixel_image_pages: outcome.pixel_image_pages.clone(),
         issues: outcome.issues,
         glyph_name_identity_pages: outcome.glyph_name_identity_pages,
+        source_document,
     }
 }
 
@@ -740,13 +745,14 @@ fn flow_extract_order_pair(
     new_password: Option<str>,
     move new_identities: Vec<(Vec<u8>, Vec<u8>)>,
     limit_scale: f64,
+    retain_sources: bool,
 ) -> FlowPairResult needs { std.tasks.Tasks } fails { PdfError } {
     let extraction_indices: Vec<u64> = [0, 1]
     let extraction_results = std.tasks.par_map(extraction_indices.view_of()) { index: u64 =>
         if index == 0 {
-            try { flow_extract_side_password(old_data, old_password, old_identities.clone(), limit_scale)? }
+            try { flow_extract_side_password(old_data, old_password, old_identities.clone(), limit_scale, retain_sources)? }
         } else {
-            try { flow_extract_side_password(new_data, new_password, new_identities.clone(), limit_scale)? }
+            try { flow_extract_side_password(new_data, new_password, new_identities.clone(), limit_scale, retain_sources)? }
         }
     }
     let new_result = pop_extraction_outcome_result(mut extraction_results)?
@@ -789,6 +795,8 @@ fn flow_extract_order_pair(
         new_image_identity_pages: new_image_pages,
         old_image_identity_rules: images.old_rules,
         new_image_identity_rules: images.new_rules,
+        old_source_document: move old_extracted.source_document,
+        new_source_document: move new_extracted.source_document,
     }
 }
 
@@ -1051,6 +1059,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             let quiet = false
             let include_tokens = false
             let include_geometry = false
+            let full_json = false
             let limit_scale = 1.0
             let old_password_file: Option<str> = .None
             let new_password_file: Option<str> = .None
@@ -1064,6 +1073,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     json_path = .Some(args[i + 1].clone())
                     i += 1
                 } else if arg == "--compact-json" {
+                } else if arg == "--full-json" {
+                    full_json = true
                 } else if arg == "--flow-json" && i + 1 < args.len() {
                     flow_json_path = .Some(args[i + 1].clone())
                     i += 1
@@ -1145,6 +1156,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     new_password,
                     new_identities.clone(),
                     limit_scale,
+                    full_json,
                 )?
                 let diff_result = diff(extracted_pair.pair.old.tokens, extracted_pair.pair.new.tokens)
                 (extracted_pair, diff_result)
@@ -1162,7 +1174,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone(), image_identity_pages: result.0.old_image_identity_pages.clone(), image_identity_rules: result.0.old_image_identity_rules.clone() }
                     let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone(), image_identity_pages: result.0.new_image_identity_pages.clone(), image_identity_rules: result.0.new_image_identity_rules.clone() }
                     if json_path is .Some(report_path) {
-                        let report = flow_compact_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting)
+                        let report = if full_json {
+                            let old_document = std.Option.view_of(result.0.old_source_document)
+                            let new_document = std.Option.view_of(result.0.new_source_document)
+                            if old_document is .Some(old_doc) {
+                                if new_document is .Some(new_doc) {
+                                    flow_full_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting, old_doc, new_doc)?
+                                } else {
+                                    fail PdfError.InvalidConfiguration
+                                }
+                            } else {
+                                fail PdfError.InvalidConfiguration
+                            }
+                        } else {
+                            flow_compact_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting)
+                        }
                         let report_bytes = std.bytes.of_str(report)
                         if report_path.ends_with(".gz") {
                             std.sys.Fs.write_atomic(report_path, std.compress.gzip.compress(report_bytes))?

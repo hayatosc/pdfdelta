@@ -387,7 +387,7 @@ fn write_glyph_name_pages_human(mut out: str, side: str, pages: [u32]) {
     std.text.push(mut out, "  ${side} glyph-name identity pages: ${bounded_pages_text(list)}\n")
 }
 
-pub fn flow_compact_json(
+fn flow_compact_report_body(
     old: TokenStream,
     new: TokenStream,
     old_side: FlowSideReport,
@@ -439,10 +439,242 @@ pub fn flow_compact_json(
     }
     let issue_counts = extraction_counts(old_side, new_side)
     let summary = "{\"comparison_complete\":${complete},\"content_changes\":${content_changes},\"difference_status\":${json_string(status)},\"formatting_only_changes\":${formatting.len()},\"new_tokens\":${new.tokens.len()},\"old_tokens\":${old.tokens.len()},\"reading_order_changes\":${stats.reading_order.changes},\"uncertain_changes\":${uncertain},\"unexamined_paint_issues\":${issue_counts.2},\"unresolved_extraction_issues\":${issue_counts.1},\"unsupported_extraction_issues\":${issue_counts.0}}"
-    let report = "{\"changes\":${join_json_objects(changes)},\"comparison_scope\":{\"images_compared\":false,\"supported_text\":true},\"difference_status\":${json_string(status)},\"engine\":\"flow\",\"exit_basis\":${json_string(exit_basis)},\"extraction\":{\"issues\":${extraction_issues_json(old_side, new_side)},\"new_complete\":${side_complete(new_side, new)},\"old_complete\":${side_complete(old_side, old)}},\"flow_summary\":{\"layout_only_changes\":${stats.layout_only.changes},\"layout_only_new_tokens\":${stats.layout_only.new_tokens},\"layout_only_old_tokens\":${stats.layout_only.old_tokens},\"reading_order_changes\":${stats.reading_order.changes},\"reading_order_new_tokens\":${stats.reading_order.new_tokens},\"reading_order_old_tokens\":${stats.reading_order.old_tokens}},\"formatting_only_changes\":${join_json_objects(formatting_items)},\"reading_order_changes\":${join_json_objects(reading_order)},\"schema_version\":13,\"summary\":${summary}}"
+    "{\"changes\":${join_json_objects(changes)},\"comparison_scope\":{\"images_compared\":false,\"supported_text\":true},\"difference_status\":${json_string(status)},\"engine\":\"flow\",\"exit_basis\":${json_string(exit_basis)},\"extraction\":{\"issues\":${extraction_issues_json(old_side, new_side)},\"new_complete\":${side_complete(new_side, new)},\"old_complete\":${side_complete(old_side, old)}},\"flow_summary\":{\"layout_only_changes\":${stats.layout_only.changes},\"layout_only_new_tokens\":${stats.layout_only.new_tokens},\"layout_only_old_tokens\":${stats.layout_only.old_tokens},\"reading_order_changes\":${stats.reading_order.changes},\"reading_order_new_tokens\":${stats.reading_order.new_tokens},\"reading_order_old_tokens\":${stats.reading_order.old_tokens}},\"formatting_only_changes\":${join_json_objects(formatting_items)},\"reading_order_changes\":${join_json_objects(reading_order)},\"schema_version\":13,\"summary\":${summary}}"
+}
+
+pub fn flow_compact_json(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+) -> str {
+    let report = flow_compact_report_body(old, new, old_side, new_side, diff, assessments, formatting)
     "{\"artifact_format\":\"pdfdelta-native-compact\",\"artifact_version\":3,\"engine\":\"flow\",\"omitted_fields\":{\"sources\":\"compact reports omit per-glyph sources; use --full-json\"},\"report\":${report},\"source_schema_version\":13}"
 }
 
+
+
+// ---------------------------------------------------------------------------
+// Full native report source provenance
+// ---------------------------------------------------------------------------
+
+fn flow_hex_digit(nibble: u8) -> str {
+    match nibble {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+fn flow_hex_push(mut out: str, byte: u8) {
+    std.text.push(mut out, flow_hex_digit(byte >> 4))
+    std.text.push(mut out, flow_hex_digit(byte & 15))
+}
+
+fn flow_hex_bytes(bytes: [u8]) -> str {
+    let out = ""
+    for byte in bytes {
+        flow_hex_push(mut out, byte)
+    }
+    out
+}
+
+fn flow_raw_code_hex(code: RawGlyphCode) -> str {
+    let out = ""
+    for i in 0..code.len.to_u64() {
+        flow_hex_push(mut out, code.bytes[i])
+    }
+    out
+}
+
+fn flow_render_mode_label(mode: TextRenderMode) -> str {
+    match mode {
+        TextRenderMode.Fill => "fill",
+        TextRenderMode.Stroke => "stroke",
+        TextRenderMode.FillAndStroke => "fill_and_stroke",
+        TextRenderMode.Invisible => "invisible",
+        TextRenderMode.FillAndClip => "fill_and_clip",
+        TextRenderMode.StrokeAndClip => "stroke_and_clip",
+        TextRenderMode.FillStrokeAndClip => "fill_stroke_and_clip",
+        TextRenderMode.Clip => "clip",
+    }
+}
+
+fn flow_crop_status_label(status: GlyphCropStatus) -> str {
+    match status {
+        GlyphCropStatus.Inside => "inside",
+        GlyphCropStatus.PartiallyOutside => "partially_outside",
+        GlyphCropStatus.Outside => "outside",
+    }
+}
+
+fn flow_path_clip_status_label(status: GlyphPathClipStatus) -> str {
+    match status {
+        GlyphPathClipStatus.Unclipped => "unclipped",
+        GlyphPathClipStatus.Inside => "inside",
+        GlyphPathClipStatus.PartiallyOutside => "partially_outside",
+        GlyphPathClipStatus.Outside => "outside",
+    }
+}
+
+fn flow_glyph_identity_label(source: GlyphIdentitySource) -> str {
+    match source {
+        GlyphIdentitySource.Name => "name",
+        GlyphIdentitySource.Outline => "outline",
+        GlyphIdentitySource.Program => "program",
+    }
+}
+
+fn flow_source_text_json(text: DecodedText) -> str {
+    match text {
+        DecodedText.Mapped(mapped) => "{\"mapped\":${json_string(mapped)}}",
+        DecodedText.Unmapped(unmapped) => {
+            let data = unmapped.view()
+            let identity = flow_glyph_identity_label(font_hash_identity_source(data.font_hash))
+            "{\"unmapped\":{\"identity\":${json_string(identity)},\"font_hash\":${json_string(flow_hex_bytes(data.font_hash))},\"glyph_id\":${data.glyph_id}}}"
+        },
+    }
+}
+
+fn flow_source_glyph_json(glyph: Glyph) -> str {
+    "{\"kind\":\"glyph\",\"glyph_id\":${glyph.id},\"page\":${glyph.page + 1},\"text\":${flow_source_text_json(glyph.text)},\"raw_code_hex\":${json_string(flow_raw_code_hex(glyph.raw_code))},\"bbox\":{\"min\":{\"x\":${json_f64(glyph.bbox.min.x)},\"y\":${json_f64(glyph.bbox.min.y)}},\"max\":{\"x\":${json_f64(glyph.bbox.max.x)},\"y\":${json_f64(glyph.bbox.max.y)}}},\"baseline\":{\"x\":${json_f64(glyph.baseline.x)},\"y\":${json_f64(glyph.baseline.y)}},\"direction\":{\"x\":${json_f64(glyph.direction.x)},\"y\":${json_f64(glyph.direction.y)}},\"font\":{\"id\":${glyph.font_id},\"size\":${json_f64(glyph.font_size)}},\"render_order\":${glyph.render_order},\"render_mode\":${json_string(flow_render_mode_label(glyph.render_mode))},\"crop_status\":${json_string(flow_crop_status_label(glyph.crop_status))},\"path_clip_status\":${json_string(flow_path_clip_status_label(glyph.path_clip_status))},\"content_stream\":{\"object_number\":${glyph.provenance.content_stream.object_number},\"generation\":${glyph.provenance.content_stream.generation}},\"operator_index\":${glyph.provenance.operator_index}}"
+}
+
+struct FullGlyphAccounting {
+    extracted: u64,
+    visible: u64,
+    token_referenced: u64,
+    excluded: Vec<(u64, u32, str)>,
+    furniture: u64,
+    whitespace: u64,
+    invisible: u64,
+    shared: u64,
+    unreferenced: u64,
+}
+
+fn flow_full_glyph_index(document: GlyphDocument) -> Map<u64, u64> {
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..document.items.len() {
+        index.insert(document.items[i].id, i)
+    }
+    index
+}
+
+fn flow_full_accounting(document: GlyphDocument, stream: TokenStream) -> FullGlyphAccounting fails { PdfError } {
+    if stream.source_glyphs.len() != stream.tokens.len() {
+        fail PdfError.InvalidConfiguration
+    }
+    let index = flow_full_glyph_index(document)
+    let counts: Map<u64, u64> = Map.new()
+    for sources in stream.source_glyphs {
+        for glyph in sources {
+            if (index.get(glyph) ?? u64.MAX) == u64.MAX {
+                fail PdfError.InvalidConfiguration
+            }
+            counts.insert(glyph, (counts.get(glyph) ?? 0) + 1)
+        }
+    }
+    let furniture_ids: std.Set<u64> = std.Set.new()
+    for line in stream.furniture {
+        for glyph in line.glyphs {
+            furniture_ids.insert(glyph)
+        }
+    }
+    let accounting = FullGlyphAccounting {
+        extracted: document.items.len(),
+        visible: 0,
+        token_referenced: 0,
+        excluded: [],
+        furniture: 0,
+        whitespace: 0,
+        invisible: 0,
+        shared: 0,
+        unreferenced: 0,
+    }
+    for glyph in document.items {
+        let visible = glyph_is_comparison_visible(glyph)
+        let count = counts.get(glyph.id) ?? 0
+        if !visible {
+            if count != 0 {
+                fail PdfError.InvalidConfiguration
+            }
+            accounting.invisible += 1
+            accounting.excluded.push((glyph.id, glyph.page, "invisible"))
+            continue
+        }
+        accounting.visible += 1
+        if count > 1 {
+            accounting.shared += 1
+            accounting.excluded.push((glyph.id, glyph.page, "shared_source"))
+        } else if count == 1 {
+            accounting.token_referenced += 1
+        } else if furniture_ids.contains(glyph.id) {
+            accounting.furniture += 1
+            accounting.excluded.push((glyph.id, glyph.page, "furniture"))
+        } else {
+            accounting.whitespace += 1
+            accounting.excluded.push((glyph.id, glyph.page, "whitespace"))
+        }
+    }
+    accounting.excluded.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    accounting
+}
+
+fn flow_accounting_json(accounting: FullGlyphAccounting) -> str {
+    let excluded: Vec<str> = []
+    for glyph in accounting.excluded {
+        excluded.push("{\"glyph_id\":${glyph.0},\"page\":${glyph.1 + 1},\"reason\":${json_string(glyph.2)}}")
+    }
+    "{\"extracted\":${accounting.extracted},\"visible\":${accounting.visible},\"token_referenced\":${accounting.token_referenced},\"excluded\":${join_json_objects(excluded)},\"excluded_counts\":{\"furniture\":${accounting.furniture},\"whitespace\":${accounting.whitespace},\"invisible\":${accounting.invisible},\"shared\":${accounting.shared},\"unreferenced\":${accounting.unreferenced}}}"
+}
+
+fn flow_token_sources_json(document: GlyphDocument, stream: TokenStream) -> str fails { PdfError } {
+    let index = flow_full_glyph_index(document)
+    let out = "["
+    for token_index in 0..stream.tokens.len() {
+        if token_index > 0 { std.text.push(mut out, ",") }
+        let token = stream.tokens[token_index]
+        std.text.push(mut out, "{\"token\":${token_index},\"text\":${json_string(token.text)},\"page\":${token.page + 1},\"sources\":[")
+        if token_index < stream.source_glyphs.len() {
+            let sources = stream.source_glyphs[token_index]
+            for source_index in 0..sources.len() {
+                if source_index > 0 { std.text.push(mut out, ",") }
+                let glyph_index = index.get(sources[source_index]) ?? u64.MAX
+                if glyph_index == u64.MAX {
+                    fail PdfError.InvalidConfiguration
+                }
+                std.text.push(mut out, flow_source_glyph_json(document.items[glyph_index]))
+            }
+        }
+        std.text.push(mut out, "]}")
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+pub fn flow_full_json(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+    old_document: GlyphDocument,
+    new_document: GlyphDocument,
+) -> str fails { PdfError } {
+    let report = flow_compact_report_body(old, new, old_side, new_side, diff, assessments, formatting)
+    let report_core = report[0..report.len() - 1]
+    let old_accounting = flow_full_accounting(old_document, old)?
+    let new_accounting = flow_full_accounting(new_document, new)?
+    let old_sources = flow_token_sources_json(old_document, old)?
+    let new_sources = flow_token_sources_json(new_document, new)?
+    "{\"artifact_format\":\"pdfdelta-native-full\",\"artifact_version\":2,\"source_schema_version\":13,\"omitted_fields\":{},\"report\":${report_core},\"token_sources\":{\"old\":${old_sources},\"new\":${new_sources}},\"glyph_accounting\":{\"old\":${flow_accounting_json(old_accounting)},\"new\":${flow_accounting_json(new_accounting)}}}}"
+}
 
 // ---------------------------------------------------------------------------
 // `pdfdelta-flow/1` diagnostic report

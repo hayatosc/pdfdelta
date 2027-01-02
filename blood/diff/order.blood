@@ -65,6 +65,7 @@ pub struct SideCandidates {
     pub visible: GlyphDocument,
     pub paint_inventory: Vec<NonTextPaint>,
     pub built: Vec<u32>,
+    pub retain_sources: bool = false,
 }
 
 fn ord_f64_total_key(x: f64) -> u64 {
@@ -455,6 +456,10 @@ fn layout_inputs_equal(lines: [pdfdelta.Line], blocks: [pdfdelta.Block], stream_
 }
 
 pub fn order_candidates_for_document(move document: GlyphDocument) -> SideCandidates needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    order_candidates_for_document_retention(move document, false)?
+}
+
+pub fn order_candidates_for_document_retention(move document: GlyphDocument, retain_sources: bool) -> SideCandidates needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
     let paint_inventory = clone_paint_inventory(document.non_text_paint_bounds)
     let visible = visible_document(move document)
     let lines = pdfdelta.reconstruct_lines_parallel(visible, pdfdelta.line_options_default())?
@@ -464,14 +469,14 @@ pub fn order_candidates_for_document(move document: GlyphDocument) -> SideCandid
     let stream: TokenStream = TokenStream { tokens: [], source_glyphs: [], furniture: [], conservation: Conservation { visible: 0, used: 0, pages: [] } }
     let stream_is_layout = layout_inputs_equal(lines, blocks, stream_parts.0, stream_parts.1)
     if stream_is_layout {
-        layout = token_stream_from_visible_layout_inputs_parallel_options(visible, lines, blocks, false)?
+        layout = token_stream_from_visible_layout_inputs_parallel_retention(visible, lines, blocks, false, retain_sources)?
     } else {
         let indices: Vec<u64> = [0, 1]
         let results = std.tasks.par_map(indices.view_of()) { index: u64 =>
             if index == 0 {
-                try { token_stream_from_visible_layout_inputs_parallel_options(visible, lines, blocks, false)? }
+                try { token_stream_from_visible_layout_inputs_parallel_retention(visible, lines, blocks, false, retain_sources)? }
             } else {
-                try { token_stream_from_visible_layout_inputs_parallel_options(visible, stream_parts.0, stream_parts.1, false)? }
+                try { token_stream_from_visible_layout_inputs_parallel_retention(visible, stream_parts.0, stream_parts.1, false, retain_sources)? }
             }
         }
         let stream_result = pop_token_stream_result(mut results)?
@@ -485,6 +490,7 @@ pub fn order_candidates_for_document(move document: GlyphDocument) -> SideCandid
         visible: move visible,
         paint_inventory,
         built: [],
+        retain_sources,
     }
 }
 
@@ -1442,7 +1448,7 @@ pub fn side_add_baseline(move side: SideCandidates, pages: [u32]) -> SideCandida
     let visible = std.mem.replace(mut side.visible, GlyphDocument { items: [], vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] })
     let filtered = filter_visible_pages(move visible, wanted)
     let parts = baseline_layout(filtered)
-    side.candidates.baseline = token_stream_from_layout_inputs_parallel_options(move filtered, parts.0, parts.1, false)?
+    side.candidates.baseline = token_stream_from_layout_inputs_parallel_retention(move filtered, parts.0, parts.1, false, side.retain_sources)?
     side.built = wanted
     side
 }

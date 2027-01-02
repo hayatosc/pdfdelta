@@ -3114,7 +3114,7 @@ test "stream from layout marks page breaks between blocks" {
     assert !stream.tokens[1].page_break_after
 }
 
-priv fn copy_glyph_document(items: [Glyph]) -> GlyphDocument {
+pub fn copy_glyph_document(items: [Glyph]) -> GlyphDocument {
     let owned: Vec<Glyph> = []
     for i in 0..items.len() {
         owned.push(clone_glyph(items[i]))
@@ -3886,6 +3886,17 @@ fn token_stream_from_normalized_inputs_options(
     parallel: bool,
     strip_furniture: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    token_stream_from_normalized_inputs_retention(move visible, norm_lines, norm_blocks, parallel, strip_furniture, false)?
+}
+
+fn token_stream_from_normalized_inputs_retention(
+    move visible: GlyphDocument,
+    norm_lines: [pdfdelta.Line],
+    norm_blocks: [pdfdelta.Block],
+    parallel: bool,
+    strip_furniture: bool,
+    retain_sources: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
     let comparable = if parallel {
         pdfdelta.normalize_blocks_for_diff_parallel(visible, norm_lines, norm_blocks)?
     } else {
@@ -3894,7 +3905,7 @@ fn token_stream_from_normalized_inputs_options(
     let filtered = visible_document(move visible)
     let glyphs = glyph_lookup_new(filtered.items)
     let conservation = conservation_of(filtered)
-    stream_from_layout_parallel(filtered, glyphs, conservation, comparable, strip_furniture, false)?
+    stream_from_layout_parallel(filtered, glyphs, conservation, comparable, strip_furniture, retain_sources)?
 }
 
 fn token_stream_from_normalized_inputs(
@@ -3931,10 +3942,20 @@ pub fn token_stream_from_visible_layout_inputs_parallel_options(
     layout_blocks: [pdfdelta.Block],
     strip_furniture: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    token_stream_from_visible_layout_inputs_parallel_retention(visible, lines, layout_blocks, strip_furniture, false)?
+}
+
+pub fn token_stream_from_visible_layout_inputs_parallel_retention(
+    visible: GlyphDocument,
+    lines: [pdfdelta.Line],
+    layout_blocks: [pdfdelta.Block],
+    strip_furniture: bool,
+    retain_sources: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
     let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, lines, layout_blocks)?
     let glyphs = glyph_lookup_new(visible.items)
     let conservation = conservation_of(visible)
-    stream_from_layout_parallel(visible, glyphs, conservation, comparable, strip_furniture, false)?
+    stream_from_layout_parallel(visible, glyphs, conservation, comparable, strip_furniture, retain_sources)?
 }
 
 pub fn token_stream_from_layout_inputs_parallel_options(
@@ -3944,6 +3965,16 @@ pub fn token_stream_from_layout_inputs_parallel_options(
     strip_furniture: bool,
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
     token_stream_from_normalized_inputs_options(move visible, lines, layout_blocks, true, strip_furniture)?
+}
+
+pub fn token_stream_from_layout_inputs_parallel_retention(
+    move visible: GlyphDocument,
+    lines: [pdfdelta.Line],
+    layout_blocks: [pdfdelta.Block],
+    strip_furniture: bool,
+    retain_sources: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    token_stream_from_normalized_inputs_retention(move visible, lines, layout_blocks, true, strip_furniture, retain_sources)?
 }
 
 priv fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
