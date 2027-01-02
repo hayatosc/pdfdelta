@@ -15,6 +15,7 @@ class Mutation:
     old: str
     new: str
     test_filter: str
+    occurrence: int = 1
 
 MUTATIONS = [
     Mutation(
@@ -43,6 +44,7 @@ MUTATIONS = [
         "event.canonical_range.start <= start && start <= event.canonical_range.end",
         "event.canonical_range.start <= start && start < event.canonical_range.end",
         "verify normalization masks match brute force",
+        2,
     ),
     Mutation(
         "hypot-correction-sign",
@@ -61,15 +63,15 @@ MUTATIONS = [
     Mutation(
         "token-font-size-equality-inverted",
         "extract/tokens.blood",
-        "        } else if (size_bits ?? 0) != bits {",
-        "        } else if (size_bits ?? 0) == bits {",
+        "            } else if (size_bits ?? 0) != list[i].first {",
+        "            } else if (size_bits ?? 0) == list[i].first {",
         "formatting evidence",
     ),
     Mutation(
         "token-normalization-and",
         "extract/tokens.blood",
-        "normalization = normalization | (if index < block.normalization.len()",
-        "normalization = normalization & (if index < block.normalization.len()",
+        "normalization = normalization | (if next_event.index < block.normalization.len()",
+        "normalization = normalization & (if next_event.index < block.normalization.len()",
         "formatting evidence",
     ),
     Mutation(
@@ -77,10 +79,10 @@ MUTATIONS = [
         "extract/tokens.blood",
         """            uncertain: true,
             line_break_after: false,
-            font_size: .Some(glyph.font_size),""",
+            page_break_after: false,""",
         """            uncertain: false,
             line_break_after: false,
-            font_size: .Some(glyph.font_size),""",
+            page_break_after: false,""",
         "stream fallback emits",
     ),
     Mutation(
@@ -99,7 +101,10 @@ def run_mutation(mut: Mutation, full: bool, timeout: int) -> tuple[bool, str]:
     text = original.decode()
     if mut.old not in text:
         return False, "pattern-missing"
-    mutated = text.replace(mut.old, mut.new, 1)
+    parts = text.split(mut.old)
+    if len(parts) <= mut.occurrence:
+        return False, "pattern-missing"
+    mutated = mut.old.join(parts[:mut.occurrence]) + mut.new + mut.old.join(parts[mut.occurrence:])
     command = ["mise", "exec", "--", "blood", "test"]
     if not full:
         command += ["-k", mut.test_filter]

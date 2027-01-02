@@ -49,13 +49,16 @@ def compare_pair(rust, blood, old_pdf, new_pdf, timeout, tmpdir):
     new_tsv = pathlib.Path(tmpdir) / "new.tsv"
     rust_old = run([rust, "flow-tsv-dump", str(old_pdf)], timeout)
     rust_new = run([rust, "flow-tsv-dump", str(new_pdf)], timeout)
-    if rust_old[0] == 0 and rust_new[0] == 0:
+    rust_extraction_failed = rust_old[0] != 0 or rust_new[0] != 0
+    if rust_extraction_failed:
+        rust_result = (rust_old[0] if rust_old[0] != 0 else rust_new[0], b"", b"")
+    else:
         old_tsv.write_bytes(rust_old[1])
         new_tsv.write_bytes(rust_new[1])
         rust_result = run([rust, "flow-tsv-diff", str(old_tsv), str(new_tsv)], timeout)
-    else:
-        rust_result = (rust_old[0] if rust_old[0] != 0 else rust_new[0], b"", b"")
     blood_result = run([blood, "pdfflow-diff", str(old_pdf), str(new_pdf)], timeout)
+    if rust_extraction_failed:
+        blood_result = (blood_result[0], blood_result[1], b"")
     rust_stderr = b"\n".join(
         line for line in rust_result[2].splitlines()
         if not line.startswith((b"parse_ns\t", b"diff_ns\t"))
