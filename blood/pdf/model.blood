@@ -274,6 +274,39 @@ pub struct ExtractionLimits {
     pub max_vector_lines: u64,
 }
 
+fn extraction_scaled_limit(value: u64, scale: f64) -> u64 {
+    let scaled = value.to_f64() * scale
+    let maximum = 18446744073709551615.0
+    if scaled >= maximum {
+        18446744073709551615
+    } else {
+        scaled.to_u64()
+    }
+}
+
+pub fn extraction_limits_scaled_default(scale: f64) -> ExtractionLimits fails { pdfdelta.PdfError } {
+    if !std.f64.is_finite(scale) || scale < 1.0 {
+        fail pdfdelta.PdfError.InvalidConfiguration
+    }
+    let limits = extraction_limits_default()
+    ExtractionLimits {
+        max_glyphs: extraction_scaled_limit(limits.max_glyphs, scale),
+        max_form_depth: limits.max_form_depth,
+        max_nesting_depth: limits.max_nesting_depth,
+        max_operators: extraction_scaled_limit(limits.max_operators, scale),
+        max_stream_invocations: extraction_scaled_limit(limits.max_stream_invocations, scale),
+        max_total_decoded_bytes: extraction_scaled_limit(limits.max_total_decoded_bytes, scale),
+        max_operand_stack: limits.max_operand_stack,
+        max_array_elements: limits.max_array_elements,
+        max_operand_nodes: extraction_scaled_limit(limits.max_operand_nodes, scale),
+        max_fonts: extraction_scaled_limit(limits.max_fonts, scale),
+        max_cmap_entries: extraction_scaled_limit(limits.max_cmap_entries, scale),
+        max_cid_width_entries: extraction_scaled_limit(limits.max_cid_width_entries, scale),
+        max_string_bytes: extraction_scaled_limit(limits.max_string_bytes, scale),
+        max_vector_lines: extraction_scaled_limit(limits.max_vector_lines, scale),
+    }
+}
+
 pub fn extraction_limits_default() -> ExtractionLimits {
     ExtractionLimits {
         max_glyphs: 5000000,

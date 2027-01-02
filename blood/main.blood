@@ -402,9 +402,9 @@ fn cli_parse_font_identity(value: str, mut identities: Vec<(Vec<u8>, Vec<u8>)>) 
 }
 
 /// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
-fn flow_extract_stream_password(data: [u8], password: Option<str>) -> TokenStream needs { std.tasks.Tasks } fails { PdfError } {
+fn flow_extract_stream_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TokenStream needs { std.tasks.Tasks } fails { PdfError } {
     let pdf = backend_load_with_password(data, parse_limits_default(), password)?
-    let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
+    let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
     if outcome.issues.len() > 0 {
         fail PdfError.UnresolvedContent
     }
@@ -412,11 +412,11 @@ fn flow_extract_stream_password(data: [u8], password: Option<str>) -> TokenStrea
 }
 
 fn flow_extract_tokens_password(data: [u8], password: Option<str>) -> Vec<Token> needs { std.tasks.Tasks } fails { PdfError } {
-    flow_extract_stream_password(data, password)?.tokens
+    flow_extract_stream_password(data, password, [], 1.0)?.tokens
 }
 
 fn flow_extract_tokens(data: [u8]) -> Vec<Token> needs { std.tasks.Tasks } fails { PdfError } {
-    flow_extract_stream_password(data, .None)?.tokens
+    flow_extract_stream_password(data, .None, [], 1.0)?.tokens
 }
 
 fn extraction_outcome_from_error(error: PdfError) -> TextExtractionOutcome fails { PdfError } {
@@ -649,23 +649,44 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
     if args.len() >= 3 && args[0] == "flow" {
         return try {
             let json_path: Option<str> = .None
+            let output_path: Option<str> = .None
             let quiet = false
+            let limit_scale = 1.0
             let old_password_file: Option<str> = .None
             let new_password_file: Option<str> = .None
+            let old_identities: Vec<(Vec<u8>, Vec<u8>)> = []
+            let new_identities: Vec<(Vec<u8>, Vec<u8>)> = []
             let inputs: Vec<str> = []
             let i: u64 = 1
             while i < args.len() {
                 let arg = args[i]
-                if arg == "--json" && i + 1 < args.len() {
+                if (arg == "--json" || arg == "-j") && i + 1 < args.len() {
                     json_path = .Some(args[i + 1].clone())
                     i += 1
-                } else if arg == "--quiet" {
+                } else if arg == "--compact-json" {
+                } else if (arg == "--output" || arg == "-o") && i + 1 < args.len() {
+                    output_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--quiet" || arg == "-q" {
                     quiet = true
+                } else if arg == "--limit-scale" && i + 1 < args.len() {
+                    limit_scale = try {
+                        std.num.parse_f64(args[i + 1])?
+                    } catch {
+                        std.Malformed { .. } => fail PdfError.InvalidConfiguration,
+                    }
+                    i += 1
                 } else if arg == "--old-password-file" && i + 1 < args.len() {
                     old_password_file = .Some(args[i + 1].clone())
                     i += 1
                 } else if arg == "--new-password-file" && i + 1 < args.len() {
                     new_password_file = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--old-font-identity" && i + 1 < args.len() {
+                    cli_parse_font_identity(args[i + 1], mut old_identities)?
+                    i += 1
+                } else if arg == "--new-font-identity" && i + 1 < args.len() {
+                    cli_parse_font_identity(args[i + 1], mut new_identities)?
                     i += 1
                 } else if !(arg.len() >= 2 && std.bytes.of_str(arg)[0] == 45 && std.bytes.of_str(arg)[1] == 45) {
                     inputs.push(arg.clone())
@@ -689,14 +710,20 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     return 2
                 }
             }
+            if output_path is .Some(report_path) {
+                if cli_paths_refer_to_same_file(report_path, old_path) || cli_paths_refer_to_same_file(report_path, new_path) {
+                    write_stderr("refusing text output because it refers to an input PDF\n")
+                    return 2
+                }
+            }
             let old_password = cli_read_optional_password_file(old_password_file)?
             let new_password = cli_read_optional_password_file(new_password_file)?
             let old_bytes = cli_read_input(old_path)?
             let new_bytes = cli_read_input(new_path)?
             let result = provide { std.tasks.PoolTasks } {
                 let extracted = all {
-                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(old_bytes), old_password)? },
-                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(new_bytes), new_password)? },
+                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(old_bytes), old_password, old_identities.clone(), limit_scale)? },
+                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(new_bytes), new_password, new_identities.clone(), limit_scale)? },
                 }
                 let old_stream = extracted.0?
                 let new_stream = extracted.1?
@@ -719,7 +746,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                         let report = flow_compact_json(result.0, result.1, d, assessments, formatting)
                         std.sys.Fs.write_atomic(report_path, std.bytes.of_str(report))?
                     }
-                    if !quiet {
+                    if output_path is .Some(report_path) {
+                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0, result.1, d, assessments, formatting)))?
+                    } else if !quiet {
                         write_stdout(flow_human_report(result.0, result.1, d, assessments, formatting))?
                     }
                     if detected { 1 } else { 0 }
@@ -892,8 +921,8 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             let new_bytes = std.sys.Fs.read_regular_bounded(args[2], MAX_DUMP_BYTES)?
             let result = provide { std.tasks.PoolTasks } {
                 let extracted = all {
-                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(old_bytes), .None)? },
-                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(new_bytes), .None)? },
+                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(old_bytes), .None, [], 1.0)? },
+                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(new_bytes), .None, [], 1.0)? },
                 }
                 let old_stream = extracted.0?
                 let new_stream = extracted.1?
