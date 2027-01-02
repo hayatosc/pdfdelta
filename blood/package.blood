@@ -1,0 +1,8 @@
+Package {
+    name: "pdfdelta-blood"
+    version: "0.1.0"
+    entry: "pdfdelta.main"
+    caps: [.Env, .Fs, .Stdio, .Scheduler, .Process, .Clock]
+    test_caps: [.Env, .Fs, .Stdio, .Scheduler, .Process, .Clock]
+    deps: [Dep { name: "verify", source: .Blood }, Dep { name: "image", source: .Blood }]
+}

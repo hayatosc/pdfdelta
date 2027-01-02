@@ -77,6 +77,44 @@ enum Command {
         #[arg(long, value_name = "DIR")]
         dump_edited: Option<PathBuf>,
     },
+    /// Dump the comparison token stream of one PDF in the TSV exchange format.
+    ///
+    /// The dump feeds reimplementations of the token-stream diff engine (for
+    /// example the Blood port under `blood/`) with inputs identical to the
+    /// ones the Rust engine consumes.
+    FlowTsvDump {
+        /// PDF input.
+        input: PathBuf,
+        /// Optional PDF password.
+        password: Option<String>,
+    },
+    /// Diff two token-stream TSV dumps and print the canonical script encoding.
+    FlowTsvDiff {
+        /// Old token stream dump.
+        old: PathBuf,
+        /// New token stream dump.
+        new: PathBuf,
+    },
+    /// Dump the canonical object-level oracle of one PDF.
+    ///
+    /// Cross-language PDF parser ports validate their object, xref, and
+    /// stream layers byte-for-byte against this dump.
+    FlowObjDump {
+        /// PDF input.
+        input: PathBuf,
+        /// Optional PDF password.
+        password: Option<String>,
+    },
+    /// Dump the extracted glyph inventory of one PDF in the TSV oracle format.
+    ///
+    /// Cross-language extraction ports validate against this before line or
+    /// block reconstruction enters the comparison.
+    FlowGlyphDump {
+        /// PDF input.
+        input: PathBuf,
+        /// Optional PDF password.
+        password: Option<String>,
+    },
     /// Audit an exported agent review bundle and measure what it costs to read.
     ///
     /// Runs no model and calls no external service; the figures are bytes.
@@ -524,6 +562,56 @@ fn main() -> ExitCode {
             for (reason, count) in &summary.skips {
                 eprintln!("flow-metamorphic skip: {reason}: {count}");
             }
+            Ok(0)
+        })(),
+        Some(Command::FlowTsvDump { input, password }) => (|| {
+            let dump =
+                pdfdelta_bench::flow_tsv::dump_tokens_with_password(&input, password.as_deref())
+                    .map_err(|error| error.to_string())?;
+            stdout
+                .write_all(dump.as_bytes())
+                .map_err(|error| format!("cannot write token dump: {error}"))?;
+            Ok(0)
+        })(),
+        Some(Command::FlowObjDump { input, password }) => (|| {
+            let dump =
+                pdfdelta_bench::obj_dump::dump_objects_with_password(&input, password.as_deref())
+                    .map_err(|error| error.to_string())?;
+            stdout
+                .write_all(dump.as_bytes())
+                .map_err(|error| format!("cannot write object dump: {error}"))?;
+            Ok(0)
+        })(),
+        Some(Command::FlowGlyphDump { input, password }) => (|| {
+            let dump =
+                pdfdelta_bench::flow_tsv::dump_glyphs_with_password(&input, password.as_deref())
+                    .map_err(|error| error.to_string())?;
+            stdout
+                .write_all(dump.as_bytes())
+                .map_err(|error| format!("cannot write glyph dump: {error}"))?;
+            Ok(0)
+        })(),
+        Some(Command::FlowTsvDiff { old, new }) => (|| {
+            let old_text = fs::read_to_string(&old)
+                .map_err(|error| format!("cannot read {}: {error}", old.display()))?;
+            let new_text = fs::read_to_string(&new)
+                .map_err(|error| format!("cannot read {}: {error}", new.display()))?;
+            let parse_start = std::time::Instant::now();
+            let old_tokens = pdfdelta_bench::flow_tsv::parse_tokens(&old_text)
+                .map_err(|error| error.to_string())?;
+            let new_tokens = pdfdelta_bench::flow_tsv::parse_tokens(&new_text)
+                .map_err(|error| error.to_string())?;
+            let diff_start = std::time::Instant::now();
+            let diff = pdfdelta_diff::diff(&old_tokens, &new_tokens)
+                .map_err(|error| format!("flow diff failed verification: {error}"))?;
+            let diff_end = std::time::Instant::now();
+            let report = pdfdelta_bench::flow_tsv::render_diff(&diff);
+            stdout
+                .write_all(report.as_bytes())
+                .map_err(|error| format!("cannot write diff report: {error}"))?;
+            let parse_ns = diff_start.duration_since(parse_start).as_nanos();
+            let diff_ns = diff_end.duration_since(diff_start).as_nanos();
+            eprintln!("parse_ns\t{parse_ns}\ndiff_ns\t{diff_ns}");
             Ok(0)
         })(),
         Some(Command::AuditAgentReview {

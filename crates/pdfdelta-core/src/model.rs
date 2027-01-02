@@ -16,6 +16,50 @@ pub struct Rect {
     pub max: Vec2,
 }
 
+/// Deterministic Euclidean length used wherever extraction behavior depends on
+/// a floating-point result. This is the corrected-fused `MyHypot4` algorithm
+/// from Carlos F. Borges, "An Improved Algorithm for hypot(a,b)"
+/// (<https://arxiv.org/abs/1904.09481>), with power-of-two scaling for extreme
+/// operands.
+pub(crate) fn deterministic_hypot(x: f64, y: f64) -> f64 {
+    if !x.is_finite() || !y.is_finite() {
+        if x.is_infinite() || y.is_infinite() {
+            return f64::INFINITY;
+        }
+        return x + y;
+    }
+    let ax = x.abs().max(y.abs());
+    let ay = x.abs().min(y.abs());
+    let scale = f64::from_bits(0x1a70_0000_0000_0000);
+    let large = f64::from_bits(0x5fe0_0000_0000_0000);
+    let tiny = f64::from_bits(0x2340_0000_0000_0000);
+    let epsilon_ratio = f64::from_bits(0x3c90_0000_0000_0000);
+    if ax > large {
+        if ay <= ax * epsilon_ratio {
+            return ax + ay;
+        }
+        return deterministic_hypot_kernel(ax * scale, ay * scale) / scale;
+    }
+    if ay < tiny {
+        if ax >= ay / epsilon_ratio {
+            return ax + ay;
+        }
+        return deterministic_hypot_kernel(ax / scale, ay / scale) * scale;
+    }
+    if ay <= ax * epsilon_ratio {
+        return ax + ay;
+    }
+    deterministic_hypot_kernel(ax, ay)
+}
+
+fn deterministic_hypot_kernel(ax: f64, ay: f64) -> f64 {
+    let h = ax.mul_add(ax, ay * ay).sqrt();
+    let h_sq = h * h;
+    let ax_sq = ax * ax;
+    let correction = (-ay).mul_add(ay, h_sq - ax_sq) + h.mul_add(h, -h_sq) - ax.mul_add(ax, -ax_sq);
+    h - correction / (2.0 * h)
+}
+
 #[derive(
     Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
 )]
@@ -663,4 +707,25 @@ pub(crate) fn is_cjk(scalar: char) -> bool {
             | '\u{20000}'..='\u{2ffff}'
             | '\u{30000}'..='\u{3134f}'
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::deterministic_hypot;
+
+    #[test]
+    fn deterministic_hypot_matches_corrected_unfused_rounding() {
+        assert_eq!(
+            deterministic_hypot(2.9997, 9.0).to_bits(),
+            0x4022_f935_bd07_b0ec
+        );
+    }
+
+    #[test]
+    fn deterministic_hypot_handles_zero_infinity_and_tiny_operands() {
+        assert_eq!(deterministic_hypot(0.0, 0.0), 0.0);
+        assert_eq!(deterministic_hypot(3.0, 4.0), 5.0);
+        assert_eq!(deterministic_hypot(f64::INFINITY, 1.0), f64::INFINITY);
+        assert_eq!(deterministic_hypot(5e-324, 0.0), 5e-324);
+    }
 }

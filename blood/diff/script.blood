@@ -1,0 +1,1075 @@
+/// Edit-script construction from an equal-token spine, ported from
+/// `crates/pdfdelta-diff/src/script.rs`.
+///
+/// Every spine pair is an equal token that is neither changed nor moved. The
+/// gaps between consecutive spine pairs are classified as deletion, insertion,
+/// or replacement, and replacements are refined into layout-only changes and
+/// moves.
+namespace pdfdelta
+
+/// Minimum number of tokens in a moved run.
+pub const MOVE_MIN_TOKENS: u64 = 5
+
+/// Minimum information weight in a moved run.
+pub const MOVE_MIN_INFORMATION_WEIGHT: u64 = 1
+
+/// Length of the k-gram used to detect moved runs.
+const MOVE_GRAM: u64 = 5
+
+/// Maximum number of deletion candidates indexed for one k-gram.
+const MAX_CANDIDATES_PER_GRAM: u64 = 16
+
+/// Parameters of the move rewriting rules.
+@derive(Copy, Eq)
+pub struct MoveRule {
+    /// Promote same-page contents-page moves that sit beside numeric changes.
+    allow_same_page: bool,
+    /// Minimum information weight (weight minus one per token) of a move.
+    min_information: u64,
+}
+
+/// The token streams and alignment inputs one script is built from.
+pub struct ScriptContext {
+    old: [Token],
+    new: [Token],
+    old_ids: [u32],
+    new_ids: [u32],
+    weights: [u64],
+    dot_leaders: DotLeaderCache,
+}
+
+/// A change plus the index of the spine gap that produced it.
+@derive(Copy)
+struct GapChange {
+    gap: u64,
+    change: Change,
+}
+
+/// Gap classification of one spine, before any move rule rewrites it.
+pub struct ScriptBase {
+    changes: Vec<GapChange>,
+}
+
+/// Classifies the gaps of `spine` and marks layout-only replacements.
+pub fn build_script_base(old: [Token], new: [Token], spine: [(u64, u64)]) -> ScriptBase {
+    let changes = base_changes(old.len(), new.len(), spine)
+    refine_layout_only(mut changes, old, new)
+    ScriptBase { changes }
+}
+
+/// Builds the script and reports same-gap runs that must be promoted, plus
+/// whether any move candidate exists at all.
+pub fn build_script_and_promotions(
+    context: ScriptContext,
+    spine: [(u64, u64)],
+    rule: MoveRule,
+) -> (Vec<Change>, Vec<(u64, u64)>, bool) {
+    let base = build_script_base(context.old, context.new, spine)
+    script_from_base(context, base, rule)
+}
+
+/// Applies one move rule to an already classified spine.
+pub fn script_from_base(
+    context: ScriptContext,
+    base: ScriptBase,
+    rule: MoveRule,
+) -> (Vec<Change>, Vec<(u64, u64)>, bool) {
+    let changes = base.changes.clone()
+    // Both the promotion pass and the move rewriting filter the same
+    // accepted candidate spans, so the detection runs once per script.
+    let moves = detect_moves(context, changes, rule)
+    let candidates = !moves.is_empty()
+    let promotions = in_place_promotions(context, changes, rule, moves)
+    apply_moves(context, mut changes, moves)
+    let out: Vec<Change> = []
+    for entry in changes {
+        out.push(entry.change)
+    }
+    (out, promotions, candidates)
+}
+
+/// Classifies the gaps between spine pairs.
+fn base_changes(old_len: u64, new_len: u64, spine: [(u64, u64)]) -> Vec<GapChange> {
+    let changes: Vec<GapChange> = []
+    let old_cursor: u64 = 0
+    let new_cursor: u64 = 0
+    let gap: u64 = 0
+    for pair in spine {
+        let old_index = pair.0
+        let new_index = pair.1
+        if old_index < old_cursor || new_index < new_cursor || old_index >= old_len || new_index >= new_len {
+            continue
+        }
+        push_gap(
+            mut changes,
+            gap,
+            Span { start: old_cursor, end: old_index },
+            Span { start: new_cursor, end: new_index },
+        )
+        gap += 1
+        old_cursor = old_index + 1
+        new_cursor = new_index + 1
+    }
+    push_gap(
+        mut changes,
+        gap,
+        Span { start: old_cursor, end: old_len },
+        Span { start: new_cursor, end: new_len },
+    )
+    changes
+}
+
+fn push_gap(mut changes: Vec<GapChange>, gap: u64, old: Span, new: Span) {
+    if old.is_empty() && new.is_empty() {
+        return
+    }
+    if old.is_empty() {
+        changes.push(GapChange { gap, change: Change.Insert { new } })
+        return
+    }
+    if new.is_empty() {
+        changes.push(GapChange { gap, change: Change.Delete { old } })
+        return
+    }
+    changes.push(GapChange { gap, change: Change.Replace { old, new } })
+}
+
+/// Rewrites replacements whose only difference is layout into `LayoutOnly`.
+fn refine_layout_only(mut changes: Vec<GapChange>, old: [Token], new: [Token]) {
+    for entry in mut changes {
+        if entry.change is .Replace { old: old_range, new: new_range } {
+            if layout_only_equal(old[old_range.start..old_range.end], new[new_range.start..new_range.end]) {
+                entry.change = Change.LayoutOnly { old: old_range, new: new_range }
+            }
+        }
+    }
+}
+
+/// Returns whether two token sequences differ only in layout.
+///
+/// The relation holds when the concatenated texts are equal, or when the
+/// texts become equal after removing hyphen-minus, hyphen, and soft-hyphen
+/// characters and at least one side contains a hyphen at a source line end.
+pub fn layout_only_equal(old: [Token], new: [Token]) -> bool {
+    if concatenated_text(old) == concatenated_text(new) {
+        return true
+    }
+    if !(has_line_end_hyphen(old) || has_line_end_hyphen(new)) {
+        return false
+    }
+    strip_hyphens(concatenated_text(old)) == strip_hyphens(concatenated_text(new))
+}
+
+fn concatenated_text(tokens: [Token]) -> str {
+    let text: str = ""
+    for token in tokens {
+        std.text.push(mut text, token.text)
+    }
+    text
+}
+
+fn strip_hyphens(text: str) -> str {
+    let out: str = ""
+    for c in text.chars() {
+        if !is_break_hyphen(c) {
+            std.text.push_char(mut out, c)
+        }
+    }
+    out
+}
+
+fn is_break_hyphen(c: std.text.Char) -> bool {
+    c == '-' || c == '‐' || c == '\u{00ad}'
+}
+
+fn has_line_end_hyphen(tokens: [Token]) -> bool {
+    for token in tokens {
+        if token.line_break_after {
+            let last: u32 = 0
+            let any = false
+            for c in token.text.chars() {
+                let u: u32 = c
+                last = u
+                any = true
+            }
+            if any && is_break_hyphen(std.text.Char(last)) {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// One accepted moved run and the changes it was carved out of.
+@derive(Copy)
+struct MoveSpan {
+    old_change: u64,
+    new_change: u64,
+    old: Span,
+    new: Span,
+}
+
+/// Detects moved runs and rewrites the affected changes around them.
+fn apply_moves(context: ScriptContext, mut changes: Vec<GapChange>, moves: [MoveSpan]) {
+    let filtered: Vec<MoveSpan> = []
+    for span in moves {
+        if changes[span.old_change].gap != changes[span.new_change].gap {
+            filtered.push(span)
+        }
+    }
+    if filtered.is_empty() {
+        return
+    }
+    let moves_by_old: Map<u64, Vec<MoveSpan>> = Map.new()
+    let moves_by_new: Map<u64, Vec<MoveSpan>> = Map.new()
+    for span in filtered {
+        push_span(mut moves_by_old, span.old_change, span)
+        push_span(mut moves_by_new, span.new_change, span)
+    }
+    let old_lists = moves_by_old.values_view_mut()
+    for list in mut old_lists {
+        list.sort_by { a, b => cmp_u64(a.old.start, b.old.start) }
+    }
+    let new_lists = moves_by_new.values_view_mut()
+    for list in mut new_lists {
+        list.sort_by { a, b => cmp_u64(a.new.start, b.new.start) }
+    }
+    let out: Vec<Change> = []
+    for index in 0..changes.len() {
+        let entry = changes[index]
+        let empty: Vec<MoveSpan> = []
+        let old_moves = moves_by_old.lookup(index).unwrap_or(empty.clone())
+        let new_moves = moves_by_new.lookup(index).unwrap_or(empty.clone())
+        match entry.change {
+            .Delete { old: range } => {
+                let events: Vec<(u64, Change)> = []
+                for piece in complement(range, old_moves, true) {
+                    events.push((piece.start, Change.Delete { old: piece }))
+                }
+                for span in old_moves {
+                    events.push((span.old.start, Change.Move { old: span.old, new: span.new }))
+                }
+                events.sort_by { a, b => cmp_u64(a.0, b.0) }
+                for event in events {
+                    out.push(event.1)
+                }
+            }
+            .Insert { new: range } => {
+                for piece in complement(range, new_moves, false) {
+                    out.push(Change.Insert { new: piece })
+                }
+            }
+            .Replace { old: old_range, new: new_range } => {
+                emit_replacement_split(mut out, old_range, new_range, old_moves, new_moves, context.old, context.new)
+            }
+            other => {
+                out.push(other)
+            }
+        }
+    }
+    fold_rotation_remainders(mut out, context.old_ids, context.new_ids)
+    changes.truncate(0)
+    for change in out {
+        changes.push(GapChange { gap: 0, change })
+    }
+}
+
+fn push_span(mut map: Map<u64, Vec<MoveSpan>>, key: u64, span: MoveSpan) {
+    let list = map.remove(key) ?? []
+    list.push(span)
+    map.insert(key, list)
+}
+
+fn cmp_u64(a: u64, b: u64) -> std.Ordering {
+    if a < b { .Less } else if a > b { .Greater } else { .Equal }
+}
+
+/// Reports a rotation remainder around a move as a move of its own.
+fn fold_rotation_remainders(mut changes: Vec<Change>, old_ids: [u32], new_ids: [u32]) {
+    loop {
+        let delete_by_end: Map<u64, u64> = Map.new()
+        let delete_by_start: Map<u64, u64> = Map.new()
+        let insert_by_start: Map<u64, u64> = Map.new()
+        let insert_by_end: Map<u64, u64> = Map.new()
+        for index in 0..changes.len() {
+            match changes[index] {
+                .Delete { old } => {
+                    delete_by_end.insert(old.end, index)
+                    delete_by_start.insert(old.start, index)
+                }
+                .Insert { new } => {
+                    insert_by_start.insert(new.start, index)
+                    insert_by_end.insert(new.end, index)
+                }
+                _ => {}
+            }
+        }
+        let folds: Vec<(u64, Span, Span)> = []
+        let used_delete: Set<u64> = Set.new()
+        let used_insert: Set<u64> = Set.new()
+        for change in changes {
+            if change is .Move { old: moved_old, new: moved_new } {
+                let pairs: Vec<(Option<u64>, Option<u64>)> = [
+                    (delete_by_end.lookup(moved_old.start), insert_by_start.lookup(moved_new.end)),
+                    (delete_by_start.lookup(moved_old.end), insert_by_end.lookup(moved_new.start)),
+                ]
+                for pair in pairs {
+                    if pair.0 is .Some(delete_index) && pair.1 is .Some(insert_index) {
+                        if used_delete.contains(delete_index) || used_insert.contains(insert_index) {
+                            continue
+                        }
+                        let deleted: Span = Span { start: 0, end: 0 }
+                        let inserted: Span = Span { start: 0, end: 0 }
+                        let valid = true
+                        if changes[delete_index] is .Delete { old } {
+                            deleted = old
+                        } else {
+                            valid = false
+                        }
+                        if changes[insert_index] is .Insert { new } {
+                            inserted = new
+                        } else {
+                            valid = false
+                        }
+                        if !valid {
+                            continue
+                        }
+                        if deleted.len() != inserted.len()
+                            || !ids_equal(old_ids[deleted.start..deleted.end], new_ids[inserted.start..inserted.end])
+                        {
+                            continue
+                        }
+                        used_delete.insert(delete_index)
+                        used_insert.insert(insert_index)
+                        folds.push((delete_index, deleted, inserted))
+                    }
+                }
+            }
+        }
+        if folds.is_empty() {
+            break
+        }
+        for fold in folds {
+            changes[fold.0] = Change.Move { old: fold.1, new: fold.2 }
+        }
+        // Remove the folded insertions from back to front so earlier indices
+        // stay valid.
+        let insert_indices: Vec<u64> = []
+        for index in used_insert.items_view() {
+            insert_indices.push(index)
+        }
+        insert_indices.sort()
+        for i in 0..insert_indices.len() {
+            let index = insert_indices[insert_indices.len() - 1 - i]
+            changes.remove(index) ?? Change.Delete { old: Span { start: 0, end: 0 } }
+        }
+    }
+}
+
+fn ids_equal(a: [u32], b: [u32]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Emits the remainders of a replacement after its moves are removed.
+fn emit_replacement_split(
+    mut out: Vec<Change>,
+    old_range: Span,
+    new_range: Span,
+    old_moves: [MoveSpan],
+    new_moves: [MoveSpan],
+    old: [Token],
+    new: [Token],
+) {
+    let old_pieces = complement(old_range, old_moves, true)
+    let new_pieces = complement(new_range, new_moves, false)
+    let paired = std.num.min(old_pieces.len(), new_pieces.len())
+    let events: Vec<(u64, Change)> = []
+    for index in 0..paired {
+        let old_piece = old_pieces[index]
+        let new_piece = new_pieces[index]
+        let change = if layout_only_equal(old[old_piece.start..old_piece.end], new[new_piece.start..new_piece.end]) {
+            Change.LayoutOnly { old: old_piece, new: new_piece }
+        } else {
+            Change.Replace { old: old_piece, new: new_piece }
+        }
+        events.push((old_piece.start, change))
+    }
+    for index in paired..old_pieces.len() {
+        let piece = old_pieces[index]
+        events.push((piece.start, Change.Delete { old: piece }))
+    }
+    for span in old_moves {
+        events.push((span.old.start, Change.Move { old: span.old, new: span.new }))
+    }
+    events.sort_by { a, b => cmp_u64(a.0, b.0) }
+    for event in events {
+        out.push(event.1)
+    }
+    // New-only remainders have no old position, so they follow the
+    // old-ordered changes of the same replacement.
+    for index in paired..new_pieces.len() {
+        out.push(Change.Insert { new: new_pieces[index] })
+    }
+}
+
+/// Returns the parts of `range` not covered by the given move spans.
+///
+/// `spans` must be sorted and disjoint and lie inside `range`.
+fn complement(range: Span, spans: [MoveSpan], old_side: bool) -> Vec<Span> {
+    let pieces: Vec<Span> = []
+    let cursor = range.start
+    for span in spans {
+        let span_range = if old_side { span.old } else { span.new }
+        if span_range.start > cursor {
+            pieces.push(Span { start: cursor, end: span_range.start })
+        }
+        cursor = span_range.end
+    }
+    if cursor < range.end {
+        pieces.push(Span { start: cursor, end: range.end })
+    }
+    pieces
+}
+
+/// Returns the token pairs of same-gap move candidates.
+fn in_place_promotions(
+    context: ScriptContext,
+    changes: [GapChange],
+    rule: MoveRule,
+    moves: [MoveSpan],
+) -> Vec<(u64, u64)> {
+    let promotions: Vec<(u64, u64)> = []
+    for span in moves {
+        let same_gap = changes[span.old_change].gap == changes[span.new_change].gap
+        let same_page = if span.old.is_empty() || span.new.is_empty() {
+            false
+        } else {
+            let old_page = context.old[span.old.start].page
+            let new_page = context.new[span.new.start].page
+            let all_old = for i in span.old.start..span.old.end {
+                if context.old[i].page != old_page {
+                    break false
+                }
+            } else {
+                true
+            }
+            let all_new = for i in span.new.start..span.new.end {
+                if context.new[i].page != new_page {
+                    break false
+                }
+            } else {
+                true
+            }
+            old_page == new_page && all_old && all_new
+        }
+        if !same_gap {
+            if !rule.allow_same_page {
+                continue
+            }
+            let result = low_weight_changes_between(context, changes, span)
+            let only_low = result.0
+            let saw_low = result.1
+            let leaders = same_page
+                && context.dot_leaders.old_page(context.old[span.old.start].page)
+                && context.dot_leaders.new_page(context.new[span.new.start].page)
+            if !same_page || !only_low || !saw_low || !leaders {
+                continue
+            }
+        }
+        for offset in 0..span.old.len() {
+            promotions.push((span.old.start + offset, span.new.start + offset))
+        }
+    }
+    promotions
+}
+
+/// Per-page table-of-contents leader-dot flags for both documents.
+pub struct DotLeaderCache {
+    old_pages: Vec<bool>,
+    new_pages: Vec<bool>,
+    old_any: bool,
+    new_any: bool,
+}
+
+pub fn DotLeaderCache.new(old: [Token], new: [Token]) -> DotLeaderCache {
+    let old_result = page_dot_leaders(old)
+    let new_result = page_dot_leaders(new)
+    DotLeaderCache {
+        old_pages: old_result.0,
+        new_pages: new_result.0,
+        old_any: old_result.1,
+        new_any: new_result.1,
+    }
+}
+
+/// Whether both documents contain a dot-leader page.
+pub fn DotLeaderCache.contents_promotion_possible(cache: DotLeaderCache) -> bool {
+    cache.old_any && cache.new_any
+}
+
+fn DotLeaderCache.old_page(cache: DotLeaderCache, page: u32) -> bool {
+    let index = page.to_u64()
+    if index < cache.old_pages.len() {
+        cache.old_pages[index]
+    } else {
+        false
+    }
+}
+
+fn DotLeaderCache.new_page(cache: DotLeaderCache, page: u32) -> bool {
+    let index = page.to_u64()
+    if index < cache.new_pages.len() {
+        cache.new_pages[index]
+    } else {
+        false
+    }
+}
+
+/// Returns one dot-leader flag per page and whether any flag is set.
+fn page_dot_leaders(tokens: [Token]) -> (Vec<bool>, bool) {
+    let max_page: u64 = 0
+    for token in tokens {
+        max_page = std.num.max(max_page, token.page.to_u64())
+    }
+    if tokens.is_empty() {
+        return ([], false)
+    }
+    let page_count = std.u64.saturating_add(max_page, 1)
+    if page_count > std.u64.saturating_add(tokens.len(), 1) {
+        // Page ids are document page numbers; a sparse fixture with an
+        // out-of-range id must not allocate an unbounded table.
+        return ([], false)
+    }
+    let dots: Vec<u64> = Vec.filled(page_count, 0)
+    let totals: Vec<u64> = Vec.filled(page_count, 0)
+    for token in tokens {
+        let page = token.page.to_u64()
+        if page >= page_count {
+            continue
+        }
+        totals[page] += 1
+        if token.text == "." {
+            dots[page] += 1
+        }
+    }
+    let any = false
+    let pages: Vec<bool> = Vec.filled(page_count, false)
+    for i in 0..page_count {
+        let leader = dots[i] >= 8 && dots[i] * 20 >= totals[i]
+        if leader {
+            any = true
+        }
+        pages[i] = leader
+    }
+    (pages, any)
+}
+
+/// Returns whether the changes between a move's source and target are only
+/// low-information or numeric tokens, and whether any such token exists.
+fn low_weight_changes_between(
+    context: ScriptContext,
+    changes: [GapChange],
+    span: MoveSpan,
+) -> (bool, bool) {
+    let first = changes[span.old_change].gap
+    let second = changes[span.new_change].gap
+    let low = std.num.min(first, second)
+    let high = std.num.max(first, second)
+    let saw_low = false
+    for index in 0..changes.len() {
+        let entry = changes[index]
+        if entry.gap < low || entry.gap > high {
+            continue
+        }
+        match entry.change {
+            .Delete { old: range } => {
+                let pieces = if index == span.old_change {
+                    complement(range, [span], true)
+                } else {
+                    [range].to_vec()
+                }
+                for piece in pieces {
+                    let result = low_weight_tokens(
+                        context.old[piece.start..piece.end],
+                        context.old_ids[piece.start..piece.end],
+                        context.weights,
+                    )
+                    saw_low = saw_low || result.1
+                    if !result.0 {
+                        return (false, saw_low)
+                    }
+                }
+            }
+            .Insert { new: range } => {
+                let pieces = if index == span.new_change {
+                    complement(range, [span], false)
+                } else {
+                    [range].to_vec()
+                }
+                for piece in pieces {
+                    let result = low_weight_tokens(
+                        context.new[piece.start..piece.end],
+                        context.new_ids[piece.start..piece.end],
+                        context.weights,
+                    )
+                    saw_low = saw_low || result.1
+                    if !result.0 {
+                        return (false, saw_low)
+                    }
+                }
+            }
+            .Replace { old: old_range, new: new_range } => {
+                let old_pieces = if index == span.old_change {
+                    complement(old_range, [span], true)
+                } else {
+                    [old_range].to_vec()
+                }
+                let new_pieces = if index == span.new_change {
+                    complement(new_range, [span], false)
+                } else {
+                    [new_range].to_vec()
+                }
+                for piece in old_pieces {
+                    let result = low_weight_tokens(
+                        context.old[piece.start..piece.end],
+                        context.old_ids[piece.start..piece.end],
+                        context.weights,
+                    )
+                    saw_low = saw_low || result.1
+                    if !result.0 {
+                        return (false, saw_low)
+                    }
+                }
+                for piece in new_pieces {
+                    let result = low_weight_tokens(
+                        context.new[piece.start..piece.end],
+                        context.new_ids[piece.start..piece.end],
+                        context.weights,
+                    )
+                    saw_low = saw_low || result.1
+                    if !result.0 {
+                        return (false, saw_low)
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (true, saw_low)
+}
+
+/// Whether every token has minimum information weight or is
+/// numeric/punctuation, and whether at least one token is.
+fn low_weight_tokens(tokens: [Token], ids: [u32], weights: [u64]) -> (bool, bool) {
+    let any = false
+    let all = true
+    for i in 0..tokens.len() {
+        let token = tokens[i]
+        let weight_low = weights[ids[i].to_u64()] <= 1
+        let punct_low = for c in token.text.chars() {
+            let u: u32 = c
+            let ascii_digit = u >= 48 && u <= 57
+            if !(ascii_digit || !std.text.is_alphanumeric(c)) {
+                break false
+            }
+        } else {
+            true
+        }
+        let low = weight_low || punct_low
+        any = any || low
+        all = all && low
+    }
+    (all, any)
+}
+
+/// A set of disjoint half-open intervals used to reject overlapping moves.
+struct IntervalSet {
+    by_start: Vec<(u64, u64)>,
+}
+
+fn IntervalSet.new() -> IntervalSet {
+    IntervalSet { by_start: [] }
+}
+
+/// Count of entries whose start key satisfies `key <= start`.
+fn partition_le(entries: [(u64, u64)], start: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if entries[mid].0 <= start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+/// Count of entries whose start key satisfies `key < start`.
+fn partition_lt(entries: [(u64, u64)], start: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = entries.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if entries[mid].0 < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn IntervalSet.overlaps(set: IntervalSet, start: u64, len: u64) -> bool {
+    let end = start + len
+    // Last entry with key <= start: overlap when its end reaches past start.
+    let le = partition_le(set.by_start, start)
+    if le > 0 && set.by_start[le - 1].1 > start {
+        return true
+    }
+    // A key equal to start is already covered above (its end always exceeds
+    // start), so the first key past `le` is strictly greater than start.
+    if le < set.by_start.len() && set.by_start[le].0 < end {
+        return true
+    }
+    false
+}
+
+fn IntervalSet.insert(mut set: IntervalSet, start: u64, len: u64) {
+    let position = partition_lt(set.by_start, start)
+    set.by_start.insert(position, (start, start + len)) ?? ()
+}
+
+/// Returns the old-token range of a change that can start a move.
+fn old_change_range(change: Change) -> Option<Span> {
+    match change {
+        .Delete { old } => .Some(old),
+        .Replace { old, .. } => .Some(old),
+        _ => Option.None,
+    }
+}
+
+/// Returns the new-token range of a change that can receive a move.
+fn new_change_range(change: Change) -> Option<Span> {
+    match change {
+        .Insert { new } => .Some(new),
+        .Replace { new, .. } => .Some(new),
+        _ => Option.None,
+    }
+}
+
+/// A 5-gram key used to detect moved runs.
+@derive(Copy, Eq, Hash)
+struct Gram {
+    a: u32,
+    b: u32,
+    c: u32,
+    d: u32,
+    e: u32,
+}
+
+fn gram_key(values: [u32], start: u64) -> Gram {
+    Gram {
+        a: values[start],
+        b: values[start + 1],
+        c: values[start + 2],
+        d: values[start + 3],
+        e: values[start + 4],
+    }
+}
+
+fn detect_moves(context: ScriptContext, changes: [GapChange], rule: MoveRule) -> Vec<MoveSpan> {
+    let index: Map<Gram, Vec<(u64, u64)>> = Map.new()
+    for change_index in 0..changes.len() {
+        let range_opt = old_change_range(changes[change_index].change)
+        if range_opt is .None {
+            continue
+        }
+        if range_opt is .Some(range) {
+            let len = range.end - range.start
+            if len < MOVE_GRAM {
+                continue
+            }
+            for offset in 0..(len - MOVE_GRAM + 1) {
+                let key = gram_key(context.old_ids, range.start + offset)
+                let candidates = index.remove(key) ?? []
+                if candidates.len() < MAX_CANDIDATES_PER_GRAM {
+                    candidates.push((change_index, offset))
+                }
+                index.insert(key, candidates)
+            }
+        }
+    }
+    if index.is_empty() {
+        return []
+    }
+    let candidates: Vec<(u64, u64, u64, u64, u64, u64)> = []
+    // Every seed inside one maximal diagonal run extends to that same run and
+    // yields an identical candidate, so each run is extended once.
+    let last_run: Map<(u64, u64, u64), Span> = Map.new()
+    for new_change in 0..changes.len() {
+        let range_opt = new_change_range(changes[new_change].change)
+        if range_opt is .None {
+            continue
+        }
+        if range_opt is .Some(new_range) {
+            let new_len = new_range.end - new_range.start
+            if new_len < MOVE_GRAM {
+                continue
+            }
+            for offset in 0..(new_len - MOVE_GRAM + 1) {
+                let key = gram_key(context.new_ids, new_range.start + offset)
+                let matches_opt = index.get_view(key)
+                if matches_opt is .None {
+                    continue
+                }
+                if matches_opt is .Some(matches) {
+                    for entry in matches {
+                        let old_change = entry.0
+                        let old_offset = entry.1
+                        let old_range_opt = old_change_range(changes[old_change].change)
+                        if old_range_opt is .None {
+                            continue
+                        }
+                        if old_range_opt is .Some(old_range) {
+                            // Offsets into the two change ranges; their
+                            // difference names the diagonal (biased so it
+                            // stays unsigned).
+                            let diagonal = old_offset + new_len - offset
+                            let covered = if last_run.lookup((old_change, new_change, diagonal)) is .Some(run) {
+                                old_offset >= run.start && old_offset < run.end
+                            } else {
+                                false
+                            }
+                            if covered {
+                                continue
+                            }
+                            let left: u64 = 0
+                            while old_offset > left
+                                && offset > left
+                                && context.old_ids[old_range.start + old_offset - left - 1]
+                                    == context.new_ids[new_range.start + offset - left - 1]
+                            {
+                                left += 1
+                            }
+                            let right: u64 = 0
+                            while old_offset + MOVE_GRAM + right < old_range.end - old_range.start
+                                && offset + MOVE_GRAM + right < new_len
+                                && context.old_ids[old_range.start + old_offset + MOVE_GRAM + right]
+                                    == context.new_ids[new_range.start + offset + MOVE_GRAM + right]
+                            {
+                                right += 1
+                            }
+                            let length = MOVE_GRAM + left + right
+                            last_run.insert(
+                                (old_change, new_change, diagonal),
+                                Span {
+                                    start: old_offset - left,
+                                    end: old_offset - left + length,
+                                },
+                            )
+                            let run_start = old_range.start + old_offset - left
+                            let information: u64 = 0
+                            for i in run_start..(run_start + length) {
+                                information = std.u64.saturating_add(
+                                    information,
+                                    context.weights[context.old_ids[i].to_u64()].saturating_sub(1),
+                                )
+                            }
+                            candidates.push((
+                                information,
+                                length,
+                                run_start,
+                                new_range.start + offset - left,
+                                old_change,
+                                new_change,
+                            ))
+                        }
+                    }
+                }
+            }
+        }
+    }
+    if rule.min_information == 0 {
+        // The baseline variant keeps length-first order so it stays a strict
+        // fallback for information-weighted selection.
+        candidates.sort_by { left, right =>
+            if left.1 != right.1 {
+                if right.1 < left.1 { .Less } else { .Greater }
+            } else if left.2 != right.2 {
+                if left.2 < right.2 { .Less } else { .Greater }
+            } else if left.3 != right.3 {
+                if left.3 < right.3 { .Less } else { .Greater }
+            } else {
+                .Equal
+            }
+        }
+    } else {
+        candidates.sort_by { left, right =>
+            if left.0 != right.0 {
+                if right.0 < left.0 { .Less } else { .Greater }
+            } else if left.1 != right.1 {
+                if right.1 < left.1 { .Less } else { .Greater }
+            } else if left.2 != right.2 {
+                if left.2 < right.2 { .Less } else { .Greater }
+            } else if left.3 != right.3 {
+                if left.3 < right.3 { .Less } else { .Greater }
+            } else {
+                .Equal
+            }
+        }
+    }
+    let old_taken = IntervalSet.new()
+    let new_taken = IntervalSet.new()
+    let accepted: Vec<MoveSpan> = []
+    for candidate in candidates {
+        let information = candidate.0
+        let length = candidate.1
+        let old_start = candidate.2
+        let new_start = candidate.3
+        if information < rule.min_information || length < MOVE_MIN_TOKENS {
+            break
+        }
+        if old_taken.overlaps(old_start, length) || new_taken.overlaps(new_start, length) {
+            continue
+        }
+        old_taken.insert(old_start, length)
+        new_taken.insert(new_start, length)
+        accepted.push(MoveSpan {
+            old_change: candidate.4,
+            new_change: candidate.5,
+            old: Span { start: old_start, end: old_start + length },
+            new: Span { start: new_start, end: new_start + length },
+        })
+    }
+    accepted
+}
+
+/// Builds an edit script for `old` -> `new` given an equal-token spine.
+priv fn build_script(old: [Token], new: [Token], spine: [(u64, u64)]) -> Vec<Change> {
+    let ids = intern_tokens(old, new)
+    let weights = information_weights(ids.0, ids.1)
+    let dot_leaders = DotLeaderCache.new(old, new)
+    let context = ScriptContext {
+        old,
+        new,
+        old_ids: ids.0,
+        new_ids: ids.1,
+        weights,
+        dot_leaders,
+    }
+    let result = build_script_and_promotions(
+        context,
+        spine,
+        MoveRule { allow_same_page: true, min_information: MOVE_MIN_INFORMATION_WEIGHT },
+    )
+    result.0
+}
+
+test "dot leader pages need a dense dot pattern" {
+    let contents: Vec<Token> = []
+    for i in 0..12 {
+        contents.push(tok("."))
+    }
+    for t in ["a", "b", "c", "d", "e", "f", "g", "h"] {
+        contents.push(tok(t))
+    }
+    for i in 0..12 {
+        contents[i].page = 0
+    }
+    for i in 12..20 {
+        contents[i].page = 1
+    }
+    let cache = DotLeaderCache.new(contents, contents)
+    assert cache.contents_promotion_possible()
+    assert cache.old_page(0)
+    assert !cache.old_page(1)
+    assert !cache.old_page(9)
+}
+
+test "a token order change is never layout only" {
+    let old: Vec<Token> = [tok("alpha"), tok("beta"), tok("gamma"), tok("delta")]
+    let new: Vec<Token> = [tok("gamma"), tok("delta"), tok("alpha"), tok("beta")]
+    assert !layout_only_equal(old, new)
+}
+
+test "hyphen line break is layout only" {
+    let t0 = tok("inter")
+    let t1 = tok("national")
+    let old: Vec<Token> = [t0, t1]
+    let h0 = tok("international")
+    let new1: Vec<Token> = [h0]
+    assert layout_only_equal(old, new1)
+    let h1 = tok("inter-")
+    h1.line_break_after = true
+    let h2 = tok("national")
+    let old2: Vec<Token> = [h1, h2]
+    assert layout_only_equal(old2, new1)
+}
+
+test "script from a base matches the direct builder" {
+    let old: Vec<Token> = [tok("k0"), tok("k1"), tok("d0"), tok("m0"), tok("m1"), tok("m2"), tok("m3"), tok("m4"), tok("t0")]
+    let new: Vec<Token> = [tok("k0"), tok("k1"), tok("e0"), tok("t0"), tok("m0"), tok("m1"), tok("m2"), tok("m3"), tok("m4")]
+    let spine: Vec<(u64, u64)> = [(0, 0), (1, 1), (8, 3)]
+    let ids = intern_tokens(old, new)
+    let weights = information_weights(ids.0, ids.1)
+    let dot_leaders = DotLeaderCache.new(old, new)
+    let rule = MoveRule { allow_same_page: true, min_information: MOVE_MIN_INFORMATION_WEIGHT }
+    let context = ScriptContext {
+        old,
+        new,
+        old_ids: ids.0,
+        new_ids: ids.1,
+        weights,
+        dot_leaders,
+    }
+    let direct = build_script_and_promotions(context, spine, rule)
+    let base = build_script_base(old, new, spine)
+    let split = script_from_base(context, base, rule)
+    assert changes_eq(direct.0, split.0)
+    assert direct.1 == split.1
+    assert direct.2 == split.2
+}
+
+test "moves are detected across gaps" {
+    let old: Vec<Token> = [tok("k0"), tok("m0"), tok("m1"), tok("m2"), tok("m3"), tok("m4"), tok("t0")]
+    let new: Vec<Token> = [tok("k0"), tok("t0"), tok("m0"), tok("m1"), tok("m2"), tok("m3"), tok("m4")]
+    let spine: Vec<(u64, u64)> = [(0, 0), (6, 1)]
+    let script = build_script(old, new, spine)
+    assert script.len() == 1
+    assert script[0].kind() == 3
+    assert script[0].old_range() == Span { start: 1, end: 6 }
+    assert script[0].new_range() == Span { start: 2, end: 7 }
+}
+
+test "saturated move gram candidates remain indexed" {
+    let old_ids: Vec<u32> = Vec.filled((MAX_CANDIDATES_PER_GRAM + 1) * MOVE_GRAM, 1)
+    let new_ids: Vec<u32> = Vec.filled(MOVE_GRAM, 1)
+    let changes: Vec<GapChange> = []
+    for change_index in 0..(MAX_CANDIDATES_PER_GRAM + 1) {
+        let start = change_index * MOVE_GRAM
+        changes.push(GapChange { gap: 0, change: .Delete { old: Span { start, end: start + MOVE_GRAM } } })
+    }
+    changes.push(GapChange { gap: 0, change: .Insert { new: Span { start: 0, end: MOVE_GRAM } } })
+    let empty_old: Vec<Token> = []
+    let empty_new: Vec<Token> = []
+    let context = ScriptContext {
+        old: empty_old,
+        new: empty_new,
+        old_ids,
+        new_ids,
+        weights: [0, 2],
+        dot_leaders: DotLeaderCache.new(empty_old, empty_new),
+    }
+    let moves = detect_moves(context, changes, MoveRule { allow_same_page: true, min_information: MOVE_MIN_INFORMATION_WEIGHT })
+    assert moves.len() > 0
+}

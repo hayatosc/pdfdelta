@@ -11,6 +11,8 @@ pub(super) use witness::{
     FrozenPath, MAX_DEMAND_WORK, PathWitness, SourceOrigin, near_text_demand,
 };
 
+use crate::model::deterministic_hypot;
+
 use super::{Error, GlyphPathClipStatus, PathSegment, Rect, Result, Vec2, bounding_rect};
 
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -223,12 +225,10 @@ fn midpoint(a: Vec2, b: Vec2) -> Vec2 {
 fn point_chord_distance(point: Vec2, from: Vec2, to: Vec2) -> Option<f64> {
     let dx = to.x - from.x;
     let dy = to.y - from.y;
-    let length = dx.hypot(dy);
+    let length = deterministic_hypot(dx, dy);
     if !length.is_finite() || length <= f64::EPSILON {
-        return (point.x - from.x)
-            .hypot(point.y - from.y)
-            .is_finite()
-            .then_some((point.x - from.x).hypot(point.y - from.y));
+        let point_distance = deterministic_hypot(point.x - from.x, point.y - from.y);
+        return point_distance.is_finite().then_some(point_distance);
     }
     let distance = ((point.x - from.x) * dy - (point.y - from.y) * dx).abs() / length;
     distance.is_finite().then_some(distance)
@@ -440,9 +440,9 @@ impl PolygonClip {
 fn point_on_segment(a: Vec2, b: Vec2, point: Vec2, margin: f64) -> bool {
     let dx = b.x - a.x;
     let dy = b.y - a.y;
-    let length = dx.hypot(dy);
+    let length = deterministic_hypot(dx, dy);
     if !length.is_finite() || length <= f64::EPSILON {
-        return (point.x - a.x).hypot(point.y - a.y) <= margin;
+        return deterministic_hypot(point.x - a.x, point.y - a.y) <= margin;
     }
     let distance = ((point.x - a.x) * dy - (point.y - a.y) * dx).abs() / length;
     if !distance.is_finite() || distance > margin {

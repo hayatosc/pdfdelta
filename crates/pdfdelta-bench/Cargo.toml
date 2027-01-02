@@ -17,6 +17,7 @@ fuzzing = []
 
 [dependencies]
 clap.workspace = true
+flate2 = "1.1"
 lopdf.workspace = true
 serde.workspace = true
 serde_json.workspace = true

@@ -1,0 +1,1280 @@
+/// Token alignment, ported from `crates/pdfdelta-diff/src/align.rs`.
+///
+/// `align` returns equal token pairs that are strictly increasing on both
+/// sides. Alignment is a quality concern only: any strictly increasing pair
+/// list is correct, so the algorithm may leave gaps unmatched, and unmatched
+/// gaps become a replacement in the script.
+///
+/// Small gaps are aligned with an exact information-weighted longest common
+/// subsequence. Large gaps first anchor on unique n-grams; gaps without
+/// anchors fall back to an exact Myers-style bisection bounded by a step
+/// budget; when that budget is exhausted the gap stays unmatched.
+namespace pdfdelta
+
+/// Maximum number of dynamic-programming cells spent on exact LCS per gap.
+pub const SMALL_GAP_CELL_BUDGET: u64 = 4_000_000
+
+/// Largest n-gram order considered for unique anchors.
+const MAX_ANCHOR_NGRAM: u64 = 3
+
+/// Maximum number of edit steps the Myers fallback explores.
+const MYERS_MAX_EDITS: u64 = 20_000
+
+/// Maximum number of token comparisons the Myers fallback spends per gap.
+const MYERS_STEP_BUDGET: u64 = 64_000_000
+
+/// Maximum cells the residual-gap refinement may spend across one document
+/// pair. Each individual gap is still capped by `SMALL_GAP_CELL_BUDGET`.
+pub const RESIDUAL_GAP_TOTAL_CELLS: u64 = 32_000_000
+
+/// Alignment strategy, the port of `AlignmentMode`.
+const MODE_INFORMATION: u8 = 1
+const MODE_RUNS: u8 = 0
+
+/// Memoizes the alignment of one document segment by its absolute bounds.
+///
+/// A promotion loop re-aligns the same promoted set plus a few new pairs. The
+/// segments outside the new pairs are byte-identical slices whose alignment
+/// cannot change, so every earlier result stays valid. A forced pair splits
+/// one segment into new ranges; the old range is simply no longer requested,
+/// so the cache stays close to one entry per segment of the final round.
+pub struct SegmentCache {
+    entries: Map<SegmentKey, Vec<(u64, u64)>>,
+}
+
+/// Mode, absolute start pair, and old/new lengths of one aligned segment.
+@derive(Copy, Eq, Hash)
+pub struct SegmentKey {
+    mode: u8,
+    old_start: u64,
+    new_start: u64,
+    old_len: u64,
+    new_len: u64,
+}
+
+pub fn SegmentCache.new() -> SegmentCache {
+    SegmentCache { entries: Map.new() }
+}
+
+/// Below this many forced pairs the segments are too few to be worth caching.
+const SEGMENT_CACHE_MIN_FIXED: u64 = 64
+
+/// Derives integer information weights from the shared token vocabulary.
+///
+/// Each token weighs `max(1, round(8 * log2(total / count)))`, where `count`
+/// is its combined frequency on both sides. Frequent punctuation therefore
+/// weighs 1 and rare words weigh substantially more.
+pub fn information_weights(old: [u32], new: [u32]) -> Vec<u64> {
+    let counts: Vec<u64> = []
+    for id in old {
+        count_token(mut counts, id)
+    }
+    for id in new {
+        count_token(mut counts, id)
+    }
+    let total = std.u64.saturating_add(old.len(), new.len()).to_f64()
+    let weights: Vec<u64> = Vec.filled(counts.len(), 1)
+    for i in 0..counts.len() {
+        let count = std.num.max(counts[i], 1).to_f64()
+        let ratio = total / count
+        weights[i] = std.num.max((8.0 * std.f64.log2(ratio)).round().to_u64(), 1)
+    }
+    weights
+}
+
+fn count_token(mut counts: Vec<u64>, id: u32) {
+    let index = id.to_u64()
+    let need = index + 1
+    if counts.len() < need {
+        counts.reserve(need - counts.len())
+        while counts.len() < need {
+            counts.push(0)
+        }
+    }
+    counts[index] = std.u64.saturating_add(counts[index], 1)
+}
+
+/// Returns equal pairs `(old_index, new_index)`, sorted and strictly
+/// increasing on both sides, using unit token weights.
+priv fn align(old: [u32], new: [u32]) -> Vec<(u64, u64)> {
+    align_with_fixed(old, new, [], [])
+}
+
+/// Returns equal pairs maximizing matched information weight.
+///
+/// `weights` is indexed by token id; missing ids weigh 1.
+priv fn align_weighted(old: [u32], new: [u32], weights: [u64]) -> Vec<(u64, u64)> {
+    align_with_fixed(old, new, weights, [])
+}
+
+/// Returns equal pairs with `fixed` pairs forced into the result.
+///
+/// `fixed` must be strictly increasing on both sides and equal. Alignment
+/// runs independently on the ranges between consecutive fixed pairs; fixed
+/// pairs are never matched twice.
+pub fn align_with_fixed(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    fixed: [(u64, u64)],
+) -> Vec<(u64, u64)> {
+    let cache = SegmentCache.new()
+    align_with_fixed_impl(old, new, weights, fixed, MODE_INFORMATION, .None, mut cache, false)
+}
+
+/// The run-aware alignment strategy: prefer long equal runs in small gaps.
+pub fn align_runs(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    fixed: [(u64, u64)],
+    old_boundaries: [bool],
+    new_boundaries: [bool],
+) -> Vec<(u64, u64)> {
+    let cache = SegmentCache.new()
+    align_with_fixed_impl(
+        old,
+        new,
+        weights,
+        fixed,
+        MODE_RUNS,
+        .Some((old_boundaries, new_boundaries)),
+        mut cache,
+        false,
+    )
+}
+
+/// Information alignment that reuses unchanged segments of the previous round.
+pub fn align_with_fixed_cached(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    fixed: [(u64, u64)],
+    mut segments: SegmentCache,
+) -> Vec<(u64, u64)> {
+    if fixed.len() < SEGMENT_CACHE_MIN_FIXED {
+        return align_with_fixed(old, new, weights, fixed)
+    }
+    align_with_fixed_impl(old, new, weights, fixed, MODE_INFORMATION, .None, mut segments, true)
+}
+
+/// Run-aware alignment that reuses unchanged segments of the previous round.
+pub fn align_runs_cached(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    fixed: [(u64, u64)],
+    old_boundaries: [bool],
+    new_boundaries: [bool],
+    mut segments: SegmentCache,
+) -> Vec<(u64, u64)> {
+    if fixed.len() < SEGMENT_CACHE_MIN_FIXED {
+        return align_runs(old, new, weights, fixed, old_boundaries, new_boundaries)
+    }
+    align_with_fixed_impl(
+        old,
+        new,
+        weights,
+        fixed,
+        MODE_RUNS,
+        .Some((old_boundaries, new_boundaries)),
+        mut segments,
+        true,
+    )
+}
+
+fn align_with_fixed_impl(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    fixed: [(u64, u64)],
+    mode: u8,
+    boundaries: Option<([bool], [bool])>,
+    mut segments: SegmentCache,
+    use_cache: bool,
+) -> Vec<(u64, u64)> {
+    let matches: Vec<(u64, u64)> = []
+    let old_cursor: u64 = 0
+    let new_cursor: u64 = 0
+    for pair in fixed {
+        let old_pair = pair.0
+        let new_pair = pair.1
+        if old_pair < old_cursor
+            || new_pair < new_cursor
+            || old_pair >= old.len()
+            || new_pair >= new.len()
+            || old[old_pair] != new[new_pair]
+        {
+            continue
+        }
+        if old_pair == old_cursor && new_pair == new_cursor {
+            // A run of consecutive forced pairs leaves no gap to align.
+            matches.push((old_pair, new_pair))
+            old_cursor += 1
+            new_cursor += 1
+            continue
+        }
+        let key = SegmentKey {
+            mode,
+            old_start: old_cursor,
+            new_start: new_cursor,
+            old_len: old_pair - old_cursor,
+            new_len: new_pair - new_cursor,
+        }
+        let cached: Option<Vec<(u64, u64)>> = if use_cache { segment_lookup(segments, key) } else { Option.None }
+        if cached is .Some(fragment) {
+            matches.append_move(move fragment)
+        } else {
+            let start = matches.len()
+            align_segment(
+                old[old_cursor..old_pair],
+                new[new_cursor..new_pair],
+                weights,
+                old_cursor,
+                new_cursor,
+                mode,
+                slice_boundaries(boundaries, old_cursor, old_pair, new_cursor, new_pair),
+                mut matches,
+            )
+            if use_cache {
+                segments.entries.insert(key, matches[start..].to_vec())
+            }
+        }
+        matches.push((old_pair, new_pair))
+        old_cursor = old_pair + 1
+        new_cursor = new_pair + 1
+    }
+    let key = SegmentKey {
+        mode,
+        old_start: old_cursor,
+        new_start: new_cursor,
+        old_len: old.len() - old_cursor,
+        new_len: new.len() - new_cursor,
+    }
+    let cached: Option<Vec<(u64, u64)>> = if use_cache { segment_lookup(segments, key) } else { Option.None }
+    if cached is .Some(fragment) {
+        matches.append_move(move fragment)
+    } else {
+        let start = matches.len()
+        align_segment(
+            old[old_cursor..],
+            new[new_cursor..],
+            weights,
+            old_cursor,
+            new_cursor,
+            mode,
+            slice_boundaries(boundaries, old_cursor, old.len(), new_cursor, new.len()),
+            mut matches,
+        )
+        if use_cache {
+            segments.entries.insert(key, matches[start..].to_vec())
+        }
+    }
+    matches.sort()
+    matches.dedup()
+    // Segment results are concatenated across forced boundaries and cached
+    // independently; a lexicographic sort can leave two pairs that share an
+    // old index or cross on the new side. A spine must be strictly increasing
+    // in both coordinates. Dropping a non-monotone pair is safe: it is an
+    // equal pair inside a gap, and residual LCS can match it again when the
+    // gap is refined.
+    let monotone: Vec<(u64, u64)> = []
+    for pair in matches {
+        let keep = if monotone.is_empty() {
+            true
+        } else {
+            let last = monotone[monotone.len() - 1]
+            pair.0 > last.0 && pair.1 > last.1
+        }
+        if keep {
+            monotone.push(pair)
+        }
+    }
+    monotone
+}
+
+fn segment_lookup(segments: SegmentCache, key: SegmentKey) -> Option<Vec<(u64, u64)>> {
+    let found = segments.entries.lookup(key)
+    if found is .Some(fragment) {
+        return .Some(fragment.clone())
+    }
+    .None
+}
+
+fn slice_boundaries(
+    boundaries: Option<([bool], [bool])>,
+    old_start: u64,
+    old_end: u64,
+    new_start: u64,
+    new_end: u64,
+) -> Option<([bool], [bool])> {
+    if boundaries is .Some(pair) {
+        return .Some((pair.0[old_start..old_end], pair.1[new_start..new_end]))
+    }
+    .None
+}
+
+fn align_segment(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_base: u64,
+    new_base: u64,
+    mode: u8,
+    boundaries: Option<([bool], [bool])>,
+    mut matches: Vec<(u64, u64)>,
+) {
+    let old_boundaries: Option<[bool]> = if boundaries is .Some(pair) { .Some(pair.0) } else { Option.None }
+    let new_boundaries: Option<[bool]> = if boundaries is .Some(pair) { .Some(pair.1) } else { Option.None }
+    let work: Vec<(u64, u64, u64, u64)> = [(0, old.len(), 0, new.len())]
+    let lcs_table: Vec<u64> = []
+    let lcs_table32: Vec<u32> = []
+    while !work.is_empty() {
+        let item = work.pop() ?? (0, 0, 0, 0)
+        let old_start = item.0
+        let old_end = item.1
+        let new_start = item.2
+        let new_end = item.3
+        if old_start > old_end || new_start > new_end || old_end > old.len() || new_end > new.len() {
+            continue
+        }
+        if old_start == old_end || new_start == new_end {
+            continue
+        }
+        if mode == MODE_INFORMATION {
+            while old_start < old_end && new_start < new_end && old[old_start] == new[new_start] {
+                matches.push((old_base + old_start, new_base + new_start))
+                old_start += 1
+                new_start += 1
+            }
+            while old_start < old_end && new_start < new_end && old[old_end - 1] == new[new_end - 1] {
+                old_end -= 1
+                new_end -= 1
+                matches.push((old_base + old_end, new_base + new_end))
+            }
+            if old_start == old_end || new_start == new_end {
+                continue
+            }
+        }
+        let old_gap = old[old_start..old_end]
+        let new_gap = new[new_start..new_end]
+        let small = match small_gap_cells(old_gap.len(), new_gap.len()) {
+            .Some(cells) => cells <= SMALL_GAP_CELL_BUDGET,
+            .None => false,
+        }
+        if small && mode == MODE_INFORMATION {
+            bounded_lcs_auto_with_scratch(
+                old_gap,
+                new_gap,
+                weights,
+                old_base + old_start,
+                new_base + new_start,
+                mut matches,
+                mut lcs_table,
+                mut lcs_table32,
+            )
+            continue
+        }
+        let anchor_matches: Vec<(u64, u64)> = []
+        let anchor_work: Vec<(u64, u64, u64, u64)> = []
+        let anchored = for order in 1..(MAX_ANCHOR_NGRAM + 1) {
+            let runs = unique_ngram_runs(
+                old_gap,
+                new_gap,
+                weights,
+                order,
+                gap_boundaries(old_boundaries, mode, old_start, old_end),
+                gap_boundaries(new_boundaries, mode, new_start, new_end),
+            )
+            if runs is .Some(chain) {
+                emit_anchor_chain(
+                    old_base + old_start,
+                    old_base + old_end,
+                    new_base + new_start,
+                    new_base + new_end,
+                    chain,
+                    mut anchor_matches,
+                    mut anchor_work,
+                )
+                break true
+            }
+        } else {
+            false
+        }
+        if anchored && !small {
+            matches.append_move(move anchor_matches)
+            work.append_move(move anchor_work)
+            continue
+        }
+        if small {
+            let lcs_matches: Vec<(u64, u64)> = []
+            bounded_lcs_auto_with_scratch(
+                old_gap,
+                new_gap,
+                weights,
+                old_base + old_start,
+                new_base + new_start,
+                mut lcs_matches,
+                mut lcs_table,
+                mut lcs_table32,
+            )
+            if anchored {
+                matches.append_move(move anchor_matches)
+                work.append_move(move anchor_work)
+            } else {
+                matches.append_move(move lcs_matches)
+            }
+            continue
+        }
+        bounded_myers(old_gap, new_gap, old_base + old_start, new_base + new_start, mut matches)
+    }
+}
+
+fn gap_boundaries(
+    boundaries: Option<[bool]>,
+    mode: u8,
+    start: u64,
+    end: u64,
+) -> Option<[bool]> {
+    if mode == MODE_RUNS {
+        if boundaries is .Some(all) {
+            return .Some(all[start..end])
+        }
+    }
+    .None
+}
+
+fn token_weight(weights: [u64], id: u32) -> u64 {
+    let index = id.to_u64()
+    if index < weights.len() {
+        weights[index]
+    } else {
+        1
+    }
+}
+
+fn small_gap_cells(old_len: u64, new_len: u64) -> Option<u64> {
+    let a = old_len + 1
+    let b = new_len + 1
+    if a != 0 && b > std.u64.MAX / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+/// Plain unit-weight LCS for one residual Replace/Delete/Insert gap.
+///
+/// The caller keeps every existing weighted spine pair; these matches are
+/// only added in the gaps between them.
+pub fn residual_lcs(old: [u32], new: [u32], mut budget: u64) -> Vec<(u64, u64)> {
+    let cells_opt = small_gap_cells(old.len(), new.len())
+    if cells_opt is .None {
+        return []
+    }
+    if cells_opt is .Some(cells) {
+        if cells > SMALL_GAP_CELL_BUDGET || cells > budget {
+            return []
+        }
+        budget -= cells
+    }
+    let matches: Vec<(u64, u64)> = []
+    bounded_lcs(old, new, [], 0, 0, mut matches)
+    matches
+}
+
+/// One maximal equal run found around a unique n-gram anchor.
+@derive(Copy, Eq)
+pub struct AnchorRun {
+    old: u64,
+    new: u64,
+    len: u64,
+    weight: u64,
+}
+
+/// An n-gram key with zero padding for unused lanes; `n` lanes are live.
+@derive(Copy, Eq, Hash)
+struct NGram {
+    a: u32,
+    b: u32,
+    c: u32,
+}
+
+fn ngram_key(values: [u32], start: u64, n: u64) -> NGram {
+    let key = NGram { a: 0, b: 0, c: 0 }
+    key.a = values[start]
+    if n > 1 {
+        key.b = values[start + 1]
+    }
+    if n > 2 {
+        key.c = values[start + 2]
+    }
+    key
+}
+
+/// Finds maximal equal runs growing from every unique n-gram anchor and
+/// returns the heaviest increasing chain of non-overlapping runs.
+fn unique_ngram_runs(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    n: u64,
+    old_boundaries: Option<[bool]>,
+    new_boundaries: Option<[bool]>,
+) -> Option<Vec<AnchorRun>> {
+    if old.len() < n || new.len() < n {
+        return .None
+    }
+    let old_seen: Map<NGram, (u64, u64)> = Map.new()
+    for index in 0..(old.len() - n + 1) {
+        let key = ngram_key(old, index, n)
+        let entry = old_seen.lookup(key).unwrap_or((0, index))
+        old_seen.insert(key, (std.u64.saturating_add(entry.0, 1), entry.1))
+    }
+    let new_seen: Map<NGram, u64> = Map.new()
+    for index in 0..(new.len() - n + 1) {
+        let key = ngram_key(new, index, n)
+        let count = new_seen.lookup(key).unwrap_or(0)
+        new_seen.insert(key, std.u64.saturating_add(count, 1))
+    }
+    let anchors: Vec<(u64, u64)> = []
+    for index in 0..(new.len() - n + 1) {
+        let key = ngram_key(new, index, n)
+        if new_seen.lookup(key).unwrap_or(0) != 1 {
+            continue
+        }
+        let found = old_seen.lookup(key)
+        if found is .Some(entry) {
+            if entry.0 == 1 {
+                anchors.push((entry.1, index))
+            }
+        }
+    }
+    if anchors.is_empty() {
+        return .None
+    }
+
+    let runs: Vec<AnchorRun> = []
+    // The left extension is unconditional and the right one stops only at
+    // positions fixed by the streams, so an anchor whose n-gram lies inside a
+    // run already extended on its diagonal yields that same run. Anchors
+    // arrive in ascending new order, so only the last run of each diagonal
+    // can contain the next anchor; skipping them keeps a large identical gap
+    // linear instead of quadratic.
+    let last_run: Map<u64, (u64, u64)> = Map.new()
+    for anchor in anchors {
+        let old_anchor = anchor.0
+        let new_anchor = anchor.1
+        let diagonal = old_anchor + new.len() - new_anchor
+        let covered = if last_run.lookup(diagonal) is .Some(span) {
+            span.0 <= old_anchor && old_anchor + n <= span.1
+        } else {
+            false
+        }
+        if covered {
+            continue
+        }
+        let start_old = old_anchor
+        let start_new = new_anchor
+        // A repeated token immediately before a run is anchored by the equal
+        // continuation inside the run, so extending left through it is safe.
+        while start_old > 0 && start_new > 0 && old[start_old - 1] == new[start_new - 1] {
+            start_old -= 1
+            start_new -= 1
+        }
+        let end_old = old_anchor + n
+        let end_new = new_anchor + n
+        while end_old < old.len() && end_new < new.len() && old[end_old] == new[end_new] {
+            // A block-start token at the far end has no equal continuation to
+            // anchor it here; including it can steal the token from a longer
+            // run that starts there. Stop before it so the next run keeps its
+            // own block boundary.
+            let continues = end_old + 1 < old.len()
+                && end_new + 1 < new.len()
+                && old[end_old + 1] == new[end_new + 1]
+            let boundary = if old_boundaries is .Some(flags) {
+                flags[end_old]
+            } else {
+                false
+            } || if new_boundaries is .Some(flags) {
+                flags[end_new]
+            } else {
+                false
+            }
+            if !continues && boundary {
+                break
+            }
+            end_old += 1
+            end_new += 1
+        }
+        last_run.insert(diagonal, (start_old, end_old))
+        runs.push(AnchorRun {
+            old: start_old,
+            new: start_new,
+            len: end_old - start_old,
+            weight: run_weight(old[start_old..end_old], weights),
+        })
+    }
+    runs.sort_by { left, right =>
+        cmp3(left.old, left.new, left.len, right.old, right.new, right.len)
+    }
+    runs.dedup()
+
+    // Overlapping maximum runs with different diagonals cannot both be part
+    // of one strictly increasing pair list; prefer longer runs, then earlier
+    // ones.
+    let kept: Vec<AnchorRun> = []
+    runs.sort_by { left, right =>
+        if left.len != right.len {
+            if right.len < left.len { .Less } else { .Greater }
+        } else if left.old != right.old {
+            if left.old < right.old { .Less } else { .Greater }
+        } else if left.new != right.new {
+            if left.new < right.new { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    for run in runs {
+        let overlaps = for other in kept {
+            if run.old < other.old + other.len
+                && other.old < run.old + run.len
+                && run.new < other.new + other.len
+                && other.new < run.new + run.len
+            {
+                break true
+            }
+        } else {
+            false
+        }
+        if !overlaps {
+            kept.push(run)
+        }
+    }
+    kept.sort_by { left, right => if left.old < right.old { .Less } else if left.old > right.old { .Greater } else { .Equal } }
+    .Some(heaviest_increasing_chain(kept))
+}
+
+fn cmp3(a0: u64, a1: u64, a2: u64, b0: u64, b1: u64, b2: u64) -> std.Ordering {
+    if a0 != b0 {
+        if a0 < b0 { .Less } else { .Greater }
+    } else if a1 != b1 {
+        if a1 < b1 { .Less } else { .Greater }
+    } else if a2 != b2 {
+        if a2 < b2 { .Less } else { .Greater }
+    } else {
+        .Equal
+    }
+}
+
+fn run_weight(ids: [u32], weights: [u64]) -> u64 {
+    let total: u64 = 0
+    for id in ids {
+        total = std.u64.saturating_add(total, token_weight(weights, id))
+    }
+    total
+}
+
+/// Selects a strictly increasing chain of runs maximizing total weight.
+///
+/// `runs` must be sorted by old start and pairwise disjoint on both sides.
+fn heaviest_increasing_chain(runs: [AnchorRun]) -> Vec<AnchorRun> {
+    if runs.is_empty() {
+        return []
+    }
+    let coordinates: Vec<u64> = []
+    for run in runs {
+        coordinates.push(run.new)
+    }
+    coordinates.sort()
+    coordinates.dedup()
+    let tree = Fenwick.new(coordinates.len())
+    let previous: Vec<Option<u64>> = Vec.filled(runs.len(), .None)
+    let best_weight: u64 = 0
+    let best_index: u64 = 0
+    for index in 0..runs.len() {
+        let run = runs[index]
+        let position = binary_search_u64(coordinates, run.new)
+        let found = tree.query(position)
+        previous[index] = found.1
+        let weight = std.u64.saturating_add(found.0, run.weight)
+        tree.update(position, weight, index)
+        if weight > best_weight {
+            best_weight = weight
+            best_index = index
+        }
+    }
+    let chain: Vec<AnchorRun> = []
+    let cursor: Option<u64> = Option.Some(best_index)
+    while cursor is .Some(index) {
+        chain.push(runs[index])
+        cursor = previous[index]
+    }
+    chain.reverse()
+    chain
+}
+
+/// Prefix-maximum Fenwick tree over total run weights.
+struct Fenwick {
+    tree: Vec<u64>,
+    index: Vec<Option<u64>>,
+}
+
+/// First index of `target` in the sorted `values`; `target` must be present.
+fn binary_search_u64(values: [u64], target: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = values.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if values[mid] < target {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn Fenwick.new(len: u64) -> Fenwick {
+    Fenwick { tree: Vec.filled(len + 1, 0), index: Vec.filled(len + 1, .None) }
+}
+
+/// Returns the best weight strictly before `position`.
+fn Fenwick.query(f: Fenwick, position: u64) -> (u64, Option<u64>) {
+    let cursor = position
+    let weight: u64 = 0
+    let index: Option<u64> = .None
+    while cursor > 0 {
+        if f.tree[cursor] > weight {
+            weight = f.tree[cursor]
+            index = f.index[cursor]
+        }
+        cursor = cursor & (cursor - 1)
+    }
+    (weight, index)
+}
+
+fn Fenwick.update(mut f: Fenwick, position: u64, weight: u64, index: u64) {
+    let cursor = position + 1
+    while cursor < f.tree.len() {
+        if weight > f.tree[cursor] {
+            f.tree[cursor] = weight
+            f.index[cursor] = .Some(index)
+        }
+        cursor += cursor & std.u64.wrapping_neg(cursor)
+    }
+}
+
+/// Pushes one anchor chain into the worklist and emits its runs.
+fn emit_anchor_chain(
+    old_start: u64,
+    old_end: u64,
+    new_start: u64,
+    new_end: u64,
+    runs: [AnchorRun],
+    mut matches: Vec<(u64, u64)>,
+    mut work: Vec<(u64, u64, u64, u64)>,
+) {
+    let previous_old = old_start
+    let previous_new = new_start
+    for run in runs {
+        let run_old = old_start + run.old
+        let run_new = new_start + run.new
+        if run_old < previous_old || run_new < previous_new {
+            continue
+        }
+        work.push((previous_old, run_old, previous_new, run_new))
+        for offset in 0..run.len {
+            matches.push((run_old + offset, run_new + offset))
+        }
+        previous_old = run_old + run.len
+        previous_new = run_new + run.len
+    }
+    work.push((previous_old, old_end, previous_new, new_end))
+}
+
+fn weighted_lcs_fits_u32(old: [u32], new: [u32], weights: [u64]) -> bool {
+    let total: u64 = 0
+    let limit = if old.len() < new.len() { old } else { new }
+    for id in limit {
+        total = std.u64.saturating_add(total, token_weight(weights, id))
+        if total > 4294967295 {
+            return false
+        }
+    }
+    true
+}
+
+fn token_weight_u32(weights: [u64], id: u32) -> u32 {
+    token_weight(weights, id).to_u32()
+}
+
+fn bounded_lcs_u32_with_scratch(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+    mut table: Vec<u32>,
+) {
+    let old_len = old.len()
+    let new_len = new.len()
+    if old_len == 0 || new_len == 0 {
+        return
+    }
+    let cells_opt = small_gap_cells(old_len, new_len)
+    if cells_opt is .None {
+        return
+    }
+    let cells = cells_opt ?? 0
+    if cells > SMALL_GAP_CELL_BUDGET {
+        return
+    }
+    let width = new_len + 1
+    if table.len() < cells {
+        table.reserve(cells - table.len())
+    }
+    for _i in table.len()..cells {
+        table.push(0)
+    }
+    for j in 0..width {
+        table[old_len * width + j] = 0
+    }
+    for i in 0..(old_len + 1) {
+        table[i * width + new_len] = 0
+    }
+    for i_rev in 0..old_len {
+        let i = old_len - 1 - i_rev
+        let row = i * width
+        let next_row = row + width
+        for j_rev in 0..new_len {
+            let j = new_len - 1 - j_rev
+            let cell = row + j
+            let skip = std.num.max(table[next_row + j], table[cell + 1])
+            if old[i] == new[j] {
+                let diagonal = table[next_row + j + 1]
+                let weight = token_weight_u32(weights, old[i])
+                let take = std.u32.saturating_add(diagonal, weight)
+                table[cell] = std.num.max(take, skip)
+            } else {
+                table[cell] = skip
+            }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_len && j < new_len {
+        if old[i] == new[j] {
+            let diagonal = table[(i + 1) * width + j + 1]
+            let weight = token_weight_u32(weights, old[i])
+            let take = std.u32.saturating_add(diagonal, weight)
+            if table[i * width + j] == take {
+                matches.push((old_start + i, new_start + j))
+                i += 1
+                j += 1
+                continue
+            }
+        }
+        if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+}
+
+fn bounded_lcs_auto_with_scratch(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+    mut table: Vec<u64>,
+    mut table32: Vec<u32>,
+) {
+    if weighted_lcs_fits_u32(old, new, weights) {
+        bounded_lcs_u32_with_scratch(old, new, weights, old_start, new_start, mut matches, mut table32)
+    } else {
+        bounded_lcs_with_scratch(old, new, weights, old_start, new_start, mut matches, mut table)
+    }
+}
+
+/// Exact weighted LCS for small gaps, bounded by `SMALL_GAP_CELL_BUDGET`.
+fn bounded_lcs(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+) {
+    let table: Vec<u64> = []
+    bounded_lcs_with_scratch(old, new, weights, old_start, new_start, mut matches, mut table)
+}
+
+fn bounded_lcs_with_scratch(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+    mut table: Vec<u64>,
+) {
+    let old_len = old.len()
+    let new_len = new.len()
+    if old_len == 0 || new_len == 0 {
+        return
+    }
+    let cells_opt = small_gap_cells(old_len, new_len)
+    if cells_opt is .None {
+        return
+    }
+    let cells = cells_opt ?? 0
+    if cells > SMALL_GAP_CELL_BUDGET {
+        return
+    }
+    let width = new_len + 1
+    if table.len() < cells {
+        table.reserve(cells - table.len())
+    }
+    for _i in table.len()..cells {
+        table.push(0)
+    }
+    for j in 0..width {
+        table[old_len * width + j] = 0
+    }
+    for i in 0..(old_len + 1) {
+        table[i * width + new_len] = 0
+    }
+    for i_rev in 0..old_len {
+        let i = old_len - 1 - i_rev
+        let row = i * width
+        let next_row = row + width
+        for j_rev in 0..new_len {
+            let j = new_len - 1 - j_rev
+            let cell = row + j
+            let skip = std.num.max(table[next_row + j], table[cell + 1])
+            if old[i] == new[j] {
+                let take = std.u64.saturating_add(
+                    table[next_row + j + 1],
+                    token_weight(weights, old[i]),
+                )
+                table[cell] = std.num.max(take, skip)
+            } else {
+                table[cell] = skip
+            }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_len && j < new_len {
+        if old[i] == new[j]
+            && table[i * width + j]
+                == std.u64.saturating_add(
+                    table[(i + 1) * width + j + 1],
+                    token_weight(weights, old[i]),
+                )
+        {
+            matches.push((old_start + i, new_start + j))
+            i += 1
+            j += 1
+        } else if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+}
+
+/// Exact shortest edit script via Myers' bisection, bounded by work budgets.
+///
+/// Emits every equal pair of one shortest script. Returns `false` when the
+/// edit step or comparison budget is exhausted; already emitted pairs remain
+/// valid, and the caller leaves the rest of the gap unmatched.
+fn bounded_myers(
+    old: [u32],
+    new: [u32],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+) -> bool {
+    let budget = MYERS_STEP_BUDGET
+    let stack: Vec<(u64, u64, u64, u64)> = [(0, old.len(), 0, new.len())]
+    while !stack.is_empty() {
+        let item = stack.pop() ?? (0, 0, 0, 0)
+        let old_lo = item.0
+        let old_hi = item.1
+        let new_lo = item.2
+        let new_hi = item.3
+        while old_lo < old_hi && new_lo < new_hi && old[old_lo] == new[new_lo] {
+            matches.push((old_start + old_lo, new_start + new_lo))
+            old_lo += 1
+            new_lo += 1
+        }
+        while old_lo < old_hi && new_lo < new_hi && old[old_hi - 1] == new[new_hi - 1] {
+            old_hi -= 1
+            new_hi -= 1
+            matches.push((old_start + old_hi, new_start + new_hi))
+        }
+        if old_lo == old_hi || new_lo == new_hi {
+            continue
+        }
+        let split = myers_middle_snake(old[old_lo..old_hi], new[new_lo..new_hi], mut budget)
+        if split is .None {
+            return false
+        }
+        if split is .Some(point) {
+            let split_old = old_lo + point.0
+            let split_new = new_lo + point.1
+            if (split_old == old_lo && split_new == new_lo)
+                || (split_old == old_hi && split_new == new_hi)
+            {
+                return false
+            }
+            stack.push((split_old, old_hi, split_new, new_hi))
+            stack.push((old_lo, split_old, new_lo, split_new))
+        }
+    }
+    true
+}
+
+/// Maps a diagonal to its array slot, or -1 when out of range.
+fn myers_index(diagonal: i64, offset: i64, width: i64) -> i64 {
+    let value = diagonal + offset
+    if value < 0 || value >= width {
+        -1
+    } else {
+        value
+    }
+}
+
+/// Finds one split point on a shortest edit path through the gap.
+fn myers_middle_snake(old: [u32], new: [u32], mut budget: u64) -> Option<(u64, u64)> {
+    let old_len = old.len().to_i64()
+    let new_len = new.len().to_i64()
+    let max_edits = std.num.min((old_len + new_len + 1) / 2, MYERS_MAX_EDITS.to_i64())
+    if max_edits <= 0 {
+        return .None
+    }
+    let offset = max_edits
+    let width = 2 * max_edits + 1
+    let forward: Vec<i64> = Vec.filled(width.to_u64(), -1)
+    let backward: Vec<i64> = Vec.filled(width.to_u64(), -1)
+    forward[myers_index(1, offset, width).to_u64()] = 0
+    backward[myers_index(1, offset, width).to_u64()] = 0
+    let delta = old_len - new_len
+    let odd = delta % 2 != 0
+    let forward_lo: i64 = 0
+    let forward_hi: i64 = 0
+    let backward_lo: i64 = 0
+    let backward_hi: i64 = 0
+
+    for distance in 0..max_edits + 1 {
+        let diagonal = -distance + forward_lo
+        while diagonal <= distance - forward_hi {
+            let current = myers_index(diagonal, offset, width)
+            if current < 0 {
+                return .None
+            }
+            // Out-of-range neighbours are only read when the short-circuit
+            // above proves they are not used.
+            let previous = std.num.max(myers_index(diagonal - 1, offset, width), 0).to_u64()
+            let next = std.num.max(myers_index(diagonal + 1, offset, width), 0).to_u64()
+            let x = if diagonal == -distance
+                || (diagonal != distance && forward[previous] < forward[next])
+            {
+                forward[next]
+            } else {
+                forward[previous] + 1
+            }
+            let y = x - diagonal
+            let snake_x = x
+            let snake_y = y
+            while snake_x < old_len
+                && snake_y < new_len
+                && old[snake_x.to_u64()] == new[snake_y.to_u64()]
+            {
+                snake_x += 1
+                snake_y += 1
+            }
+            budget = budget.saturating_sub((snake_x - x).to_u64() + 1)
+            if budget == 0 {
+                return .None
+            }
+            x = snake_x
+            y = snake_y
+            forward[current.to_u64()] = x
+            if x > old_len {
+                forward_hi += 2
+            } else if y > new_len {
+                forward_lo += 2
+            } else if odd {
+                let mirror = myers_index(delta - diagonal, offset, width)
+                if mirror >= 0 && backward[mirror.to_u64()] != -1 {
+                    let backward_x = old_len - backward[mirror.to_u64()]
+                    if x >= backward_x {
+                        return .Some((x.to_u64(), y.to_u64()))
+                    }
+                }
+            }
+            diagonal += 2
+        }
+
+        let diagonal = -distance + backward_lo
+        while diagonal <= distance - backward_hi {
+            let current = myers_index(diagonal, offset, width)
+            if current < 0 {
+                return .None
+            }
+            let previous = std.num.max(myers_index(diagonal - 1, offset, width), 0).to_u64()
+            let next = std.num.max(myers_index(diagonal + 1, offset, width), 0).to_u64()
+            let x = if diagonal == -distance
+                || (diagonal != distance && backward[previous] < backward[next])
+            {
+                backward[next]
+            } else {
+                backward[previous] + 1
+            }
+            let y = x - diagonal
+            let snake_x = x
+            let snake_y = y
+            while snake_x < old_len
+                && snake_y < new_len
+                && old[(old_len - snake_x - 1).to_u64()] == new[(new_len - snake_y - 1).to_u64()]
+            {
+                snake_x += 1
+                snake_y += 1
+            }
+            budget = budget.saturating_sub((snake_x - x).to_u64() + 1)
+            if budget == 0 {
+                return .None
+            }
+            x = snake_x
+            y = snake_y
+            backward[current.to_u64()] = x
+            if x > old_len {
+                backward_hi += 2
+            } else if y > new_len {
+                backward_lo += 2
+            } else if !odd {
+                let mirror = myers_index(delta - diagonal, offset, width)
+                if mirror >= 0 && forward[mirror.to_u64()] != -1 {
+                    let forward_x = forward[mirror.to_u64()]
+                    let forward_y = forward_x - (delta - diagonal)
+                    let backward_x = old_len - x
+                    if forward_x >= backward_x {
+                        return .Some((forward_x.to_u64(), forward_y.to_u64()))
+                    }
+                }
+            }
+            diagonal += 2
+        }
+    }
+    .None
+}
+
+test "trims identical sequences entirely" {
+    let pairs = align([1, 2, 3], [1, 2, 3])
+    assert pairs == [(0, 0), (1, 1), (2, 2)]
+}
+
+test "matches the gap around one edit" {
+    let pairs = align([1, 2, 3, 4], [1, 2, 9, 4])
+    assert pairs == [(0, 0), (1, 1), (3, 3)]
+}
+
+test "information weights prefer rare tokens" {
+    let old: Vec<u32> = [0, 0, 0, 1, 2]
+    let new: Vec<u32> = [0, 0, 1, 2, 3]
+    let weights = information_weights(old, new)
+    assert weights[1] > weights[0]
+    assert weights[2] >= weights[1]
+    assert weights[3] >= weights[2]
+}
+
+test "repeated tokens fall back to lcs" {
+    let pairs = align([7, 7, 7, 8], [7, 7, 9, 8])
+    for w in 0..pairs.len() - 1 {
+        assert pairs[w].0 < pairs[w + 1].0
+        assert pairs[w].1 < pairs[w + 1].1
+    }
+    assert pairs.len() == 3
+    assert pairs[2] == (3, 3)
+}
+
+test "anchors are unique in both sides and chain in order" {
+    let old: Vec<u32> = []
+    let new: Vec<u32> = []
+    for index in 0..500 {
+        old.push(index.to_u32())
+        new.push(index.to_u32())
+    }
+    let pairs = align(old, new)
+    assert pairs.len() == 500
+    for w in 0..pairs.len() - 1 {
+        assert pairs[w].0 < pairs[w + 1].0
+    }
+}
+
+test "small gaps are exact even with unique anchors" {
+    let pairs = align([1, 2, 3, 4, 5, 9, 6, 7, 8], [1, 2, 3, 4, 5, 8, 6, 7, 10])
+    assert pairs.len() == 7
+    assert pairs[5] == (6, 6)
+}
+
+test "weighted lcs keeps the title next to shifted dot leaders" {
+    let old: Vec<u32> = Vec.filled(30, 9)
+    for t in [10u32, 11, 12, 44] {
+        old.push(t)
+    }
+    let new: Vec<u32> = Vec.filled(29, 9)
+    new.push(45)
+    for t in Vec.filled(30, 9u32) {
+        new.push(t)
+    }
+    for t in [10u32, 11, 12] {
+        new.push(t)
+    }
+    let weights = information_weights(old, new)
+    let pairs = align_weighted(old, new, weights)
+    let title_old = old.len() - 4
+    let title_new = new.len() - 3
+    for offset in 0..3 {
+        assert pairs.contains((title_old + offset, title_new + offset))
+    }
+}
+
+test "shifted page numbers do not outweigh words" {
+    let old: Vec<u32> = [10, 413, 11, 12, 13, 14, 15, 414, 16, 415, 17, 416, 18, 19, 20, 417]
+    let new: Vec<u32> = [10, 415, 11, 12, 13, 14, 15, 416, 16, 417, 17, 418, 18, 19, 20, 419]
+    let pairs = align(old, new)
+    assert pairs.len() == old.len() - 5
+}
+
+test "u32 weighted lcs scratch matches u64 dynamic programming" {
+    for case_index in 0..128 {
+        let state = case_index * 1103515245 + 12345
+        let old_len = case_index % 5
+        let new_len = (case_index / 5) % 5
+        let old: Vec<u32> = []
+        let new: Vec<u32> = []
+        for i in 0..old_len {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            old.push(((state / 65536) % 4).to_u32())
+        }
+        for i in 0..new_len {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            new.push(((state / 65536) % 4).to_u32())
+        }
+        let weights: Vec<u64> = [1, 2, 5, 9]
+        let expected: Vec<(u64, u64)> = []
+        let actual: Vec<(u64, u64)> = []
+        let expected_table: Vec<u64> = []
+        let actual_table: Vec<u32> = []
+        bounded_lcs_with_scratch(old, new, weights, 0, 0, mut expected, mut expected_table)
+        bounded_lcs_u32_with_scratch(old, new, weights, 0, 0, mut actual, mut actual_table)
+        assert actual == expected
+    }
+}

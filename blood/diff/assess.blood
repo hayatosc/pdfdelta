@@ -1,0 +1,892 @@
+namespace pdfdelta
+
+pub const FONT_SIZE_RELATIVE_TOLERANCE: f64 = 0.01
+pub const COARSE_SPAN_TOKENS: u64 = 40
+const REPEATED_RUN_WINDOW: u64 = 16
+
+@derive(Copy, Eq)
+pub enum Confidence {
+    High,
+    Medium,
+    Low,
+}
+
+pub fn confidence_label(c: Confidence) -> str {
+    match c {
+        Confidence.High => "high",
+        Confidence.Medium => "medium",
+        Confidence.Low => "low",
+    }
+}
+
+@derive(Copy, Eq)
+pub enum AmbiguityReason {
+    CoarseSpan,
+    RepeatedRun,
+    OrderUncertain,
+    ShortMove,
+    NumericOnly,
+    NumericTable,
+}
+
+pub fn ambiguity_reason_label(r: AmbiguityReason) -> str {
+    match r {
+        AmbiguityReason.CoarseSpan => "coarse_span",
+        AmbiguityReason.RepeatedRun => "repeated_run",
+        AmbiguityReason.OrderUncertain => "order_uncertain",
+        AmbiguityReason.ShortMove => "short_move",
+        AmbiguityReason.NumericOnly => "numeric_only",
+        AmbiguityReason.NumericTable => "numeric_table",
+    }
+}
+
+pub struct ChangeAssessment {
+    pub confidence: Confidence,
+    pub ambiguity: Vec<AmbiguityReason>,
+}
+
+@derive(Copy, Eq)
+pub enum FormattingReason {
+    Normalization,
+    BlockStructure,
+    FontSize,
+    Position,
+    LineBreak,
+    PageBreak,
+}
+
+pub fn formatting_reason_label(r: FormattingReason) -> str {
+    match r {
+        FormattingReason.Normalization => "normalization",
+        FormattingReason.BlockStructure => "block_structure",
+        FormattingReason.FontSize => "font_size",
+        FormattingReason.Position => "position",
+        FormattingReason.LineBreak => "line_break",
+        FormattingReason.PageBreak => "page_break",
+    }
+}
+
+pub struct FormattingChange {
+    pub old: Span,
+    pub new: Span,
+    pub reasons: Vec<FormattingReason>,
+    pub old_size: Option<f64>,
+    pub new_size: Option<f64>,
+}
+
+pub fn selects_difference(stats: DiffStats) -> bool {
+    stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes > 0
+}
+
+fn is_numeric_token(text: str) -> bool {
+    if text.len() == 0 {
+        return false
+    }
+    for c in std.text.chars(text) {
+        let digit = c >= 48 && c <= 57
+        let punctuation = c == 44 || c == 46 || c == 37 || c == 45 || c == 43 || c == 47 || c == 40 || c == 41 || c == 58
+        if !digit && !punctuation {
+            return false
+        }
+    }
+    true
+}
+
+fn range_is_numeric(tokens: [Token], range: Span) -> bool {
+    if range.is_empty() || range.end > tokens.len() {
+        return false
+    }
+    for i in range.start..range.end {
+        if !is_numeric_token(tokens[i].text) {
+            return false
+        }
+    }
+    true
+}
+
+fn touched_uncertain_page(tokens: [Token], range: Span, uncertain: std.Set<u32>) -> bool {
+    if range.end > tokens.len() {
+        return false
+    }
+    for i in range.start..range.end {
+        if uncertain.contains(tokens[i].page) {
+            return true
+        }
+    }
+    false
+}
+
+fn near_duplicate(tokens: [Token], ids: [u32], sequence: [u32], own: u64) -> bool {
+    if own >= tokens.len() || sequence.len() == 0 {
+        return false
+    }
+    let own_token = tokens[own]
+    let first = if own > REPEATED_RUN_WINDOW { own - REPEATED_RUN_WINDOW } else { 0 }
+    let last = own + REPEATED_RUN_WINDOW
+    for position in first..(last + 1) {
+        if position == own || position + sequence.len() > ids.len() || position >= tokens.len() {
+            continue
+        }
+        if tokens[position].block == own_token.block && std.slice.eq(ids[position..position + sequence.len()], sequence) {
+            return true
+        }
+    }
+    false
+}
+
+fn boundary_sequences(ids: [u32], range: Span) -> Vec<(u64, Vec<u32>)> {
+    let out: Vec<(u64, Vec<u32>)> = []
+    if range.is_empty() || range.end > ids.len() {
+        return out
+    }
+    let len = range.len()
+    if len <= 3 {
+        out.push((range.start, std.slice.to_vec(ids[range.start..range.end])))
+        return out
+    }
+    out.push((range.start, std.slice.to_vec(ids[range.start..range.start + 3])))
+    out.push((range.end - 3, std.slice.to_vec(ids[range.end - 3..range.end])))
+    out
+}
+
+fn repeated_boundary(change: Change, old: [Token], new: [Token], old_ids: [u32], new_ids: [u32]) -> bool {
+    for item in boundary_sequences(old_ids, change.old_range()) {
+        if near_duplicate(old, old_ids, item.1, item.0) {
+            return true
+        }
+    }
+    for item in boundary_sequences(new_ids, change.new_range()) {
+        if near_duplicate(new, new_ids, item.1, item.0) {
+            return true
+        }
+    }
+    false
+}
+
+fn spine_partition_old(spine: [(u64, u64)], old_index: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = spine.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if spine[mid].0 < old_index {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+fn numeric_table_candidates(old_ids: [u32], old: [Token], new_ids: [u32], new: [Token], diff: Diff) -> Vec<Option<(bool, u32)>> {
+    let out: Vec<Option<(bool, u32)>> = []
+    for change in diff.changes {
+        out.push(.None)
+        let old_range = change.old_range()
+        let new_range = change.new_range()
+        if !range_is_numeric(old, old_range) && !range_is_numeric(new, new_range) {
+            continue
+        }
+        let previous_pos = spine_partition_old(diff.spine, old_range.start)
+        let next_pos = spine_partition_old(diff.spine, old_range.end)
+        let candidates: Vec<Option<u64>> = [
+            if previous_pos > 0 { .Some(previous_pos - 1) } else { .None },
+            if next_pos < diff.spine.len() { .Some(next_pos) } else { .None },
+        ]
+        let index = out.len() - 1
+        for candidate in candidates {
+            if candidate is .Some(pair_index) {
+                let pair = diff.spine[pair_index]
+                if pair.0 < old.len() && is_numeric_token(old[pair.0].text) {
+                    out[index] = .Some((false, old_ids[pair.0]))
+                    break
+                }
+                if pair.1 < new.len() && is_numeric_token(new[pair.1].text) {
+                    out[index] = .Some((true, new_ids[pair.1]))
+                    break
+                }
+            }
+        }
+    }
+    out
+}
+
+fn change_start(change: Change, new_side: bool) -> u64 {
+    if new_side {
+        change.new_range().start
+    } else {
+        change.old_range().start
+    }
+}
+
+pub fn assess_changes(
+    old: [Token],
+    new: [Token],
+    diff: Diff,
+    old_order_uncertain: std.Set<u32>,
+    new_order_uncertain: std.Set<u32>,
+) -> Vec<ChangeAssessment> ensures { r => r.len() == diff.changes.len() } {
+    let ids = intern_tokens(old, new)
+    let numeric_table = numeric_table_candidates(ids.0, old, ids.1, new, diff)
+    let out: Vec<ChangeAssessment> = []
+    for index in 0..diff.changes.len() {
+        let change = diff.changes[index]
+        let old_range = change.old_range()
+        let new_range = change.new_range()
+        let old_len = old_range.len()
+        let new_len = new_range.len()
+        let numeric_only = range_is_numeric(old, old_range) && range_is_numeric(new, new_range)
+        let coarse = change.kind() == 2 && std.num.max(old_len, new_len) > COARSE_SPAN_TOKENS
+        let short_move = change.kind() == 3 && std.num.min(old_len, new_len) <= 2
+        let uncertain = touched_uncertain_page(old, old_range, old_order_uncertain) || touched_uncertain_page(new, new_range, new_order_uncertain)
+        let repeated = repeated_boundary(change, old, new, ids.0, ids.1)
+        let numeric_table_here = if index < numeric_table.len() && numeric_table[index] is .Some(pair) {
+            let side = pair.0
+            let id = pair.1
+            if side {
+                near_duplicate(new, ids.1, [id], change_start(change, true))
+            } else {
+                near_duplicate(old, ids.0, [id], change_start(change, false))
+            }
+        } else {
+            false
+        }
+        let ambiguity: Vec<AmbiguityReason> = []
+        if coarse {
+            ambiguity.push(AmbiguityReason.CoarseSpan)
+        }
+        if repeated {
+            ambiguity.push(AmbiguityReason.RepeatedRun)
+        }
+        if uncertain {
+            ambiguity.push(AmbiguityReason.OrderUncertain)
+        }
+        if short_move {
+            ambiguity.push(AmbiguityReason.ShortMove)
+        }
+        if numeric_only {
+            ambiguity.push(AmbiguityReason.NumericOnly)
+        }
+        if numeric_table_here {
+            ambiguity.push(AmbiguityReason.NumericTable)
+        }
+        let has_coarse = coarse
+        let has_table = numeric_table_here
+        let confidence = if has_coarse || has_table || (repeated && numeric_only) {
+            Confidence.Low
+        } else if ambiguity.len() == 0 {
+            Confidence.High
+        } else {
+            Confidence.Medium
+        }
+        out.push(ChangeAssessment { confidence, ambiguity })
+    }
+    out
+}
+
+fn formatting_reasons_eq(a: [FormattingReason], b: [FormattingReason]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn formatting_has_reason(reasons: [FormattingReason], want: FormattingReason) -> bool {
+    for reason in reasons {
+        if reason == want {
+            return true
+        }
+    }
+    false
+}
+
+fn without_position(reasons: [FormattingReason]) -> Vec<FormattingReason> {
+    let out: Vec<FormattingReason> = []
+    for reason in reasons {
+        if reason != FormattingReason.Position {
+            out.push(reason)
+        }
+    }
+    out
+}
+
+fn mergeable_reasons(left: [FormattingReason], right: [FormattingReason], left_len: u64, right_len: u64) -> bool {
+    let left_base = without_position(left)
+    let right_base = without_position(right)
+    if !formatting_reasons_eq(left_base, right_base) {
+        return false
+    }
+    let left_position = formatting_has_reason(left, FormattingReason.Position)
+    let right_position = formatting_has_reason(right, FormattingReason.Position)
+    left_position == right_position || left_len == 1 || right_len == 1
+}
+
+fn merged_reasons(left: [FormattingReason], right: [FormattingReason]) -> Vec<FormattingReason> {
+    let reasons = without_position(left)
+    if formatting_has_reason(left, FormattingReason.Position) && formatting_has_reason(right, FormattingReason.Position) {
+        reasons.push(FormattingReason.Position)
+    }
+    sort_formatting_reasons(mut reasons)
+    reasons
+}
+
+fn option_f64_eq(a: Option<f64>, b: Option<f64>) -> bool {
+    if a is .Some(av) {
+        if b is .Some(bv) {
+            return av == bv
+        }
+        return false
+    }
+    b is .None
+}
+
+fn coalesce_formatting(move changes: Vec<FormattingChange>, old: [Token], new: [Token]) -> Vec<FormattingChange> {
+    let merged: Vec<FormattingChange> = []
+    for change in move changes {
+        if merged.len() > 0 {
+            let li = merged.len() - 1
+            let can_merge = merged[li].old.end == change.old.start
+                && merged[li].new.end == change.new.start
+                && mergeable_reasons(merged[li].reasons, change.reasons, merged[li].old.len(), change.old.len())
+                && option_f64_eq(merged[li].old_size, change.old_size)
+                && option_f64_eq(merged[li].new_size, change.new_size)
+                && old[merged[li].old.end - 1].page == old[change.old.start].page
+                && new[merged[li].new.end - 1].page == new[change.new.start].page
+            if can_merge {
+                merged[li].reasons = merged_reasons(merged[li].reasons, change.reasons)
+                merged[li].old.end = change.old.end
+                merged[li].new.end = change.new.end
+                continue
+            }
+        }
+        merged.push(change)
+    }
+    merged
+}
+
+fn break_differences(old: [Token], new: [Token], pairs: [(u64, u64)]) -> (bool, bool) {
+    let line_break = false
+    let page_break = false
+    for offset in 0..pairs.len() {
+        if offset + 1 >= pairs.len() {
+            break
+        }
+        let old_index = pairs[offset].0
+        let new_index = pairs[offset].1
+        let next_old = pairs[offset + 1].0
+        if old[next_old].block != old[old_index].block {
+            continue
+        }
+        line_break = line_break || old[old_index].line_break_after != new[new_index].line_break_after
+        page_break = page_break || old[old_index].page_break_after != new[new_index].page_break_after
+    }
+    (line_break, page_break)
+}
+
+fn font_size_pair(old: [Token], new: [Token], old_index: u64, new_index: u64) -> Option<(f64, f64)> {
+    if old_index >= old.len() || new_index >= new.len() || old[old_index].uncertain || new[new_index].uncertain {
+        return .None
+    }
+    if token_font_size(old[old_index]) is .Some(os) {
+        if token_font_size(new[new_index]) is .Some(ns) {
+            return .Some((os, ns))
+        }
+    }
+    .None
+}
+
+pub fn font_size_differs(old_size: f64, new_size: f64) -> bool {
+    if std.f64.to_bits(old_size) == std.f64.to_bits(new_size) {
+        return false
+    }
+    let scale = std.f64.max(std.f64.abs(old_size), std.f64.abs(new_size))
+    if !std.f64.is_finite(scale) || scale <= 0.0 {
+        return false
+    }
+    std.f64.abs(old_size - new_size) / scale > FONT_SIZE_RELATIVE_TOLERANCE
+}
+
+fn scalar_is_unicode_whitespace(c: u32) -> bool {
+    (c >= 9 && c <= 13) || c == 32 || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+fn raw_split(raw: str) -> (u64, bool) {
+    let split = raw.len()
+    for (offset, char) in std.text.char_indices(raw) {
+        let c: u32 = char
+        if scalar_is_unicode_whitespace(c) {
+            split = offset
+            break
+        }
+    }
+    let valid = true
+    for (offset, char) in std.text.char_indices(raw) {
+        let c: u32 = char
+        if offset >= split {
+            if !scalar_is_unicode_whitespace(c) || c == 10 || c == 13 {
+                valid = false
+                break
+            }
+        }
+    }
+    (split, valid)
+}
+
+fn str_bytes_equal_at(a: str, a_start: u64, b: str, b_start: u64, len: u64) -> bool {
+    if a_start + len > a.len() || b_start + len > b.len() {
+        return false
+    }
+    for i in 0..len {
+        if std.text.byte(a, a_start + i) != std.text.byte(b, b_start + i) {
+            return false
+        }
+    }
+    true
+}
+
+fn raw_own_differs(old_raw: str, new_raw: str) -> bool {
+    let old_split = raw_split(old_raw).0
+    let new_split = raw_split(new_raw).0
+    old_split != new_split || !str_bytes_equal_at(old_raw, 0, new_raw, 0, old_split)
+}
+
+fn raw_gap_differs(old_raw: str, new_raw: str) -> bool {
+    let old_parts = raw_split(old_raw)
+    let new_parts = raw_split(new_raw)
+    if !old_parts.1 || !new_parts.1 {
+        return false
+    }
+    let old_len = old_raw.len() - old_parts.0
+    let new_len = new_raw.len() - new_parts.0
+    old_len != new_len || !str_bytes_equal_at(old_raw, old_parts.0, new_raw, new_parts.0, old_len)
+}
+
+fn raw_differs_in_segment(old: [Token], new: [Token], pairs: [(u64, u64)]) -> bool {
+    let last = if pairs.len() > 0 { pairs.len() - 1 } else { 0 }
+    for offset in 0..pairs.len() {
+        let old_token = old[pairs[offset].0]
+        let new_token = new[pairs[offset].1]
+        if token_raw(old_token) is .Some(old_raw) {
+            if token_raw(new_token) is .Some(new_raw) {
+                if raw_own_differs(old_raw, new_raw) {
+                    return true
+                }
+                if offset != last && !old_token.line_break_after && !old_token.page_break_after && !new_token.line_break_after && !new_token.page_break_after {
+                    if raw_gap_differs(old_raw, new_raw) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn raw_differs_in_change(old: [Token], new: [Token], change: FormattingChange) -> bool {
+    let len = change.old.len()
+    if len != change.new.len() {
+        return false
+    }
+    for offset in 0..len {
+        let old_token = old[change.old.start + offset]
+        let new_token = new[change.new.start + offset]
+        if token_raw(old_token) is .Some(old_raw) {
+            if token_raw(new_token) is .Some(new_raw) {
+                if raw_own_differs(old_raw, new_raw) {
+                    return true
+                }
+                if offset + 1 != len && !old_token.line_break_after && !old_token.page_break_after && !new_token.line_break_after && !new_token.page_break_after {
+                    if raw_gap_differs(old_raw, new_raw) {
+                        return true
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn normalization_differs_in_segment(old: [Token], new: [Token], pairs: [(u64, u64)]) -> bool {
+    for pair in pairs {
+        if token_normalization(old[pair.0]) != token_normalization(new[pair.1]) {
+            return true
+        }
+    }
+    false
+}
+
+fn token_baseline(position: pdfdelta.TokenPosition) -> (f64, f64) {
+    (std.f64.from_bits(position.baseline_x), std.f64.from_bits(position.baseline_y))
+}
+
+fn token_direction(position: pdfdelta.TokenPosition) -> (f64, f64) {
+    (std.f64.from_bits(position.direction_x), std.f64.from_bits(position.direction_y))
+}
+
+fn translated_line_change(old: [Token], new: [Token], pairs: [(u64, u64)]) -> Option<bool> {
+    let anchor: Option<((f64, f64), (f64, f64))> = .None
+    let changed = false
+    for pair in pairs {
+        if token_position(old[pair.0]) is .None || token_position(new[pair.1]) is .None {
+            return .None
+        }
+        let old_position = token_position(old[pair.0]) ?? pdfdelta.TokenPosition { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+        let new_position = token_position(new[pair.1]) ?? pdfdelta.TokenPosition { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+        if token_direction(old_position) != token_direction(new_position) {
+            return .None
+        }
+        let old_baseline = token_baseline(old_position)
+        let new_baseline = token_baseline(new_position)
+        if anchor is .Some(anchors) {
+            let old_anchor = anchors.0
+            let new_anchor = anchors.1
+            if old_baseline.0 - old_anchor.0 != new_baseline.0 - new_anchor.0 || old_baseline.1 - old_anchor.1 != new_baseline.1 - new_anchor.1 {
+                return .None
+            }
+        } else {
+            changed = old_baseline != new_baseline
+            anchor = .Some((old_baseline, new_baseline))
+        }
+    }
+    if anchor is .Some(_) {
+        .Some(changed)
+    } else {
+        .None
+    }
+}
+
+fn position_changed(old: [Token], new: [Token], pairs: [(u64, u64)]) -> bool {
+    let start: u64 = 0
+    let changed = false
+    for offset in 0..pairs.len() {
+        let old_index = pairs[offset].0
+        let line_ends = old[old_index].line_break_after || old[old_index].page_break_after || offset + 1 == pairs.len()
+        if !line_ends {
+            continue
+        }
+        let result = translated_line_change(old, new, pairs[start..offset + 1])
+        if result is .None {
+            return false
+        }
+        changed = changed || (result ?? false)
+        start = offset + 1
+    }
+    changed
+}
+
+fn block_pattern(tokens: [Token], pairs: [(u64, u64)], new_side: bool) -> Vec<u64> {
+    let pattern: Vec<u64> = []
+    let previous: Option<u64> = .None
+    let ordinal: u64 = 0
+    for pair in pairs {
+        let block = if new_side { tokens[pair.1].block } else { tokens[pair.0].block }
+        if previous is .Some(prev) {
+            if prev != block {
+                ordinal += 1
+            }
+        }
+        previous = .Some(block)
+        pattern.push(ordinal)
+    }
+    pattern
+}
+
+fn u64_slices_eq(a: [u64], b: [u64]) -> bool {
+    if a.len() != b.len() {
+        return false
+    }
+    for i in 0..a.len() {
+        if a[i] != b[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn block_pattern_differs(old: [Token], new: [Token], pairs: [(u64, u64)]) -> bool {
+    !u64_slices_eq(block_pattern(old, pairs, false), block_pattern(new, pairs, true))
+}
+
+fn push_formatting_run(mut changes: Vec<FormattingChange>, old: [Token], new: [Token], pairs: [(u64, u64)]) {
+    if pairs.len() == 0 {
+        return
+    }
+    let block_structure = block_pattern_differs(old, new, pairs)
+    let run_old = Span { start: pairs[0].0, end: pairs[pairs.len() - 1].0 + 1 }
+    let run_new = Span { start: pairs[0].1, end: pairs[pairs.len() - 1].1 + 1 }
+    let size_pairs: Vec<(u64, u64)> = []
+    for pair in pairs {
+        if font_size_pair(old, new, pair.0, pair.1) is .Some(sizes) {
+            if font_size_differs(sizes.0, sizes.1) {
+                let key = (std.f64.to_bits(sizes.0), std.f64.to_bits(sizes.1))
+                let seen = for existing in size_pairs {
+                    if existing == key {
+                        break true
+                    }
+                } else { false }
+                if !seen {
+                    size_pairs.push(key)
+                    changes.push(FormattingChange {
+                        old: run_old,
+                        new: run_new,
+                        reasons: [FormattingReason.FontSize],
+                        old_size: .Some(sizes.0),
+                        new_size: .Some(sizes.1),
+                    })
+                }
+            }
+        }
+    }
+    let segment_start: u64 = 0
+    while segment_start < pairs.len() {
+        let old_block = old[pairs[segment_start].0].block
+        let segment_end = segment_start + 1
+        while segment_end < pairs.len() && old[pairs[segment_end].0].block == old_block {
+            segment_end += 1
+        }
+        let segment = pairs[segment_start..segment_end]
+        let reasons: Vec<FormattingReason> = []
+        let breaks = break_differences(old, new, segment)
+        let line_break = breaks.0
+        let page_break = breaks.1
+        if raw_differs_in_segment(old, new, segment) || normalization_differs_in_segment(old, new, segment) || line_break {
+            reasons.push(FormattingReason.Normalization)
+        }
+        if !line_break && !page_break && position_changed(old, new, segment) {
+            reasons.push(FormattingReason.Position)
+        }
+        if block_structure {
+            if !formatting_has_reason(reasons, FormattingReason.Normalization) {
+                reasons.push(FormattingReason.Normalization)
+            }
+            reasons.push(FormattingReason.BlockStructure)
+            reasons.push(FormattingReason.LineBreak)
+        }
+        if line_break && !block_structure {
+            reasons.push(FormattingReason.LineBreak)
+        }
+        if page_break {
+            reasons.push(FormattingReason.PageBreak)
+        }
+        if reasons.len() > 0 {
+            sort_formatting_reasons(mut reasons)
+            changes.push(FormattingChange {
+                old: Span { start: segment[0].0, end: segment[segment.len() - 1].0 + 1 },
+                new: Span { start: segment[0].1, end: segment[segment.len() - 1].1 + 1 },
+                reasons,
+                old_size: .None,
+                new_size: .None,
+            })
+        }
+        segment_start = segment_end
+    }
+}
+
+fn formatting_reason_rank(reason: FormattingReason) -> u8 {
+    match reason {
+        FormattingReason.Normalization => 0,
+        FormattingReason.BlockStructure => 1,
+        FormattingReason.FontSize => 2,
+        FormattingReason.Position => 3,
+        FormattingReason.LineBreak => 4,
+        FormattingReason.PageBreak => 5,
+    }
+}
+
+fn sort_formatting_reasons(mut reasons: Vec<FormattingReason>) {
+    let out: Vec<FormattingReason> = []
+    for rank in 0..6u8 {
+        for reason in reasons {
+            if formatting_reason_rank(reason) == rank {
+                let duplicate = for existing in out {
+                    if existing == reason {
+                        break true
+                    }
+                } else { false }
+                if !duplicate {
+                    out.push(reason)
+                }
+            }
+        }
+    }
+    reasons = out
+}
+
+fn add_interior_raw_normalization(mut changes: Vec<FormattingChange>, old: [Token], new: [Token]) -> bool {
+    let added = false
+    for i in 0..changes.len() {
+        if changes[i].old_size.is_some() || changes[i].new_size.is_some() || formatting_has_reason(changes[i].reasons, FormattingReason.Normalization) {
+            continue
+        }
+        if raw_differs_in_change(old, new, changes[i]) {
+            changes[i].reasons.push(FormattingReason.Normalization)
+            sort_formatting_reasons(mut changes[i].reasons)
+            added = true
+        }
+    }
+    added
+}
+
+fn formatting_changes_valid(changes: [FormattingChange], old_len: u64, new_len: u64) -> bool {
+    for change in changes {
+        if change.old.len() != change.new.len() || change.old.end > old_len || change.new.end > new_len || change.old.len() < 2 {
+            return false
+        }
+    }
+    true
+}
+
+pub fn formatting_changes(old: [Token], new: [Token], spine: [(u64, u64)]) -> Vec<FormattingChange> ensures { r => formatting_changes_valid(r, old.len(), new.len()) } {
+    let changes: Vec<FormattingChange> = []
+    let start: u64 = 0
+    while start < spine.len() {
+        let end = start + 1
+        while end < spine.len() && spine[end].0 == spine[end - 1].0 + 1 && spine[end].1 == spine[end - 1].1 + 1 {
+            end += 1
+        }
+        push_formatting_run(mut changes, old, new, spine[start..end])
+        start = end
+    }
+    changes = coalesce_formatting(changes, old, new)
+    let continuing = true
+    while continuing {
+        let added = add_interior_raw_normalization(mut changes, old, new)
+        let before = changes.len()
+        if added {
+            changes = coalesce_formatting(changes, old, new)
+        }
+        continuing = added && changes.len() != before
+    }
+    let filtered: Vec<FormattingChange> = []
+    for change in move changes {
+        if change.old.len() >= 2 {
+            filtered.push(change)
+        }
+    }
+    filtered
+}
+
+priv fn assess_test_token(text: str, page: u32, size: f64) -> Token {
+    Token {
+        text: text.clone(),
+        page,
+        block: 0,
+        uncertain: false,
+        line_break_after: false,
+        page_break_after: false,
+        evidence: token_evidence(.None, .Some(size), .None, .None, 0),
+    }
+}
+
+priv fn assess_test_position(x: f64, y: f64) -> TokenPosition {
+    TokenPosition {
+        baseline_x: std.f64.to_bits(x),
+        baseline_y: std.f64.to_bits(y),
+        direction_x: std.f64.to_bits(1.0),
+        direction_y: std.f64.to_bits(0.0),
+    }
+}
+
+test "assess unique replacement is high confidence" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [assess_test_token("alpha", 0, 10.0), assess_test_token("beta", 0, 10.0), assess_test_token("gamma", 0, 10.0)]
+        let new: Vec<Token> = [assess_test_token("alpha", 0, 10.0), assess_test_token("delta", 0, 10.0), assess_test_token("gamma", 0, 10.0)]
+        let result = diff(old, new)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            let empty: std.Set<u32> = std.Set.new()
+            let assessments = assess_changes(old, new, d, empty, empty)
+            assert assessments.len() == d.changes.len()
+            assert assessments[0].confidence == Confidence.High
+            assert assessments[0].ambiguity.len() == 0
+        }
+    }
+}
+
+test "assess repeated numeric table candidate is low confidence" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [
+            assess_test_token("8", 0, 10.0), assess_test_token(",", 0, 10.0), assess_test_token("740", 0, 10.0),
+            assess_test_token("9", 0, 10.0), assess_test_token(",", 0, 10.0), assess_test_token("820", 0, 10.0),
+        ]
+        let new: Vec<Token> = [
+            assess_test_token("8", 0, 10.0), assess_test_token(",", 0, 10.0), assess_test_token("820", 0, 10.0),
+            assess_test_token("9", 0, 10.0), assess_test_token(",", 0, 10.0), assess_test_token("820", 0, 10.0),
+        ]
+        let result = diff(old, new)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            let empty: std.Set<u32> = std.Set.new()
+            let assessments = assess_changes(old, new, d, empty, empty)
+            let found = for assessment in assessments {
+                if formatting_has_reason([], FormattingReason.Position) {
+                    break true
+                }
+                let table = for reason in assessment.ambiguity {
+                    if reason == AmbiguityReason.NumericTable {
+                        break true
+                    }
+                } else { false }
+                if table {
+                    break true
+                }
+            } else { false }
+            assert found
+        }
+    }
+}
+
+test "formatting font size change is reported over the whole matched run" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [assess_test_token("default", 0, 10.0), assess_test_token("policy", 0, 10.0)]
+        let new: Vec<Token> = [assess_test_token("default", 0, 14.0), assess_test_token("policy", 0, 14.0)]
+        let result = diff(old, new)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            let formatting = formatting_changes(old, new, d.spine)
+            assert formatting.len() == 1
+            assert formatting[0].old == Span { start: 0, end: 2 }
+            assert formatting[0].new == Span { start: 0, end: 2 }
+            assert formatting[0].reasons.len() == 1
+            assert formatting[0].reasons[0] == FormattingReason.FontSize
+            if formatting[0].old_size is .Some(size) {
+                assert size == 10.0
+            } else {
+                assert false
+            }
+            if formatting[0].new_size is .Some(size) {
+                assert size == 14.0
+            } else {
+                assert false
+            }
+        }
+    }
+    assert !font_size_differs(10.0, 10.05)
+    assert font_size_differs(10.0, 14.0)
+}
+
+test "formatting translated line is position evidence" {
+    provide { std.tasks.Tasks.Deterministic } {
+        let old: Vec<Token> = [assess_test_token("alpha", 0, 10.0), assess_test_token("beta", 0, 10.0)]
+        let new: Vec<Token> = [assess_test_token("alpha", 0, 10.0), assess_test_token("beta", 0, 10.0)]
+        for i in 0..2u64 {
+            old[i].evidence = token_evidence(.None, .None, .None, .Some(assess_test_position(10.0, 100.0 - i.to_f64())), 0)
+            new[i].evidence = token_evidence(.None, .None, .None, .Some(assess_test_position(10.0, 120.0 - i.to_f64())), 0)
+        }
+        old[1].line_break_after = true
+        new[1].line_break_after = true
+        let result = diff(old, new)
+        assert result.is_ok()
+        if result is .Ok(d) {
+            let formatting = formatting_changes(old, new, d.spine)
+            assert formatting.len() == 1
+            assert formatting[0].reasons.len() == 1
+            assert formatting[0].reasons[0] == FormattingReason.Position
+        }
+    }
+}

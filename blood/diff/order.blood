@@ -1,0 +1,2535 @@
+//! Reading-order hypotheses and cross-document order selection, ported from
+//! `crates/pdfdelta-diff/src/order.rs`.
+
+pub const ORDER_AGREEMENT_MIN: f64 = 0.9
+pub const ORDER_COHERENCE_MIN: f64 = 0.5
+const COUNTERPART_RETAIN: f64 = 0.5
+const COUNTERPART_DOCUMENT_RETAIN: f64 = 0.3
+const COUNTERPART_TOP_K: u64 = 8
+const STACKED_GAP_PITCH_RATIO: f64 = 4.0
+const STACKED_MIN_BAND_ROWS: u64 = 2
+const STACKED_MIN_PAGE_ROWS: u64 = 4
+const STACKED_MIN_BAND_TOKEN_FRACTION: f64 = 0.2
+const REGION_ADOPT_MIN: f64 = 0.9
+
+@derive(Copy, std.Eq)
+pub enum OrderKind {
+    Layout,
+    Stream,
+    Baseline,
+}
+
+pub fn order_kind_rank(kind: OrderKind) -> u8 {
+    match kind {
+        OrderKind.Layout => 0,
+        OrderKind.Stream => 1,
+        OrderKind.Baseline => 2,
+    }
+}
+
+@derive(Copy)
+pub struct BandOrder {
+    pub bottom: f64,
+    pub top: f64,
+    pub order: OrderKind,
+}
+
+pub struct PageOrderEvidence {
+    pub page: u32,
+    pub order: OrderKind,
+    pub uncertain: bool,
+    pub agreement: f64,
+    pub layout_score: u64,
+    pub stream_score: u64,
+    pub baseline_score: u64,
+    pub coherence: f64,
+    pub bands: Vec<BandOrder>,
+}
+
+pub struct OrderPair {
+    pub old: TokenStream,
+    pub new: TokenStream,
+    pub old_pages: Vec<PageOrderEvidence>,
+    pub new_pages: Vec<PageOrderEvidence>,
+}
+
+pub struct OrderCandidates {
+    pub layout: TokenStream,
+    pub stream: TokenStream,
+    pub baseline: TokenStream,
+    pub stream_is_layout: bool,
+}
+
+pub struct SideCandidates {
+    pub candidates: OrderCandidates,
+    pub visible: GlyphDocument,
+    pub paint_inventory: Vec<NonTextPaint>,
+    pub built: Vec<u32>,
+    pub retain_sources: bool = false,
+}
+
+fn ord_f64_total_key(x: f64) -> u64 {
+    let bits = std.f64.to_bits(x)
+    if bits >> 63 == 1 {
+        bits ^ 18446744073709551615
+    } else {
+        bits ^ 9223372036854775808
+    }
+}
+
+fn ord_f64_cmp(a: f64, b: f64) -> i64 {
+    let ka = ord_f64_total_key(a)
+    let kb = ord_f64_total_key(b)
+    if ka < kb { -1 } else if ka > kb { 1 } else { 0 }
+}
+
+fn ord_dot(a: Vec2, b: Vec2) -> f64 {
+    a.x * b.x + a.y * b.y
+}
+
+fn ord_normalize(v: Vec2) -> Vec2 {
+    let length = pdfdelta.oracle_hypot(v.x, v.y)
+    Vec2 { x: v.x / length, y: v.y / length }
+}
+
+fn ord_perpendicular(v: Vec2) -> Vec2 {
+    Vec2 { x: 0.0 - v.y, y: v.x }
+}
+
+fn ord_projected_interval(rect: Rect, direction: Vec2) -> (f64, f64) {
+    let a = ord_dot(rect.min, direction)
+    let b = ord_dot(Vec2 { x: rect.max.x, y: rect.min.y }, direction)
+    let c = ord_dot(Vec2 { x: rect.min.x, y: rect.max.y }, direction)
+    let d = ord_dot(rect.max, direction)
+    let lo = std.num.min(std.num.min(a, b), std.num.min(c, d))
+    let hi = std.num.max(std.num.max(a, b), std.num.max(c, d))
+    (lo, hi)
+}
+
+fn ord_extent(rect: Rect, direction: Vec2) -> f64 {
+    let interval = ord_projected_interval(rect, direction)
+    interval.1 - interval.0
+}
+
+fn ord_interval_gap(left: (f64, f64), right: (f64, f64)) -> f64 {
+    if left.1 < right.0 {
+        right.0 - left.1
+    } else if right.1 < left.0 {
+        left.0 - right.1
+    } else {
+        0.0
+    }
+}
+
+fn ord_scalar_whitespace(c: u32) -> bool {
+    c == 32 || (c >= 9 && c <= 13) || c == 133 || c == 160 || c == 5760
+        || (c >= 8192 && c <= 8202) || c == 8232 || c == 8233 || c == 8239 || c == 8287 || c == 12288
+}
+
+fn ord_glyph_whitespace(glyph: Glyph) -> bool {
+    match glyph.text {
+        DecodedText.Mapped(text) => {
+            for c in std.text.chars(text) {
+                if !ord_scalar_whitespace(c) {
+                    return false
+                }
+            }
+            true
+        },
+        DecodedText.Unmapped(_) => false,
+    }
+}
+
+struct OrderLastGlyph {
+    id: u64,
+    bbox: Rect,
+    baseline: Vec2,
+    direction: Vec2,
+    font_size: f64,
+    whitespace: bool,
+}
+
+fn order_last_glyph(glyph: Glyph) -> OrderLastGlyph {
+    OrderLastGlyph {
+        id: glyph.id,
+        bbox: glyph.bbox,
+        baseline: glyph.baseline,
+        direction: glyph.direction,
+        font_size: glyph.font_size,
+        whitespace: ord_glyph_whitespace(glyph),
+    }
+}
+
+struct StreamLineBuilder {
+    page: u32,
+    glyphs: Vec<u64>,
+    synthetic_spaces: Vec<pdfdelta.SyntheticSpace>,
+    bbox: Rect,
+    baseline: Vec2,
+    direction: Vec2,
+    render_start: u32,
+    render_end: u32,
+    last: OrderLastGlyph,
+}
+
+fn stream_line_new(glyph: Glyph) -> StreamLineBuilder {
+    StreamLineBuilder {
+        page: glyph.page,
+        glyphs: [glyph.id],
+        synthetic_spaces: [],
+        bbox: glyph.bbox,
+        baseline: glyph.baseline,
+        direction: glyph.direction,
+        render_start: glyph.render_order,
+        render_end: glyph.render_order,
+        last: order_last_glyph(glyph),
+    }
+}
+
+fn stream_line_continues(line: StreamLineBuilder, glyph: Glyph, options: pdfdelta.LineOptions) -> bool {
+    if line.page != glyph.page {
+        return false
+    }
+    let last_direction = ord_normalize(line.last.direction)
+    let direction = ord_normalize(glyph.direction)
+    if ord_dot(last_direction, direction) < options.min_direction_similarity {
+        return false
+    }
+    let cross_axis = ord_perpendicular(last_direction)
+    let baseline_distance = std.f64.abs(ord_dot(glyph.baseline, cross_axis) - ord_dot(line.last.baseline, cross_axis))
+    let height = std.num.max(std.num.min(ord_extent(line.last.bbox, cross_axis), ord_extent(glyph.bbox, cross_axis)), std.f64.EPSILON)
+    if baseline_distance > options.max_baseline_distance_ratio * height {
+        return false
+    }
+    let inline_gap = ord_interval_gap(
+        ord_projected_interval(line.last.bbox, last_direction),
+        ord_projected_interval(glyph.bbox, direction),
+    )
+    inline_gap <= options.max_inline_gap_font_size_ratio * std.num.max(line.last.font_size, glyph.font_size)
+}
+
+fn stream_line_push(mut line: StreamLineBuilder, glyph: Glyph, options: pdfdelta.LineOptions) {
+    let direction = ord_normalize(line.last.direction)
+    let inline_gap = ord_interval_gap(
+        ord_projected_interval(line.last.bbox, direction),
+        ord_projected_interval(glyph.bbox, direction),
+    )
+    let font_size = std.num.max(line.last.font_size, glyph.font_size)
+    let advance = ord_extent(glyph.bbox, direction)
+    let word_gap = inline_gap > std.num.max(options.space_gap_font_size_ratio * font_size, options.space_gap_advance_ratio * advance)
+    if word_gap && !line.last.whitespace && !ord_glyph_whitespace(glyph) {
+        line.synthetic_spaces.push(pdfdelta.SyntheticSpace { preceding: line.last.id, following: glyph.id })
+    }
+    line.glyphs.push(glyph.id)
+    line.bbox.min.x = std.num.min(line.bbox.min.x, glyph.bbox.min.x)
+    line.bbox.min.y = std.num.min(line.bbox.min.y, glyph.bbox.min.y)
+    line.bbox.max.x = std.num.max(line.bbox.max.x, glyph.bbox.max.x)
+    line.bbox.max.y = std.num.max(line.bbox.max.y, glyph.bbox.max.y)
+    line.last = order_last_glyph(glyph)
+    line.render_start = std.num.min(line.render_start, glyph.render_order)
+    line.render_end = std.num.max(line.render_end, glyph.render_order)
+}
+
+fn push_stream_line(mut lines: Vec<pdfdelta.Line>, mut blocks: Vec<pdfdelta.Block>, move line: StreamLineBuilder) {
+    let id = lines.len()
+    lines.push(pdfdelta.Line {
+        id,
+        page: line.page,
+        glyphs: line.glyphs,
+        synthetic_spaces: line.synthetic_spaces,
+        bbox: pdfdelta.LayoutRect { min: line.bbox.min, max: line.bbox.max },
+        baseline: line.baseline,
+        direction: line.direction,
+        text_direction: pdfdelta.LineTextDirection.Unknown,
+        render_order: pdfdelta.RenderOrderRange { start: line.render_start, end: line.render_end },
+    })
+    blocks.push(pdfdelta.Block { id, lines: [id], role: pdfdelta.BlockRole.Body })
+}
+
+fn sorted_glyph_indices_order(document: GlyphDocument) -> Vec<u64> {
+    let indices: Vec<u64> = []
+    for i in 0..document.items.len() {
+        indices.push(i)
+    }
+    indices.sort_by { left, right =>
+        let a = document.items[left]
+        let b = document.items[right]
+        if a.page != b.page {
+            if a.page < b.page { .Less } else { .Greater }
+        } else if a.render_order != b.render_order {
+            if a.render_order < b.render_order { .Less } else { .Greater }
+        } else if a.id != b.id {
+            if a.id < b.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    indices
+}
+
+pub fn stream_layout(document: GlyphDocument) -> (Vec<pdfdelta.Line>, Vec<pdfdelta.Block>) {
+    let glyphs = sorted_glyph_indices_order(document)
+    let options = pdfdelta.line_options_default()
+    let lines: Vec<pdfdelta.Line> = []
+    let blocks: Vec<pdfdelta.Block> = []
+    let current: Vec<StreamLineBuilder> = []
+    for index in glyphs {
+        let glyph = document.items[index]
+        let continues = if current.len() > 0 { stream_line_continues(current[0], glyph, options) } else { false }
+        if !continues {
+            if current.len() > 0 {
+                push_stream_line(mut lines, mut blocks, current.pop() ?? stream_line_new(glyph))
+            }
+            current.push(stream_line_new(glyph))
+        } else {
+            stream_line_push(mut current[0], glyph, options)
+        }
+    }
+    if current.len() > 0 {
+        let last: Option<StreamLineBuilder> = try {
+            .Some(current.pop()?)
+        } catch {
+            std.NotFound { .. } => .None,
+        }
+        if last is .Some(line) {
+            push_stream_line(mut lines, mut blocks, line)
+        }
+    }
+    (lines, blocks)
+}
+
+fn baseline_key(glyph: Glyph, horizontal: bool) -> f64 {
+    if horizontal { glyph.baseline.y } else { glyph.baseline.x }
+}
+
+pub fn baseline_layout(document: GlyphDocument) -> (Vec<pdfdelta.Line>, Vec<pdfdelta.Block>) {
+    let paint_order = sorted_glyph_indices_order(document)
+    let options = pdfdelta.line_options_default()
+    let lines: Vec<pdfdelta.Line> = []
+    let blocks: Vec<pdfdelta.Block> = []
+    let page_start: u64 = 0
+    while page_start < paint_order.len() {
+        let first_index = paint_order[page_start]
+        let page = document.items[first_index].page
+        let page_end = page_start + 1
+        while page_end < paint_order.len() && document.items[paint_order[page_end]].page == page {
+            page_end += 1
+        }
+        let page_indices: Vec<u64> = []
+        for i in page_start..page_end {
+            page_indices.push(paint_order[i])
+        }
+        let reference = ord_normalize(document.items[page_indices[0]].direction)
+        let horizontal = std.f64.abs(reference.x) >= std.f64.abs(reference.y)
+        page_indices.sort_by { left, right =>
+            let a = baseline_key(document.items[left], horizontal)
+            let b = baseline_key(document.items[right], horizontal)
+            let key_order = ord_f64_cmp(b, a)
+            if key_order < 0 {
+                .Less
+            } else if key_order > 0 {
+                .Greater
+            } else if document.items[left].id != document.items[right].id {
+                if document.items[left].id < document.items[right].id { .Less } else { .Greater }
+            } else {
+                .Equal
+            }
+        }
+        let rows: Vec<Vec<u64>> = []
+        let row_key = 0.0 / 0.0
+        let row_font = 0.0
+        for glyph_index in page_indices {
+            let glyph = document.items[glyph_index]
+            let key = baseline_key(glyph, horizontal)
+            let joins = !std.f64.is_nan(row_key)
+                && std.f64.abs(row_key - key) <= 0.5 * std.num.max(std.num.min(row_font, glyph.font_size), std.f64.EPSILON)
+            if !joins {
+                rows.push([])
+                row_key = key
+                row_font = glyph.font_size
+            } else {
+                row_font = std.num.max(row_font, glyph.font_size)
+            }
+            rows[rows.len() - 1].push(glyph_index)
+        }
+        for row in mut rows {
+            row.sort_by { left, right =>
+                let a = ord_dot(document.items[left].baseline, reference)
+                let b = ord_dot(document.items[right].baseline, reference)
+                let key_order = ord_f64_cmp(a, b)
+                if key_order < 0 {
+                    .Less
+                } else if key_order > 0 {
+                    .Greater
+                } else if document.items[left].id != document.items[right].id {
+                    if document.items[left].id < document.items[right].id { .Less } else { .Greater }
+                } else {
+                    .Equal
+                }
+            }
+            let line = stream_line_new(document.items[row[0]])
+            for i in 1..row.len() {
+                stream_line_push(mut line, document.items[row[i]], options)
+            }
+            push_stream_line(mut lines, mut blocks, line)
+        }
+        page_start = page_end
+    }
+    (lines, blocks)
+}
+
+fn clone_non_text_paint(paint: NonTextPaint) -> NonTextPaint {
+    NonTextPaint {
+        page: paint.page,
+        render_order: paint.render_order,
+        bounds: paint.bounds,
+        content_stream: paint.content_stream,
+        operator_index: paint.operator_index,
+        kind: paint.kind,
+        identity: match paint.identity { .Some(v) => .Some(v.clone()), .None => .None },
+        shape: match paint.shape { .Some(v) => .Some(v.clone()), .None => .None },
+    }
+}
+
+fn clone_paint_inventory(paints: [NonTextPaint]) -> Vec<NonTextPaint> {
+    let out: Vec<NonTextPaint> = []
+    for paint in paints {
+        out.push(clone_non_text_paint(paint))
+    }
+    out
+}
+
+
+fn pop_token_stream_result(mut results: Vec<std.Result<TokenStream, pdfdelta.PdfError>>) -> std.Result<TokenStream, pdfdelta.PdfError> fails { pdfdelta.PdfError } {
+    try {
+        results.pop()?
+    } catch {
+        std.NotFound {} => fail pdfdelta.PdfError.UnresolvedContent,
+    }
+}
+
+
+fn line_inputs_equal(a: pdfdelta.Line, b: pdfdelta.Line) -> bool {
+    if a.id != b.id || a.page != b.page || a.glyphs.len() != b.glyphs.len() || a.synthetic_spaces.len() != b.synthetic_spaces.len() {
+        return false
+    }
+    for i in 0..a.glyphs.len() {
+        if a.glyphs[i] != b.glyphs[i] {
+            return false
+        }
+    }
+    for i in 0..a.synthetic_spaces.len() {
+        if a.synthetic_spaces[i] != b.synthetic_spaces[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn block_inputs_equal(a: pdfdelta.Block, b: pdfdelta.Block) -> bool {
+    if a.id != b.id || a.role != b.role || a.lines.len() != b.lines.len() {
+        return false
+    }
+    for i in 0..a.lines.len() {
+        if a.lines[i] != b.lines[i] {
+            return false
+        }
+    }
+    true
+}
+
+fn layout_inputs_equal(lines: [pdfdelta.Line], blocks: [pdfdelta.Block], stream_lines: [pdfdelta.Line], stream_blocks: [pdfdelta.Block]) -> bool {
+    if lines.len() != stream_lines.len() || blocks.len() != stream_blocks.len() {
+        return false
+    }
+    for i in 0..lines.len() {
+        if !line_inputs_equal(lines[i], stream_lines[i]) {
+            return false
+        }
+    }
+    for i in 0..blocks.len() {
+        if !block_inputs_equal(blocks[i], stream_blocks[i]) {
+            return false
+        }
+    }
+    true
+}
+
+pub fn order_candidates_for_document(move document: GlyphDocument) -> SideCandidates needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    order_candidates_for_document_retention(move document, false)?
+}
+
+pub fn order_candidates_for_document_retention(move document: GlyphDocument, retain_sources: bool) -> SideCandidates needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let paint_inventory = clone_paint_inventory(document.non_text_paint_bounds)
+    let visible = visible_document(move document)
+    let lines = pdfdelta.reconstruct_lines_parallel(visible, pdfdelta.line_options_default())?
+    let blocks = pdfdelta.reconstruct_blocks_parallel(visible, lines, pdfdelta.block_options_default())?
+    let stream_parts = stream_layout(visible)
+    let layout: TokenStream = TokenStream { tokens: [], source_glyphs: [], furniture: [], conservation: Conservation { visible: 0, used: 0, pages: [] } }
+    let stream: TokenStream = TokenStream { tokens: [], source_glyphs: [], furniture: [], conservation: Conservation { visible: 0, used: 0, pages: [] } }
+    let stream_is_layout = layout_inputs_equal(lines, blocks, stream_parts.0, stream_parts.1)
+    if stream_is_layout {
+        layout = token_stream_from_visible_layout_inputs_parallel_retention(visible, lines, blocks, false, retain_sources)?
+    } else {
+        let indices: Vec<u64> = [0, 1]
+        let results = std.tasks.par_map(indices.view_of()) { index: u64 =>
+            if index == 0 {
+                try { token_stream_from_visible_layout_inputs_parallel_retention(visible, lines, blocks, false, retain_sources)? }
+            } else {
+                try { token_stream_from_visible_layout_inputs_parallel_retention(visible, stream_parts.0, stream_parts.1, false, retain_sources)? }
+            }
+        }
+        let stream_result = pop_token_stream_result(mut results)?
+        let layout_result = pop_token_stream_result(mut results)?
+        layout = layout_result?
+        stream = stream_result?
+    }
+    let baseline = TokenStream { tokens: [], source_glyphs: [], furniture: [], conservation: layout.conservation.clone() }
+    SideCandidates {
+        candidates: OrderCandidates { layout, stream, baseline, stream_is_layout },
+        visible: move visible,
+        paint_inventory,
+        built: [],
+        retain_sources,
+    }
+}
+
+@derive(Copy)
+struct OrderRange {
+    start: u64,
+    end: u64,
+}
+
+fn order_range_empty() -> OrderRange {
+    OrderRange { start: 0, end: 0 }
+}
+
+fn order_range_len(range: OrderRange) -> u64 {
+    range.end - range.start
+}
+
+fn page_ranges(tokens: [pdfdelta.Token]) -> Vec<(u32, OrderRange)> {
+    let pages: Vec<(u32, OrderRange)> = []
+    if tokens.len() == 0 {
+        return pages
+    }
+    let start: u64 = 0
+    for index in 1..tokens.len() {
+        if tokens[index].page != tokens[index - 1].page {
+            pages.push((tokens[start].page, OrderRange { start, end: index }))
+            start = index
+        }
+    }
+    pages.push((tokens[start].page, OrderRange { start, end: tokens.len() }))
+    pages
+}
+
+fn candidate_stream_tokens(candidates: OrderCandidates) -> [pdfdelta.Token] {
+    if candidates.stream_is_layout {
+        candidates.layout.tokens
+    } else {
+        candidates.stream.tokens
+    }
+}
+
+fn candidate_stream_sources(candidates: OrderCandidates) -> [Vec<u64>] {
+    if candidates.stream_is_layout {
+        candidates.layout.source_glyphs
+    } else {
+        candidates.stream.source_glyphs
+    }
+}
+
+fn page_ranges_find(ranges: [(u32, OrderRange)], page: u32) -> OrderRange {
+    let lo: u64 = 0
+    let hi: u64 = ranges.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let mid_page = ranges[mid].0
+        if mid_page == page {
+            return ranges[mid].1
+        }
+        if mid_page < page {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    order_range_empty()
+}
+
+struct SidePages {
+    layout: Vec<(u32, OrderRange)>,
+    stream: Vec<(u32, OrderRange)>,
+    baseline: Vec<(u32, OrderRange)>,
+    pages: Vec<u32>,
+}
+
+fn side_pages_of(candidates: OrderCandidates) -> SidePages {
+    let layout = page_ranges(candidates.layout.tokens)
+    let stream = page_ranges(candidate_stream_tokens(candidates))
+    let baseline = page_ranges(candidates.baseline.tokens)
+    let pages: Vec<u32> = []
+    for entry in layout {
+        if !pages.contains(entry.0) {
+            pages.push(entry.0)
+        }
+    }
+    for entry in stream {
+        if !pages.contains(entry.0) {
+            pages.push(entry.0)
+        }
+    }
+    for entry in baseline {
+        if !pages.contains(entry.0) {
+            pages.push(entry.0)
+        }
+    }
+    pages.sort()
+    SidePages { layout, stream, baseline, pages }
+}
+
+fn order_midpoint(a: f64, b: f64) -> f64 {
+    let hi = std.f64.MAX * 0.5
+    if std.f64.abs(a) <= hi && std.f64.abs(b) <= hi {
+        (a + b) * 0.5
+    } else {
+        a * 0.5 + b * 0.5
+    }
+}
+
+fn order_center(rect: pdfdelta.EvidenceRect) -> (f64, f64) {
+    (order_midpoint(rect.x0, rect.x1), order_midpoint(rect.y0, rect.y1))
+}
+
+fn order_gap(left: (f64, f64), right: (f64, f64)) -> f64 {
+    if left.1 < right.0 {
+        right.0 - left.1
+    } else if right.1 < left.0 {
+        left.0 - right.1
+    } else {
+        0.0
+    }
+}
+
+fn spatially_adjacent(left: pdfdelta.Token, right: pdfdelta.Token) -> bool {
+    if left.page != right.page {
+        return false
+    }
+    if pdfdelta.token_bounds(left) is .None || pdfdelta.token_bounds(right) is .None {
+        return false
+    }
+    let left_bounds = pdfdelta.token_bounds(left) ?? pdfdelta.EvidenceRect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let right_bounds = pdfdelta.token_bounds(right) ?? pdfdelta.EvidenceRect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let left_width = std.f64.abs(left_bounds.x1 - left_bounds.x0)
+    let left_height = std.f64.abs(left_bounds.y1 - left_bounds.y0)
+    let right_width = std.f64.abs(right_bounds.x1 - right_bounds.x0)
+    let right_height = std.f64.abs(right_bounds.y1 - right_bounds.y0)
+    let width = std.num.max(left_width, right_width)
+    let height = std.num.max(left_height, right_height)
+    if width <= std.f64.EPSILON || height <= std.f64.EPSILON {
+        return false
+    }
+    let left_center = order_center(left_bounds)
+    let right_center = order_center(right_bounds)
+    let horizontal_gap = order_gap((left_bounds.x0, left_bounds.x1), (right_bounds.x0, right_bounds.x1))
+    let vertical_gap = order_gap((left_bounds.y0, left_bounds.y1), (right_bounds.y0, right_bounds.y1))
+    let same_row = std.f64.abs(left_center.1 - right_center.1) <= 0.5 * height && horizontal_gap <= 1.5 * height
+    let same_column = std.f64.abs(left_center.0 - right_center.0) <= 0.5 * width && vertical_gap <= 1.5 * width
+    let next_row = right_center.1 > left_center.1
+        && right_center.1 - left_center.1 <= 2.5 * height
+        && std.f64.abs(right_bounds.x0 - left_bounds.x0) <= 2.0 * height
+    let next_column = right_center.0 < left_center.0
+        && left_center.0 - right_center.0 <= 2.5 * width
+        && std.f64.abs(right_bounds.y0 - left_bounds.y0) <= 2.0 * width
+    same_row || same_column || next_row || next_column
+}
+
+fn order_coherence(tokens: [pdfdelta.Token]) -> f64 {
+    if tokens.len() < 2 {
+        return 1.0
+    }
+    let adjacent: u64 = 0
+    for i in 1..tokens.len() {
+        if spatially_adjacent(tokens[i - 1], tokens[i]) {
+            adjacent += 1
+        }
+    }
+    adjacent.to_f64() / (tokens.len() - 1).to_f64()
+}
+
+
+fn bit_lcs_length(old: [u32], new: [u32]) -> u64 {
+    if old.len() == 0 || new.len() == 0 {
+        return 0
+    }
+    let width = (new.len() + 63) / 64
+    let max_id: u64 = 0
+    for id in new {
+        if id.to_u64() > max_id {
+            max_id = id.to_u64()
+        }
+    }
+    for id in old {
+        if id.to_u64() > max_id {
+            max_id = id.to_u64()
+        }
+    }
+    let table_len = (max_id + 1) * width
+    let table: Vec<u64> = Vec.filled(table_len, 0)
+    for j in 0..new.len() {
+        let bit_index = j % 64
+        let limb = j / 64
+        let index = new[j].to_u64() * width + limb
+        table[index] = table[index] | (1u64 << bit_index)
+    }
+    let state: Vec<u64> = Vec.filled(width, 0)
+    let x: Vec<u64> = Vec.filled(width, 0)
+    let y: Vec<u64> = Vec.filled(width, 0)
+    let difference: Vec<u64> = Vec.filled(width, 0)
+    for token in old {
+        let base = token.to_u64() * width
+        for limb in 0..width {
+            x[limb] = state[limb] | table[base + limb]
+        }
+        for limb in 0..width {
+            let shifted = state[limb] << 1
+            let low_bit = if limb == 0 { 1 } else { 0 }
+            let carry = if limb == 0 { 0 } else { state[limb - 1] >> 63 }
+            y[limb] = shifted | carry | low_bit
+        }
+        let borrow = false
+        for limb in 0..width {
+            let xi = x[limb]
+            let yi = y[limb]
+            let next_borrow = if borrow { xi <= yi } else { xi < yi }
+            difference[limb] = std.u64.wrapping_sub(std.u64.wrapping_sub(xi, yi), if borrow { 1 } else { 0 })
+            borrow = next_borrow
+        }
+        for limb in 0..width {
+            state[limb] = x[limb] & (difference[limb] ^ 0xffffffffffffffffu64)
+        }
+    }
+    let count: u64 = 0
+    for limb in 0..width {
+        count += std.u64.popcount(state[limb])
+    }
+    count
+}
+
+fn order_small_gap_cells(old_len: u64, new_len: u64) -> Option<u64> {
+    let a = old_len + 1
+    let b = new_len + 1
+    if a != 0 && b > std.u64.MAX / a {
+        return .None
+    }
+    .Some(a * b)
+}
+
+fn unit_alignment_length(ids: (Vec<u32>, Vec<u32>)) -> u64 {
+    let old = ids.0.view_of()
+    let new = ids.1.view_of()
+    let prefix: u64 = 0
+    while prefix < old.len() && prefix < new.len() && old[prefix] == new[prefix] {
+        prefix += 1
+    }
+    let old_end = old.len()
+    let new_end = new.len()
+    while old_end > prefix && new_end > prefix && old[old_end - 1] == new[new_end - 1] {
+        old_end -= 1
+        new_end -= 1
+    }
+    let old_gap = old_end - prefix
+    let new_gap = new_end - prefix
+    let small = match order_small_gap_cells(old_gap, new_gap) {
+        .Some(cells) => cells <= pdfdelta.SMALL_GAP_CELL_BUDGET,
+        .None => false,
+    }
+    if small {
+        return prefix + (old.len() - old_end) + bit_lcs_length(old[prefix..old_end], new[prefix..new_end])
+    }
+    pdfdelta.align_with_fixed(ids.0, ids.1, [], []).len()
+}
+
+fn order_agreement(layout: [pdfdelta.Token], stream: [pdfdelta.Token]) -> f64 {
+    let longest = std.num.max(layout.len(), stream.len())
+    if longest == 0 {
+        return 1.0
+    }
+    let ids = pdfdelta.intern_tokens(layout, stream)
+    unit_alignment_length(ids).to_f64() / longest.to_f64()
+}
+
+fn intrinsic_order(layout: f64, stream: f64, baseline: f64) -> OrderKind {
+    if layout >= stream && layout >= baseline {
+        OrderKind.Layout
+    } else if baseline > stream && baseline > layout {
+        OrderKind.Baseline
+    } else {
+        OrderKind.Stream
+    }
+}
+
+struct JointVocabulary {
+    ids: std.Map<str, u32>,
+    weights: Vec<u64>,
+}
+
+fn vocabulary_weight(total: u64, count: u64) -> u64 {
+    let ratio = total.to_f64() / std.num.max(count, 1).to_f64()
+    std.num.max((8.0 * std.f64.log2(ratio)).round().to_u64(), 1)
+}
+
+fn joint_vocabulary_of(old: OrderCandidates, new: OrderCandidates) -> JointVocabulary {
+    let counts: std.Map<str, u64> = std.Map.new()
+    let total: u64 = 0
+    for token in old.layout.tokens {
+        let existing = counts.lookup(token.text) ?? 0
+        let _ = counts.insert(token.text.clone(), existing + 1)
+        total += 1
+    }
+    for token in new.layout.tokens {
+        let existing = counts.lookup(token.text) ?? 0
+        let _ = counts.insert(token.text.clone(), existing + 1)
+        total += 1
+    }
+    let entries: Vec<(str, u64)> = []
+    for pair in counts.entries() {
+        entries.push((pair.0.clone(), pair.1))
+    }
+    entries.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    let ids: std.Map<str, u32> = std.Map.new()
+    let weights: Vec<u64> = []
+    for entry in entries {
+        let id = weights.len().to_u32()
+        let _ = ids.insert(entry.0.clone(), id)
+        weights.push(vocabulary_weight(total, entry.1))
+    }
+    JointVocabulary { ids, weights }
+}
+
+struct PageBag {
+    counts: Vec<(u32, u64)>,
+    total: u64,
+}
+
+fn page_bags(candidates: OrderCandidates, pages: SidePages, vocabulary: JointVocabulary) -> Vec<(u32, PageBag)> {
+    let bags: Vec<(u32, PageBag)> = []
+    for page in pages.pages {
+        let range = page_ranges_find(pages.layout, page)
+        let counts: std.Map<u32, u64> = std.Map.new()
+        for index in range.start..range.end {
+            if index >= candidates.layout.tokens.len() {
+                break
+            }
+            let text = candidates.layout.tokens[index].text
+            let id = vocabulary.ids.lookup(text) ?? 0
+            let existing = counts.lookup(id) ?? 0
+            let _ = counts.insert(id, existing + 1)
+        }
+        let list: Vec<(u32, u64)> = []
+        for pair in counts.entries() {
+            list.push((pair.0, pair.1))
+        }
+        list.sort_by { left, right =>
+            if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+        }
+        let total: u64 = 0
+        for entry in list {
+            total += entry.1 * vocabulary.weights[entry.0]
+        }
+        bags.push((page, PageBag { counts: list, total }))
+    }
+    bags
+}
+
+struct CounterpartCandidates {
+    page: u32,
+    best: f64,
+    retained: Vec<(u32, f64)>,
+    adjacent: Vec<(u32, f64)>,
+}
+
+fn page_bag_similarity_index(bag: PageBag, other: PageBag, intersection: u64) -> f64 {
+    let union = bag.total + other.total - intersection
+    if union == 0 {
+        0.0
+    } else {
+        intersection.to_f64() / union.to_f64()
+    }
+}
+
+fn bag_similarity(left: PageBag, right: PageBag, weights: [u64]) -> f64 {
+    let left_index: u64 = 0
+    let right_index: u64 = 0
+    let intersection: u64 = 0
+    while left_index < left.counts.len() && right_index < right.counts.len() {
+        let l = left.counts[left_index]
+        let r = right.counts[right_index]
+        if l.0 < r.0 {
+            left_index += 1
+        } else if l.0 > r.0 {
+            right_index += 1
+        } else {
+            intersection += std.num.min(l.1, r.1) * weights[l.0]
+            left_index += 1
+            right_index += 1
+        }
+    }
+    let union = left.total + right.total - intersection
+    if union == 0 {
+        0.0
+    } else {
+        intersection.to_f64() / union.to_f64()
+    }
+}
+
+fn find_page_bag_index(bags: [(u32, PageBag)], page: u32) -> Option<u64> {
+    for i in 0..bags.len() {
+        if bags[i].0 == page {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+fn counterpart_page_candidates(
+    own: [(u32, PageBag)],
+    other: [(u32, PageBag)],
+    weights: [u64],
+) -> Vec<CounterpartCandidates> {
+    let token_count: u64 = 0
+    for side in 0..2 {
+        let bags = if side == 0 { own } else { other }
+        for entry in bags {
+            if entry.1.counts.len() > 0 {
+                let last = entry.1.counts[entry.1.counts.len() - 1].0.to_u64() + 1
+                token_count = std.num.max(token_count, last)
+            }
+        }
+    }
+    let postings: Vec<Vec<(u32, u64)>> = Vec.filled(token_count, [])
+    for index in 0..other.len() {
+        for count_entry in other[index].1.counts {
+            postings[count_entry.0].push((index.to_u32(), count_entry.1))
+        }
+    }
+    let other_totals: Vec<u64> = []
+    for entry in other {
+        other_totals.push(entry.1.total)
+    }
+    let candidates: Vec<CounterpartCandidates> = []
+    for own_entry in own {
+        let page = own_entry.0
+        let bag = own_entry.1
+        let intersections: Vec<u64> = Vec.filled(other.len(), 0)
+        let touched: Vec<u64> = []
+        for count_entry in bag.counts {
+            let weight = weights[count_entry.0]
+            for posting in postings[count_entry.0] {
+                let index = posting.0.to_u64()
+                if intersections[index] == 0 {
+                    touched.push(index)
+                }
+                intersections[index] += std.num.min(count_entry.1, posting.1) * weight
+            }
+        }
+        if touched.len() == 0 {
+            candidates.push(CounterpartCandidates { page, best: 0.0, retained: [], adjacent: [] })
+            continue
+        }
+        let best_index = touched[0]
+        let best = page_bag_similarity_index(bag, other[best_index].1, intersections[best_index])
+        for index in touched {
+            let candidate = page_bag_similarity_index(bag, other[index].1, intersections[index])
+            let ordering = ord_f64_cmp(candidate, best)
+            if ordering > 0 || (ordering == 0 && other[index].0 < other[best_index].0) {
+                best_index = index
+                best = candidate
+            }
+        }
+        let best_page = other[best_index].0
+        let retained: Vec<(u32, f64)> = []
+        for index in touched {
+            let candidate = page_bag_similarity_index(bag, other[index].1, intersections[index])
+            if candidate >= best * COUNTERPART_RETAIN {
+                retained.push((other[index].0, candidate))
+            }
+        }
+        retained.sort_by { left, right =>
+            let ordering = ord_f64_cmp(right.1, left.1)
+            if ordering < 0 {
+                .Less
+            } else if ordering > 0 {
+                .Greater
+            } else if left.0 < right.0 {
+                .Less
+            } else if left.0 > right.0 {
+                .Greater
+            } else {
+                .Equal
+            }
+        }
+        retained.truncate(std.num.min(retained.len(), COUNTERPART_TOP_K))
+        let adjacent: Vec<(u32, f64)> = []
+        if best_page > 0 {
+            if find_page_bag_index(other, best_page - 1) is .Some(index) {
+                adjacent.push((best_page - 1, page_bag_similarity_index(bag, other[index].1, intersections[index])))
+            }
+        }
+        if best_page < 4294967295 {
+            if find_page_bag_index(other, best_page + 1) is .Some(index) {
+                adjacent.push((best_page + 1, page_bag_similarity_index(bag, other[index].1, intersections[index])))
+            }
+        }
+        candidates.push(CounterpartCandidates { page, best, retained, adjacent })
+    }
+    candidates
+}
+
+fn document_floor(bests: [f64]) -> f64 {
+    let sorted = bests.to_vec()
+    sorted.sort_by { left, right =>
+        let ordering = ord_f64_cmp(left, right)
+        if ordering < 0 { .Less } else if ordering > 0 { .Greater } else { .Equal }
+    }
+    let median = if sorted.len() == 0 {
+        0.0
+    } else if sorted.len() % 2 == 1 {
+        sorted[sorted.len() / 2]
+    } else {
+        order_midpoint(sorted[sorted.len() / 2 - 1], sorted[sorted.len() / 2])
+    }
+    COUNTERPART_DOCUMENT_RETAIN * median
+}
+
+fn counterpart_apply_document_floor(candidates: [CounterpartCandidates]) -> Vec<(u32, Vec<(u32, f64)>)> {
+    let bests: Vec<f64> = []
+    for candidate in candidates {
+        bests.push(candidate.best)
+    }
+    let floor = document_floor(bests)
+    let out: Vec<(u32, Vec<(u32, f64)>)> = []
+    for candidate in candidates {
+        if candidate.best == 0.0 || candidate.best < floor {
+            continue
+        }
+        let retain = std.num.max(candidate.best * COUNTERPART_RETAIN, floor)
+        let pages: Vec<(u32, f64)> = []
+        for retained in candidate.retained {
+            if retained.1 >= retain {
+                pages.push(retained)
+            }
+        }
+        for adjacent in candidate.adjacent {
+            let present = for existing in pages {
+                if existing.0 == adjacent.0 {
+                    break true
+                }
+            } else { false }
+            if !present {
+                pages.push(adjacent)
+            }
+        }
+        if pages.len() > 0 {
+            out.push((candidate.page, pages))
+        }
+    }
+    out.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    out
+}
+
+fn counterpart_maps(
+    old: [(u32, PageBag)],
+    new: [(u32, PageBag)],
+    weights: [u64],
+) -> (Vec<(u32, Vec<(u32, f64)>)>, Vec<(u32, Vec<(u32, f64)>)>) {
+    (
+        counterpart_apply_document_floor(counterpart_page_candidates(old, new, weights)),
+        counterpart_apply_document_floor(counterpart_page_candidates(new, old, weights)),
+    )
+}
+
+fn counterparts_lookup_index(counterparts: [(u32, Vec<(u32, f64)>)], page: u32) -> Option<u64> {
+    for index in 0..counterparts.len() {
+        if counterparts[index].0 == page {
+            return .Some(index)
+        }
+    }
+    .None
+}
+
+struct PageEvidence {
+    ids: std.Map<str, u32>,
+    weights: Vec<u64>,
+    bigrams: std.Set<(u32, u32)>,
+    trigrams: std.Set<(u32, u32, u32)>,
+}
+
+fn evidence_count_token(mut counts: std.Map<str, u64>, text: str, mut total: u64) {
+    let existing = counts.lookup(text) ?? 0
+    let _ = counts.insert(text.clone(), existing + 1)
+    total += 1
+}
+
+fn evidence_add_range_counts(
+    mut counts: std.Map<str, u64>,
+    mut total: u64,
+    tokens: [pdfdelta.Token],
+    range: OrderRange,
+) {
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        evidence_count_token(mut counts, tokens[index].text, mut total)
+    }
+}
+
+fn evidence_ranges(candidates: OrderCandidates, pages: SidePages, counterparts: [(u32, f64)]) -> Vec<(u8, OrderRange)> {
+    let ranges: Vec<(u8, OrderRange)> = []
+    for counterpart in counterparts {
+        let page = counterpart.0
+        let layout = page_ranges_find(pages.layout, page)
+        if order_range_len(layout) > 0 {
+            ranges.push((0, layout))
+        }
+        let stream = page_ranges_find(pages.stream, page)
+        if order_range_len(stream) > 0 {
+            ranges.push((1, stream))
+        }
+        let baseline = page_ranges_find(pages.baseline, page)
+        if order_range_len(baseline) > 0 {
+            ranges.push((2, baseline))
+        }
+    }
+    ranges
+}
+
+
+fn evidence_tokens_for(candidates: OrderCandidates, kind: u8) -> [pdfdelta.Token] {
+    if kind == 0 {
+        candidates.layout.tokens
+    } else if kind == 1 {
+        candidate_stream_tokens(candidates)
+    } else {
+        candidates.baseline.tokens
+    }
+}
+
+fn page_evidence_of(
+    candidates: OrderCandidates,
+    pages: SidePages,
+    counterparts: [(u32, f64)],
+) -> PageEvidence {
+    let ranges = evidence_ranges(candidates, pages, counterparts)
+    let counts: std.Map<str, u64> = std.Map.new()
+    let total: u64 = 0
+    for entry in ranges {
+        evidence_add_range_counts(mut counts, mut total, evidence_tokens_for(candidates, entry.0), entry.1)
+    }
+    let entries: Vec<(str, u64)> = []
+    for pair in counts.entries() {
+        entries.push((pair.0.clone(), pair.1))
+    }
+    entries.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    let ids: std.Map<str, u32> = std.Map.new()
+    let weights: Vec<u64> = []
+    for entry in entries {
+        let id = weights.len().to_u32()
+        let _ = ids.insert(entry.0.clone(), id)
+        weights.push(vocabulary_weight(total, entry.1))
+    }
+    let bigrams: std.Set<(u32, u32)> = std.Set.new()
+    let trigrams: std.Set<(u32, u32, u32)> = std.Set.new()
+    for entry in ranges {
+        let stream_tokens = evidence_tokens_for(candidates, entry.0)
+        let mapped: Vec<u32> = []
+        for index in entry.1.start..entry.1.end {
+            if index >= stream_tokens.len() {
+                break
+            }
+            mapped.push(ids.lookup(stream_tokens[index].text) ?? 0)
+        }
+        if mapped.len() >= 2 {
+            for i in 0..(mapped.len() - 1) {
+                let _ = bigrams.insert((mapped[i], mapped[i + 1]))
+            }
+        }
+        if mapped.len() >= 3 {
+            for i in 0..(mapped.len() - 2) {
+                let _ = trigrams.insert((mapped[i], mapped[i + 1], mapped[i + 2]))
+            }
+        }
+    }
+    PageEvidence { ids, weights, bigrams, trigrams }
+}
+
+fn page_evidence_score(evidence: PageEvidence, tokens: [pdfdelta.Token]) -> u64 {
+    let ids: Vec<Option<u32>> = []
+    for token in tokens {
+        match evidence.ids.lookup(token.text) {
+            .Some(id) => ids.push(.Some(id)),
+            .None => ids.push(.None),
+        }
+    }
+    let score: u64 = 0
+    if ids.len() >= 2 {
+        for i in 0..(ids.len() - 1) {
+            if ids[i] is .Some(left) {
+                if ids[i + 1] is .Some(right) {
+                    if evidence.bigrams.contains((left, right)) {
+                        score += evidence.weights[left] + evidence.weights[right]
+                    }
+                }
+            }
+        }
+    }
+    if ids.len() >= 3 {
+        for i in 0..(ids.len() - 2) {
+            if ids[i] is .Some(first) {
+                if ids[i + 1] is .Some(second) {
+                    if ids[i + 2] is .Some(third) {
+                        if evidence.trigrams.contains((first, second, third)) {
+                            score += evidence.weights[first] + evidence.weights[second] + evidence.weights[third]
+                        }
+                    }
+                }
+            }
+        }
+    }
+    score
+}
+
+fn token_range_view(tokens: [pdfdelta.Token], range: OrderRange) -> [pdfdelta.Token] {
+    tokens[range.start..range.end]
+}
+
+fn choose_page(
+    candidates: OrderCandidates,
+    side: SidePages,
+    evidence_candidates: OrderCandidates,
+    evidence_pages: SidePages,
+    counterparts: [(u32, Vec<(u32, f64)>)],
+    page: u32,
+) -> PageOrderEvidence {
+    let layout_range = page_ranges_find(side.layout, page)
+    let stream_range = page_ranges_find(side.stream, page)
+    let baseline_range = page_ranges_find(side.baseline, page)
+    let layout = token_range_view(candidates.layout.tokens, layout_range)
+    let stream = token_range_view(candidate_stream_tokens(candidates), stream_range)
+    let baseline = token_range_view(candidates.baseline.tokens, baseline_range)
+    let agreement = order_agreement(layout, stream)
+    let selected = OrderKind.Layout
+    let uncertain = false
+    let layout_score: u64 = 0
+    let stream_score: u64 = 0
+    let baseline_score: u64 = 0
+    if agreement < ORDER_AGREEMENT_MIN {
+        uncertain = true
+        let local_index = counterparts_lookup_index(counterparts, page)
+        let has_evidence = local_index is .Some(_) && counterparts[local_index ?? 0].1.len() > 0
+        if has_evidence {
+            let evidence = page_evidence_of(evidence_candidates, evidence_pages, counterparts[local_index ?? 0].1)
+            layout_score = page_evidence_score(evidence, layout)
+            stream_score = page_evidence_score(evidence, stream)
+            baseline_score = page_evidence_score(evidence, baseline)
+        }
+        let layout_coherence = order_coherence(layout)
+        let stream_coherence = order_coherence(stream)
+        let baseline_coherence = order_coherence(baseline)
+        if !has_evidence {
+            selected = intrinsic_order(layout_coherence, stream_coherence, baseline_coherence)
+        } else if layout_score >= stream_score && layout_coherence >= stream_coherence {
+            selected = OrderKind.Layout
+        } else if baseline_score > stream_score && baseline_coherence >= stream_coherence {
+            selected = OrderKind.Baseline
+        } else {
+            selected = OrderKind.Stream
+        }
+    }
+    let coherence = if selected is OrderKind.Layout {
+        order_coherence(layout)
+    } else if selected is OrderKind.Stream {
+        order_coherence(stream)
+    } else {
+        order_coherence(baseline)
+    }
+    PageOrderEvidence {
+        page,
+        order: selected,
+        uncertain,
+        agreement,
+        layout_score,
+        stream_score,
+        baseline_score,
+        coherence,
+        bands: [],
+    }
+}
+
+fn choose_pages(
+    candidates: OrderCandidates,
+    side: SidePages,
+    evidence_candidates: OrderCandidates,
+    evidence_pages: SidePages,
+    counterparts: [(u32, Vec<(u32, f64)>)],
+) -> Vec<PageOrderEvidence> needs { std.tasks.Tasks } {
+    std.tasks.par_map(side.pages.view_of()) { page: u32 =>
+        choose_page(candidates, side, evidence_candidates, evidence_pages, counterparts, page)
+    }
+}
+
+fn page_list_contains(pages: [u32], page: u32) -> bool {
+    for existing in pages {
+        if existing == page {
+            return true
+        }
+    }
+    false
+}
+
+fn sorted_page_list_contains(pages: [u32], page: u32) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = pages.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        if pages[mid] < page {
+            lo = mid + 1
+        } else if pages[mid] > page {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+fn order_placeholder_glyph() -> Glyph {
+    Glyph {
+        id: 0,
+        text: DecodedText.Mapped(""),
+        raw_code: pdfdelta.raw_glyph_code_empty(),
+        page: 0,
+        bbox: Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 0.0, y: 0.0 } },
+        baseline: Vec2 { x: 0.0, y: 0.0 },
+        direction: Vec2 { x: 1.0, y: 0.0 },
+        font_id: 0,
+        font_size: 1.0,
+        render_order: 0,
+        render_mode: TextRenderMode.Fill,
+        crop_status: GlyphCropStatus.Inside,
+        path_clip_status: GlyphPathClipStatus.Unclipped,
+        provenance: GlyphProvenance { content_stream: ObjectRef { object_number: 0, generation: 0 }, operator_index: 0 },
+    }
+}
+
+fn filter_visible_pages(move visible: GlyphDocument, pages: [u32]) -> GlyphDocument {
+    let write_item: u64 = 0
+    let item_len = visible.items.len()
+    for read_item in 0..item_len {
+        if sorted_page_list_contains(pages, visible.items[read_item].page) {
+            if write_item != read_item {
+                let glyph = std.mem.replace(mut visible.items[read_item], order_placeholder_glyph())
+                visible.items[write_item] = glyph
+            }
+            write_item += 1
+        } else {
+            let _dropped = std.mem.replace(mut visible.items[read_item], order_placeholder_glyph())
+        }
+    }
+    visible.items.truncate(write_item)
+    let write_line: u64 = 0
+    let line_len = visible.vector_lines.len()
+    for read_line in 0..line_len {
+        let line = visible.vector_lines[read_line]
+        if sorted_page_list_contains(pages, line.page) {
+            visible.vector_lines[write_line] = line
+            write_line += 1
+        }
+    }
+    visible.vector_lines.truncate(write_line)
+    GlyphDocument {
+        items: move visible.items,
+        vector_lines: move visible.vector_lines,
+        marked_content: [],
+        displacements: [],
+        non_text_paint_bounds: [],
+    }
+}
+
+fn merge_page_set(existing: [u32], pages: [u32]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for page in existing {
+        if !out.contains(page) {
+            out.push(page)
+        }
+    }
+    for page in pages {
+        if !out.contains(page) {
+            out.push(page)
+        }
+    }
+    out.sort()
+    out
+}
+
+fn page_set_is_subset(pages: [u32], built: [u32]) -> bool {
+    for page in pages {
+        if !page_list_contains(built, page) {
+            return false
+        }
+    }
+    true
+}
+
+fn empty_order_token_stream() -> TokenStream {
+    TokenStream { tokens: [], source_glyphs: [], furniture: [], conservation: Conservation { visible: 0, used: 0, pages: [] } }
+}
+
+fn empty_side_candidates() -> SideCandidates {
+    SideCandidates {
+        candidates: OrderCandidates { layout: empty_order_token_stream(), stream: empty_order_token_stream(), baseline: empty_order_token_stream(), stream_is_layout: false },
+        visible: GlyphDocument { items: [], vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] },
+        paint_inventory: [],
+        built: [],
+    }
+}
+
+struct BaselineParallelWork {
+    side: SideCandidates,
+    pages: Vec<u32>,
+    result: Option<std.Result<SideCandidates, pdfdelta.PdfError>>,
+}
+
+fn side_add_baseline_pair(
+    move old: SideCandidates,
+    move new: SideCandidates,
+    move old_pages: Vec<u32>,
+    move new_pages: Vec<u32>,
+) -> (SideCandidates, SideCandidates) needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let work: Vec<BaselineParallelWork> = [
+        BaselineParallelWork { side: old, pages: old_pages, result: .None },
+        BaselineParallelWork { side: new, pages: new_pages, result: .None },
+    ]
+    std.tasks.par_for_chunks_mut(mut std.Vec.view_of_mut(mut work), 1) { _chunk_index, mut items =>
+        for item in mut items {
+            let side = std.mem.replace(mut item.side, empty_side_candidates())
+            let pages = std.mem.take(mut item.pages)
+            item.result = .Some(try { side_add_baseline(move side, pages)? })
+        }
+    }
+    let new_work = work.pop() ?? BaselineParallelWork { side: empty_side_candidates(), pages: [], result: .None }
+    let old_work = work.pop() ?? BaselineParallelWork { side: empty_side_candidates(), pages: [], result: .None }
+    let old_result = match move old_work.result {
+        .Some(result) => result,
+        .None => fail pdfdelta.PdfError.UnresolvedContent,
+    }
+    let new_result = match move new_work.result {
+        .Some(result) => result,
+        .None => fail pdfdelta.PdfError.UnresolvedContent,
+    }
+    let old_side = old_result?
+    let new_side = new_result?
+    (old_side, new_side)
+}
+
+pub fn side_add_baseline(move side: SideCandidates, pages: [u32]) -> SideCandidates needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    if page_set_is_subset(pages, side.built) {
+        return side
+    }
+    let wanted = merge_page_set(side.built, pages)
+    let visible = std.mem.replace(mut side.visible, GlyphDocument { items: [], vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] })
+    let filtered = filter_visible_pages(move visible, wanted)
+    let parts = baseline_layout(filtered)
+    side.candidates.baseline = token_stream_from_layout_inputs_parallel_retention(move filtered, parts.0, parts.1, false, side.retain_sources)?
+    side.built = wanted
+    side
+}
+
+@derive(Copy)
+struct Band {
+    bottom: f64,
+    top: f64,
+}
+
+@derive(Copy)
+struct StackedRow {
+    center: f64,
+    minimum: f64,
+    maximum: f64,
+    count: u64,
+}
+
+fn sort_f64_list(move values: Vec<f64>) -> Vec<f64> {
+    values.sort_by { left, right =>
+        let ordering = ord_f64_cmp(left, right)
+        if ordering < 0 { .Less } else if ordering > 0 { .Greater } else { .Equal }
+    }
+    values
+}
+
+fn stacked_bands(tokens: [pdfdelta.Token]) -> Vec<Band> {
+    if tokens.len() < STACKED_MIN_PAGE_ROWS {
+        return []
+    }
+    let points: Vec<(f64, f64, f64)> = []
+    for token in tokens {
+        if pdfdelta.token_bounds(token) is .Some(bounds) {
+            points.push((order_midpoint(bounds.y0, bounds.y1), bounds.y0, bounds.y1))
+        }
+    }
+    if points.len() < STACKED_MIN_PAGE_ROWS {
+        return []
+    }
+    points.sort_by { left, right =>
+        let center_order = ord_f64_cmp(right.0, left.0)
+        if center_order < 0 {
+            .Less
+        } else if center_order > 0 {
+            .Greater
+        } else {
+            let min_order = ord_f64_cmp(left.1, right.1)
+            if min_order < 0 { .Less } else if min_order > 0 { .Greater } else { .Equal }
+        }
+    }
+    let heights: Vec<f64> = []
+    for point in points {
+        let height = point.2 - point.1
+        if height > std.f64.EPSILON {
+            heights.push(height)
+        }
+    }
+    if heights.len() == 0 {
+        return []
+    }
+    let sorted_heights = sort_f64_list(heights)
+    let median_height = sorted_heights[sorted_heights.len() / 2]
+    if median_height <= std.f64.EPSILON {
+        return []
+    }
+    let rows: Vec<StackedRow> = []
+    for point in points {
+        if rows.len() > 0 {
+            let last = rows[rows.len() - 1]
+            if std.f64.abs(last.center - point.0) <= 0.5 * median_height {
+                rows[rows.len() - 1] = StackedRow {
+                    center: last.center,
+                    minimum: std.num.min(last.minimum, point.1),
+                    maximum: std.num.max(last.maximum, point.2),
+                    count: last.count + 1,
+                }
+                continue
+            }
+        }
+        rows.push(StackedRow { center: point.0, minimum: point.1, maximum: point.2, count: 1 })
+    }
+    if rows.len() < STACKED_MIN_PAGE_ROWS {
+        return []
+    }
+    let pitches: Vec<f64> = []
+    if rows.len() >= 2 {
+        for i in 0..(rows.len() - 1) {
+            let pitch = std.f64.abs(rows[i].center - rows[i + 1].center)
+            if pitch > std.f64.EPSILON {
+                pitches.push(pitch)
+            }
+        }
+    }
+    if pitches.len() == 0 {
+        return []
+    }
+    let sorted_pitches = sort_f64_list(pitches)
+    let pitch = sorted_pitches[sorted_pitches.len() / 2]
+    let total_tokens: u64 = 0
+    for row in rows {
+        total_tokens += row.count
+    }
+    let minimum_tokens = (total_tokens.to_f64() * STACKED_MIN_BAND_TOKEN_FRACTION).to_u64()
+    let splits: Vec<f64> = []
+    let band_start: u64 = 0
+    let tokens_in_band: u64 = 0
+    for index in 0..(rows.len() - 1) {
+        let upper = rows[index]
+        let lower = rows[index + 1]
+        tokens_in_band += upper.count
+        let tokens_below = if total_tokens >= tokens_in_band { total_tokens - tokens_in_band } else { 0 }
+        let gap = upper.minimum - lower.maximum
+        let rows_in_band = index + 1 - band_start
+        let rows_below = rows.len() - (index + 1)
+        if gap > STACKED_GAP_PITCH_RATIO * pitch
+            && gap > 1.5 * median_height
+            && rows_in_band >= STACKED_MIN_BAND_ROWS
+            && rows_below >= STACKED_MIN_BAND_ROWS
+            && tokens_in_band >= minimum_tokens
+            && tokens_below >= minimum_tokens
+        {
+            splits.push(order_midpoint(upper.minimum, lower.maximum))
+            band_start = index + 1
+            tokens_in_band = 0
+        }
+    }
+    if splits.len() == 0 {
+        return []
+    }
+    let bands: Vec<Band> = []
+    let top = std.f64.INFINITY
+    for split in splits {
+        bands.push(Band { bottom: split, top })
+        top = split
+    }
+    bands.push(Band { bottom: 0.0 - std.f64.INFINITY, top })
+    bands
+}
+
+fn token_band_y(token: pdfdelta.Token) -> f64 {
+    if pdfdelta.token_bounds(token) is .Some(bounds) {
+        order_midpoint(bounds.y0, bounds.y1)
+    } else {
+        std.f64.INFINITY
+    }
+}
+
+fn band_of(bands: [Band], token: pdfdelta.Token) -> u64 {
+    let y = token_band_y(token)
+    for i in 0..bands.len() {
+        if y >= bands[i].bottom {
+            return i
+        }
+    }
+    if bands.len() == 0 { 0 } else { bands.len() - 1 }
+}
+
+fn ordered_band_of(bands: [BandOrder], token: pdfdelta.Token) -> u64 {
+    let y = token_band_y(token)
+    for i in 0..bands.len() {
+        if y >= bands[i].bottom {
+            return i
+        }
+    }
+    if bands.len() == 0 { 0 } else { bands.len() - 1 }
+}
+
+fn stacked_pages(candidates: OrderCandidates, pages: SidePages) -> Vec<(u32, Vec<Band>)> {
+    let stacked: Vec<(u32, Vec<Band>)> = []
+    for page in pages.pages {
+        let range = page_ranges_find(pages.layout, page)
+        if order_range_len(range) == 0 {
+            continue
+        }
+        let bands = stacked_bands(token_range_view(candidates.layout.tokens, range))
+        if bands.len() > 1 {
+            stacked.push((page, bands))
+        }
+    }
+    stacked
+}
+
+fn stacked_lookup(stacked: [(u32, Vec<Band>)], page: u32) -> Option<Vec<Band>> {
+    for entry in stacked {
+        if entry.0 == page {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+fn band_bag(tokens: [pdfdelta.Token], bands: [Band], index: u64, vocabulary: JointVocabulary) -> PageBag {
+    let counts: std.Map<u32, u64> = std.Map.new()
+    for token in tokens {
+        if band_of(bands, token) != index {
+            continue
+        }
+        match vocabulary.ids.lookup(token.text) {
+            .Some(id) => {
+                let existing = counts.lookup(id) ?? 0
+                let _ = counts.insert(id, existing + 1)
+            },
+            .None => {},
+        }
+    }
+    let list: Vec<(u32, u64)> = []
+    for pair in counts.entries() {
+        list.push((pair.0, pair.1))
+    }
+    list.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    let total: u64 = 0
+    for entry in list {
+        total += entry.1 * vocabulary.weights[entry.0]
+    }
+    PageBag { counts: list, total }
+}
+
+fn order_kind_lookup(choices: [(u32, OrderKind)], page: u32) -> Option<OrderKind> {
+    for entry in choices {
+        if entry.0 == page {
+            return .Some(entry.1)
+        }
+    }
+    .None
+}
+
+fn adopt_stacked_orders(
+    own: OrderCandidates,
+    own_pages: SidePages,
+    own_stacked: [(u32, Vec<Band>)],
+    vocabulary: JointVocabulary,
+    other_bags: [(u32, PageBag)],
+    other_choices: [(u32, OrderKind)],
+    other_stacked: [(u32, Vec<Band>)],
+    move choices: Vec<PageOrderEvidence>,
+) -> Vec<PageOrderEvidence> {
+    for choice_index in 0..choices.len() {
+        let page = choices[choice_index].page
+        let bands = match stacked_lookup(own_stacked, page) {
+            .Some(found) => found,
+            .None => [],
+        }
+        if bands.len() == 0 {
+            continue
+        }
+        let range = page_ranges_find(own_pages.layout, page)
+        if order_range_len(range) == 0 {
+            continue
+        }
+        let tokens = token_range_view(own.layout.tokens, range)
+        let adopted: Vec<Option<OrderKind>> = []
+        for index in 0..bands.len() {
+            let bag = band_bag(tokens, bands, index, vocabulary)
+            let best_similarity = 0.0
+            let best_page: u32 = 0
+            let have_best = false
+            for other in other_bags {
+                let similarity = bag_similarity(bag, other.1, vocabulary.weights)
+                let replace = if !have_best {
+                    true
+                } else {
+                    let ordering = ord_f64_cmp(similarity, best_similarity)
+                    ordering > 0 || (ordering == 0 && other.0 < best_page)
+                }
+                if replace {
+                    best_similarity = similarity
+                    best_page = other.0
+                    have_best = true
+                }
+            }
+            if !have_best || best_similarity < REGION_ADOPT_MIN || stacked_lookup(other_stacked, best_page) is .Some(_) {
+                adopted.push(.None)
+            } else {
+                adopted.push(order_kind_lookup(other_choices, best_page))
+            }
+        }
+        let all_none = for kind in adopted {
+            if kind is .Some(_) {
+                break false
+            }
+        } else { true }
+        if all_none {
+            continue
+        }
+        let kinds: Vec<OrderKind> = []
+        for kind in adopted {
+            match kind {
+                .Some(k) => kinds.push(k),
+                .None => kinds.push(choices[choice_index].order),
+            }
+        }
+        choices[choice_index].order = kinds[0]
+        let band_orders: Vec<BandOrder> = []
+        for i in 0..bands.len() {
+            band_orders.push(BandOrder { bottom: bands[i].bottom, top: bands[i].top, order: kinds[i] })
+        }
+        choices[choice_index].bands = band_orders
+    }
+    choices
+}
+
+fn clone_order_token(token: pdfdelta.Token) -> pdfdelta.Token {
+    clone_token(token)
+}
+
+fn clone_token_range(tokens: [pdfdelta.Token], range: OrderRange) -> Vec<pdfdelta.Token> {
+    let out: Vec<pdfdelta.Token> = []
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        out.push(clone_order_token(tokens[index]))
+    }
+    out
+}
+
+fn clone_source_range(sources: [Vec<u64>], range: OrderRange) -> Vec<Vec<u64>> {
+    let out: Vec<Vec<u64>> = []
+    for index in range.start..range.end {
+        if index >= sources.len() {
+            break
+        }
+        out.push(clone_glyph_ids(sources[index]))
+    }
+    out
+}
+
+fn order_kind_index(kind: OrderKind) -> u64 {
+    match kind {
+        .Layout => 0,
+        .Stream => 1,
+        .Baseline => 2,
+    }
+}
+
+fn append_page_run(
+    mut chosen: Vec<pdfdelta.Token>,
+    mut chosen_sources: Vec<Vec<u64>>,
+    tokens: [pdfdelta.Token],
+    sources: [Vec<u64>],
+    range: OrderRange,
+) {
+    let retained_sources = sources.len() > 0
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        chosen.push(clone_order_token(tokens[index]))
+        if retained_sources {
+            if index < sources.len() {
+                chosen_sources.push(clone_glyph_ids(sources[index]))
+            } else {
+                chosen_sources.push([])
+            }
+        }
+    }
+}
+
+fn append_band_run(
+    mut chosen: Vec<pdfdelta.Token>,
+    mut chosen_sources: Vec<Vec<u64>>,
+    tokens: [pdfdelta.Token],
+    sources: [Vec<u64>],
+    range: OrderRange,
+    bands: [BandOrder],
+    band_index: u64,
+) {
+    let retained_sources = sources.len() > 0
+    let kept: Vec<pdfdelta.Token> = []
+    let kept_sources: Vec<Vec<u64>> = []
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        let token = clone_order_token(tokens[index])
+        if ordered_band_of(bands, token) == band_index {
+            kept.push(token)
+            if retained_sources {
+                if index < sources.len() {
+                    kept_sources.push(clone_glyph_ids(sources[index]))
+                } else {
+                    kept_sources.push([])
+                }
+            }
+        }
+    }
+    if kept.len() > 0 {
+        kept[kept.len() - 1].line_break_after = true
+    }
+    for token in move kept {
+        chosen.push(token)
+    }
+    for source in move kept_sources {
+        chosen_sources.push(source)
+    }
+}
+
+fn order_placeholder_token() -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: "",
+        page: 0,
+        evidence: .None,
+        block: 0,
+        uncertain: false,
+        line_break_after: false,
+        page_break_after: false,
+    }
+}
+
+fn order_pages_unique(pages: [PageOrderEvidence]) -> bool {
+    for index in 0..pages.len() {
+        for prior in 0..index {
+            if pages[prior].page == pages[index].page {
+                return false
+            }
+        }
+    }
+    true
+}
+
+fn append_page_run_owned(
+    mut chosen: Vec<pdfdelta.Token>,
+    mut chosen_sources: Vec<Vec<u64>>,
+    mut tokens: Vec<pdfdelta.Token>,
+    mut sources: Vec<Vec<u64>>,
+    range: OrderRange,
+) {
+    let retained_sources = sources.len() > 0
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        chosen.push(std.mem.replace(mut tokens[index], order_placeholder_token()))
+        if retained_sources {
+            if index < sources.len() {
+                chosen_sources.push(std.mem.take(mut sources[index]))
+            } else {
+                chosen_sources.push([])
+            }
+        }
+    }
+}
+
+fn any_band_order(bands: [BandOrder], kind: OrderKind) -> bool {
+    let wanted = order_kind_index(kind)
+    for band in bands {
+        if order_kind_index(band.order) == wanted {
+            return true
+        }
+    }
+    false
+}
+
+fn distribute_band_run_owned(
+    mut token_buckets: Vec<Vec<pdfdelta.Token>>,
+    mut source_buckets: Vec<Vec<Vec<u64>>>,
+    mut tokens: Vec<pdfdelta.Token>,
+    mut sources: Vec<Vec<u64>>,
+    range: OrderRange,
+    bands: [BandOrder],
+    kind: OrderKind,
+    match_stream: bool,
+) {
+    let retained_sources = sources.len() > 0
+    let wanted = order_kind_index(kind)
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        let token = std.mem.replace(mut tokens[index], order_placeholder_token())
+        let band_index = ordered_band_of(bands, token)
+        let band_kind = order_kind_index(bands[band_index].order)
+        if band_kind == wanted || (match_stream && band_kind == 1) {
+            token_buckets[band_index].push(token)
+            if retained_sources {
+                if index < sources.len() {
+                    source_buckets[band_index].push(std.mem.take(mut sources[index]))
+                } else {
+                    source_buckets[band_index].push([])
+                }
+            }
+        }
+    }
+}
+
+fn finish_band_buckets(mut token_buckets: Vec<Vec<pdfdelta.Token>>) {
+    for index in 0..token_buckets.len() {
+        if token_buckets[index].len() > 0 {
+            let last = token_buckets[index].len() - 1
+            token_buckets[index][last].line_break_after = true
+        }
+    }
+}
+
+fn count_band_run(
+    tokens: [pdfdelta.Token],
+    range: OrderRange,
+    bands: [BandOrder],
+    kind: OrderKind,
+    match_stream: bool,
+    mut counts: Vec<u64>,
+) {
+    let wanted = order_kind_index(kind)
+    for index in range.start..range.end {
+        if index >= tokens.len() {
+            break
+        }
+        let band_index = ordered_band_of(bands, tokens[index])
+        let band_kind = order_kind_index(bands[band_index].order)
+        if band_kind == wanted || (match_stream && band_kind == 1) {
+            counts[band_index] += 1
+        }
+    }
+}
+
+fn assemble_stream(candidates: OrderCandidates, pages: [PageOrderEvidence]) -> TokenStream {
+    let layout_ranges = page_ranges(candidates.layout.tokens)
+    let stream_ranges = page_ranges(candidate_stream_tokens(candidates))
+    let baseline_ranges = page_ranges(candidates.baseline.tokens)
+    let token_upper_bound: u64 = 0
+    for evidence in pages {
+        let layout_range = page_ranges_find(layout_ranges, evidence.page)
+        let stream_range = page_ranges_find(stream_ranges, evidence.page)
+        let baseline_range = page_ranges_find(baseline_ranges, evidence.page)
+        if evidence.order is OrderKind.Layout {
+            token_upper_bound += order_range_len(layout_range)
+        } else if evidence.order is OrderKind.Stream {
+            token_upper_bound += order_range_len(stream_range)
+        } else {
+            token_upper_bound += order_range_len(baseline_range)
+        }
+    }
+    let chosen: Vec<pdfdelta.Token> = Vec.with_capacity(token_upper_bound)
+    let has_sources = candidates.layout.source_glyphs.len() > 0 || candidate_stream_sources(candidates).len() > 0 || candidates.baseline.source_glyphs.len() > 0
+    let chosen_sources: Vec<Vec<u64>> = if has_sources { Vec.with_capacity(token_upper_bound) } else { [] }
+    for evidence in pages {
+        let layout_range = page_ranges_find(layout_ranges, evidence.page)
+        let stream_range = page_ranges_find(stream_ranges, evidence.page)
+        let baseline_range = page_ranges_find(baseline_ranges, evidence.page)
+        if evidence.bands.len() == 0 {
+            if evidence.order is OrderKind.Layout {
+                append_page_run(mut chosen, mut chosen_sources, candidates.layout.tokens, candidates.layout.source_glyphs, layout_range)
+            } else if evidence.order is OrderKind.Stream {
+                append_page_run(mut chosen, mut chosen_sources, candidate_stream_tokens(candidates), candidate_stream_sources(candidates), stream_range)
+            } else {
+                append_page_run(mut chosen, mut chosen_sources, candidates.baseline.tokens, candidates.baseline.source_glyphs, baseline_range)
+            }
+            continue
+        }
+        for band_index in 0..evidence.bands.len() {
+            let band = evidence.bands[band_index]
+            if band.order is OrderKind.Layout {
+                append_band_run(mut chosen, mut chosen_sources, candidates.layout.tokens, candidates.layout.source_glyphs, layout_range, evidence.bands, band_index)
+            } else if band.order is OrderKind.Stream {
+                append_band_run(mut chosen, mut chosen_sources, candidate_stream_tokens(candidates), candidate_stream_sources(candidates), stream_range, evidence.bands, band_index)
+            } else {
+                append_band_run(mut chosen, mut chosen_sources, candidates.baseline.tokens, candidates.baseline.source_glyphs, baseline_range, evidence.bands, band_index)
+            }
+        }
+    }
+    TokenStream {
+        tokens: chosen,
+        source_glyphs: chosen_sources,
+        furniture: [],
+        conservation: clone_conservation(candidates.layout.conservation),
+    }
+}
+
+fn uniform_whole_stream_order(candidates: OrderCandidates, pages: [PageOrderEvidence]) -> Option<u8> {
+    if pages.len() == 0 {
+        return .None
+    }
+    let layout_ranges = page_ranges(candidates.layout.tokens)
+    let stream_ranges = page_ranges(candidate_stream_tokens(candidates))
+    let baseline_ranges = page_ranges(candidates.baseline.tokens)
+    let uniform_kind: u64 = 99
+    let position: u64 = 0
+    for evidence in pages {
+        if evidence.bands.len() > 0 {
+            return .None
+        }
+        let kind = order_kind_index(evidence.order)
+        if uniform_kind == 99 {
+            uniform_kind = kind
+        } else if uniform_kind != kind {
+            return .None
+        }
+        let range = if kind == 0 {
+            page_ranges_find(layout_ranges, evidence.page)
+        } else if kind == 1 {
+            page_ranges_find(stream_ranges, evidence.page)
+        } else {
+            page_ranges_find(baseline_ranges, evidence.page)
+        }
+        if range.start != position {
+            return .None
+        }
+        position = range.end
+    }
+    let token_len = if uniform_kind == 0 {
+        candidates.layout.tokens.len()
+    } else if uniform_kind == 1 {
+        candidate_stream_tokens(candidates).len()
+    } else {
+        candidates.baseline.tokens.len()
+    }
+    if uniform_kind == 99 || position != token_len {
+        return .None
+    }
+    .Some(uniform_kind.to_u8())
+}
+
+fn assemble_stream_owned(move candidates: OrderCandidates, pages: [PageOrderEvidence]) -> TokenStream {
+    let uniform = uniform_whole_stream_order(candidates, pages)
+    if uniform is .Some(kind) {
+        let conservation = clone_conservation(candidates.layout.conservation)
+        if kind == 0 {
+            let stream = move candidates.layout
+            return TokenStream {
+                tokens: move stream.tokens,
+                source_glyphs: move stream.source_glyphs,
+                furniture: [],
+                conservation,
+            }
+        }
+        if kind == 1 {
+            if candidates.stream_is_layout {
+                let stream = move candidates.layout
+                return TokenStream {
+                    tokens: move stream.tokens,
+                    source_glyphs: move stream.source_glyphs,
+                    furniture: [],
+                    conservation,
+                }
+            }
+            let stream = move candidates.stream
+            return TokenStream {
+                tokens: move stream.tokens,
+                source_glyphs: move stream.source_glyphs,
+                furniture: [],
+                conservation,
+            }
+        }
+        let stream = move candidates.baseline
+        return TokenStream {
+            tokens: move stream.tokens,
+            source_glyphs: move stream.source_glyphs,
+            furniture: [],
+            conservation,
+        }
+    }
+    if !order_pages_unique(pages) {
+        return assemble_stream(candidates, pages)
+    }
+    let layout_ranges = page_ranges(candidates.layout.tokens)
+    let stream_ranges = page_ranges(candidate_stream_tokens(candidates))
+    let baseline_ranges = page_ranges(candidates.baseline.tokens)
+    let token_upper_bound: u64 = 0
+    for evidence in pages {
+        let layout_range = page_ranges_find(layout_ranges, evidence.page)
+        let stream_range = page_ranges_find(stream_ranges, evidence.page)
+        let baseline_range = page_ranges_find(baseline_ranges, evidence.page)
+        if evidence.order is OrderKind.Layout {
+            token_upper_bound += order_range_len(layout_range)
+        } else if evidence.order is OrderKind.Stream {
+            token_upper_bound += order_range_len(stream_range)
+        } else {
+            token_upper_bound += order_range_len(baseline_range)
+        }
+    }
+    let conservation = clone_conservation(candidates.layout.conservation)
+    let has_sources = candidates.layout.source_glyphs.len() > 0 || candidate_stream_sources(candidates).len() > 0 || candidates.baseline.source_glyphs.len() > 0
+    let stream_is_layout = candidates.stream_is_layout
+    let layout_tokens = move candidates.layout.tokens
+    let layout_sources = move candidates.layout.source_glyphs
+    let stream_tokens = move candidates.stream.tokens
+    let stream_sources = move candidates.stream.source_glyphs
+    let baseline_tokens = move candidates.baseline.tokens
+    let baseline_sources = move candidates.baseline.source_glyphs
+    let chosen: Vec<pdfdelta.Token> = Vec.with_capacity(token_upper_bound)
+    let chosen_sources: Vec<Vec<u64>> = if has_sources { Vec.with_capacity(token_upper_bound) } else { [] }
+    for evidence in pages {
+        let layout_range = page_ranges_find(layout_ranges, evidence.page)
+        let stream_range = page_ranges_find(stream_ranges, evidence.page)
+        let baseline_range = page_ranges_find(baseline_ranges, evidence.page)
+        if evidence.bands.len() == 0 {
+            if evidence.order is OrderKind.Layout {
+                append_page_run_owned(mut chosen, mut chosen_sources, mut layout_tokens, mut layout_sources, layout_range)
+            } else if evidence.order is OrderKind.Stream {
+                if stream_is_layout {
+                    append_page_run_owned(mut chosen, mut chosen_sources, mut layout_tokens, mut layout_sources, stream_range)
+                } else {
+                    append_page_run_owned(mut chosen, mut chosen_sources, mut stream_tokens, mut stream_sources, stream_range)
+                }
+            } else {
+                append_page_run_owned(mut chosen, mut chosen_sources, mut baseline_tokens, mut baseline_sources, baseline_range)
+            }
+            continue
+        }
+        let band_counts: Vec<u64> = []
+        for _band_index in 0..evidence.bands.len() {
+            band_counts.push(0)
+        }
+        if stream_is_layout {
+            if any_band_order(evidence.bands, OrderKind.Layout) || any_band_order(evidence.bands, OrderKind.Stream) {
+                count_band_run(layout_tokens, layout_range, evidence.bands, OrderKind.Layout, true, mut band_counts)
+            }
+        } else {
+            if any_band_order(evidence.bands, OrderKind.Layout) {
+                count_band_run(layout_tokens, layout_range, evidence.bands, OrderKind.Layout, false, mut band_counts)
+            }
+            if any_band_order(evidence.bands, OrderKind.Stream) {
+                count_band_run(stream_tokens, stream_range, evidence.bands, OrderKind.Stream, false, mut band_counts)
+            }
+        }
+        if any_band_order(evidence.bands, OrderKind.Baseline) {
+            count_band_run(baseline_tokens, baseline_range, evidence.bands, OrderKind.Baseline, false, mut band_counts)
+        }
+        let token_buckets: Vec<Vec<pdfdelta.Token>> = []
+        let source_buckets: Vec<Vec<Vec<u64>>> = []
+        for band_index in 0..evidence.bands.len() {
+            token_buckets.push(Vec.with_capacity(band_counts[band_index]))
+            source_buckets.push(if has_sources { Vec.with_capacity(band_counts[band_index]) } else { [] })
+        }
+        if stream_is_layout {
+            if any_band_order(evidence.bands, OrderKind.Layout) || any_band_order(evidence.bands, OrderKind.Stream) {
+                distribute_band_run_owned(mut token_buckets, mut source_buckets, mut layout_tokens, mut layout_sources, layout_range, evidence.bands, OrderKind.Layout, true)
+            }
+        } else {
+            if any_band_order(evidence.bands, OrderKind.Layout) {
+                distribute_band_run_owned(mut token_buckets, mut source_buckets, mut layout_tokens, mut layout_sources, layout_range, evidence.bands, OrderKind.Layout, false)
+            }
+            if any_band_order(evidence.bands, OrderKind.Stream) {
+                distribute_band_run_owned(mut token_buckets, mut source_buckets, mut stream_tokens, mut stream_sources, stream_range, evidence.bands, OrderKind.Stream, false)
+            }
+        }
+        if any_band_order(evidence.bands, OrderKind.Baseline) {
+            distribute_band_run_owned(mut token_buckets, mut source_buckets, mut baseline_tokens, mut baseline_sources, baseline_range, evidence.bands, OrderKind.Baseline, false)
+        }
+        finish_band_buckets(mut token_buckets)
+        for band_index in 0..evidence.bands.len() {
+            let band_tokens = std.mem.take(mut token_buckets[band_index])
+            chosen.append_move(move band_tokens)
+            let band_sources = std.mem.take(mut source_buckets[band_index])
+            chosen_sources.append_move(move band_sources)
+        }
+    }
+    TokenStream {
+        tokens: chosen,
+        source_glyphs: chosen_sources,
+        furniture: [],
+        conservation,
+    }
+}
+
+fn assemble_ordered_streams(
+    move old: SideCandidates,
+    move new: SideCandidates,
+    old_pages: [PageOrderEvidence],
+    new_pages: [PageOrderEvidence],
+) -> (TokenStream, TokenStream, std.Map<u32, Vec<(f64, f64)>>, std.Map<u32, Vec<(f64, f64)>>) {
+    let old_stream = assemble_stream_owned(move old.candidates, old_pages)
+    let new_stream = assemble_stream_owned(move new.candidates, new_pages)
+    (old_stream, new_stream, band_positions(old_pages), band_positions(new_pages))
+}
+
+fn band_positions(pages: [PageOrderEvidence]) -> std.Map<u32, Vec<(f64, f64)>> {
+    let out: std.Map<u32, Vec<(f64, f64)>> = std.Map.new()
+    for page in pages {
+        if page.bands.len() == 0 {
+            continue
+        }
+        let bands: Vec<(f64, f64)> = []
+        for band in page.bands {
+            bands.push((band.bottom, band.top))
+        }
+        let _ = out.insert(page.page, bands)
+    }
+    out
+}
+
+struct CounterpartIndex {
+    old: Vec<(u32, Vec<(u32, f64)>)>,
+    new: Vec<(u32, Vec<(u32, f64)>)>,
+    vocabulary: JointVocabulary,
+    old_bags: Vec<(u32, PageBag)>,
+    new_bags: Vec<(u32, PageBag)>,
+}
+
+fn counterpart_index_of(
+    old: OrderCandidates,
+    new: OrderCandidates,
+    old_pages: SidePages,
+    new_pages: SidePages,
+) -> CounterpartIndex {
+    let vocabulary = joint_vocabulary_of(old, new)
+    let old_bags = page_bags(old, old_pages, vocabulary)
+    let new_bags = page_bags(new, new_pages, vocabulary)
+    let maps = counterpart_maps(old_bags, new_bags, vocabulary.weights)
+    CounterpartIndex { old: maps.0, new: maps.1, vocabulary, old_bags, new_bags }
+}
+
+fn insert_page_set(mut pages: Vec<u32>, page: u32) {
+    if !pages.contains(page) {
+        pages.push(page)
+        pages.sort()
+    }
+}
+
+fn uncertain_pages(candidates: OrderCandidates, side: SidePages) -> Vec<u32> {
+    let uncertain: Vec<u32> = []
+    for page in side.pages {
+        let layout_range = page_ranges_find(side.layout, page)
+        let stream_range = page_ranges_find(side.stream, page)
+        let agreement = order_agreement(
+            token_range_view(candidates.layout.tokens, layout_range),
+            token_range_view(candidate_stream_tokens(candidates), stream_range),
+        )
+        if agreement < ORDER_AGREEMENT_MIN {
+            uncertain.push(page)
+        }
+    }
+    uncertain
+}
+
+fn needed_baseline_pages(old: SideCandidates, new: SideCandidates) -> (Vec<u32>, Vec<u32>) {
+    let old_side = side_pages_of(old.candidates)
+    let new_side = side_pages_of(new.candidates)
+    let old_uncertain = uncertain_pages(old.candidates, old_side)
+    let new_uncertain = uncertain_pages(new.candidates, new_side)
+    let old_pages = old_uncertain.clone()
+    let new_pages = new_uncertain.clone()
+    let index = counterpart_index_of(old.candidates, new.candidates, old_side, new_side)
+    for page in new_uncertain {
+        match counterparts_lookup_index(index.new, page) {
+            .Some(list_index) => {
+                for counterpart in index.new[list_index].1 {
+                    insert_page_set(mut old_pages, counterpart.0)
+                }
+            },
+            .None => {},
+        }
+    }
+    for page in old_uncertain {
+        match counterparts_lookup_index(index.old, page) {
+            .Some(list_index) => {
+                for counterpart in index.old[list_index].1 {
+                    insert_page_set(mut new_pages, counterpart.0)
+                }
+            },
+            .None => {},
+        }
+    }
+    (old_pages, new_pages)
+}
+
+fn selected_baseline_pages(pages: [PageOrderEvidence]) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for page in pages {
+        if page.order is OrderKind.Baseline || page.bands.len() > 0 {
+            out.push(page.page)
+        }
+    }
+    out
+}
+
+fn order_choices(pages: [PageOrderEvidence]) -> Vec<(u32, OrderKind)> {
+    let out: Vec<(u32, OrderKind)> = []
+    for page in pages {
+        out.push((page.page, page.order))
+    }
+    out
+}
+
+fn clone_order_evidence(page: PageOrderEvidence) -> PageOrderEvidence {
+    PageOrderEvidence {
+        page: page.page,
+        order: page.order,
+        uncertain: page.uncertain,
+        agreement: page.agreement,
+        layout_score: page.layout_score,
+        stream_score: page.stream_score,
+        baseline_score: page.baseline_score,
+        coherence: page.coherence,
+        bands: page.bands.clone(),
+    }
+}
+
+fn clone_order_evidence_list(pages: [PageOrderEvidence]) -> Vec<PageOrderEvidence> {
+    let out: Vec<PageOrderEvidence> = []
+    for page in pages {
+        out.push(clone_order_evidence(page))
+    }
+    out
+}
+
+pub fn order_pair_from_sides(move old: SideCandidates, move new: SideCandidates) -> OrderPair needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let needed = needed_baseline_pages(old, new)
+    let added = side_add_baseline_pair(move old, move new, move needed.0, move needed.1)?
+    old = added.0
+    new = added.1
+
+    let old_side = side_pages_of(old.candidates)
+    let new_side = side_pages_of(new.candidates)
+    let index = counterpart_index_of(old.candidates, new.candidates, old_side, new_side)
+    let old_initial = choose_pages(old.candidates, old_side, new.candidates, new_side, index.old)
+    let new_initial = choose_pages(new.candidates, new_side, old.candidates, old_side, index.new)
+    let old_stacked = stacked_pages(old.candidates, old_side)
+    let new_stacked = stacked_pages(new.candidates, new_side)
+    let old_pages = adopt_stacked_orders(
+        old.candidates,
+        old_side,
+        old_stacked,
+        index.vocabulary,
+        index.new_bags,
+        order_choices(new_initial),
+        new_stacked,
+        clone_order_evidence_list(old_initial),
+    )
+    let new_pages = adopt_stacked_orders(
+        new.candidates,
+        new_side,
+        new_stacked,
+        index.vocabulary,
+        index.old_bags,
+        order_choices(old_initial),
+        old_stacked,
+        clone_order_evidence_list(new_initial),
+    )
+
+    let selected = side_add_baseline_pair(move old, move new, selected_baseline_pages(old_pages), selected_baseline_pages(new_pages))?
+    old = selected.0
+    new = selected.1
+
+    let assembled = assemble_ordered_streams(move old, move new, old_pages, new_pages)
+    let split = furniture_split_pair(assembled.0, assembled.1, assembled.2, assembled.3)
+    OrderPair { old: split.0, new: split.1, old_pages, new_pages }
+}
+
+pub fn order_pair_from_documents(move old: GlyphDocument, move new: GlyphDocument) -> OrderPair needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let old_side = order_candidates_for_document(move old)?
+    let new_side = order_candidates_for_document(move new)?
+    order_pair_from_sides(move old_side, move new_side)?
+}
+
+test "bit-parallel unit lcs length matches alignment pairs" {
+    let cases: Vec<(Vec<u32>, Vec<u32>)> = [
+        ([], []),
+        ([1, 2, 3], [1, 2, 3]),
+        ([1, 2, 3, 4], [1, 3, 2, 4]),
+        ([5, 1, 5, 2, 5, 3], [1, 5, 2, 5, 3, 5]),
+        ([7, 1, 7, 2, 7, 3, 7, 4], [1, 7, 2, 7, 3, 7, 4, 7]),
+    ]
+    for pair in cases {
+        let expected = pdfdelta.align_with_fixed(pair.0, pair.1, [], []).len()
+        assert bit_lcs_length(pair.0, pair.1) == expected
+    }
+}
+
+fn order_test_token(text: str) -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: text.clone(),
+        page: 0,
+        evidence: .None,
+        block: 0,
+        uncertain: false,
+        line_break_after: false,
+        page_break_after: false,
+    }
+}
+
+fn order_test_stream(text: str) -> TokenStream {
+    TokenStream {
+        tokens: [order_test_token(text)],
+        source_glyphs: [],
+        furniture: [],
+        conservation: Conservation { visible: 0, used: 0, pages: [] },
+    }
+}
+
+fn order_band_test_token(text: str, y: f64) -> pdfdelta.Token {
+    pdfdelta.Token {
+        text: text.clone(),
+        page: 0,
+        block: 0,
+        uncertain: false,
+        line_break_after: false,
+        page_break_after: false,
+        evidence: pdfdelta.token_evidence(.Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y - 1.0, x1: 1.0, y1: y + 1.0 }), .None, .None, .None, 0),
+    }
+}
+
+fn order_band_test_stream(prefix: str) -> TokenStream {
+    TokenStream {
+        tokens: [order_band_test_token("${prefix}-top", 90.0), order_band_test_token("${prefix}-bottom", 10.0)],
+        source_glyphs: [],
+        furniture: [],
+        conservation: Conservation { visible: 0, used: 0, pages: [] },
+    }
+}
+
+fn order_band_test_candidates() -> OrderCandidates {
+    OrderCandidates {
+        layout: order_band_test_stream("layout"),
+        stream: order_band_test_stream("stream"),
+        baseline: order_band_test_stream("baseline"),
+        stream_is_layout: false,
+    }
+}
+
+fn order_band_test_evidence() -> Vec<PageOrderEvidence> {
+    [PageOrderEvidence {
+        page: 0,
+        order: OrderKind.Layout,
+        uncertain: false,
+        agreement: 1.0,
+        layout_score: 0,
+        stream_score: 0,
+        baseline_score: 0,
+        coherence: 1.0,
+        bands: [
+            BandOrder { bottom: 50.0, top: 100.0, order: OrderKind.Layout },
+            BandOrder { bottom: 0.0, top: 50.0, order: OrderKind.Stream },
+        ],
+    }]
+}
+
+test "owned band assembly matches clone assembly" {
+    let pages = order_band_test_evidence()
+    let expected = assemble_stream(order_band_test_candidates(), pages)
+    let actual = assemble_stream_owned(move order_band_test_candidates(), pages)
+    assert actual.tokens.len() == 2
+    assert actual.tokens.len() == expected.tokens.len()
+    for index in 0..actual.tokens.len() {
+        assert actual.tokens[index].text == expected.tokens[index].text
+        assert actual.tokens[index].line_break_after == expected.tokens[index].line_break_after
+    }
+    assert actual.tokens[0].text == "layout-top"
+    assert actual.tokens[1].text == "stream-bottom"
+    assert actual.tokens[0].line_break_after
+    assert actual.tokens[1].line_break_after
+}
+
+test "candidate stream accessor selects independent or shared stream" {
+    let shared = OrderCandidates {
+        layout: order_test_stream("layout"),
+        stream: empty_order_token_stream(),
+        baseline: empty_order_token_stream(),
+        stream_is_layout: true,
+    }
+    assert candidate_stream_tokens(shared)[0].text == "layout"
+    let independent = OrderCandidates {
+        layout: order_test_stream("layout"),
+        stream: order_test_stream("stream"),
+        baseline: empty_order_token_stream(),
+        stream_is_layout: false,
+    }
+    assert candidate_stream_tokens(independent)[0].text == "stream"
+}
+
+test "visible page filtering keeps only requested glyph order" {
+    let first = order_placeholder_glyph()
+    first.id = 1
+    first.page = 0
+    let second = order_placeholder_glyph()
+    second.id = 2
+    second.page = 1
+    let third = order_placeholder_glyph()
+    third.id = 3
+    third.page = 1
+    let visible = GlyphDocument {
+        items: [first, second, third],
+        vector_lines: [],
+        marked_content: [],
+        displacements: [],
+        non_text_paint_bounds: [],
+    }
+    let filtered = filter_visible_pages(move visible, [1])
+    assert filtered.items.len() == 2
+    assert filtered.items[0].id == 2
+    assert filtered.items[1].id == 3
+}

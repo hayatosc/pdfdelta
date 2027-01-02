@@ -6,7 +6,7 @@ use crate::{
         Line, LineId, LineTextDirection,
         geometry::{interval_overlap_ratio, is_horizontal, length_squared, normalize},
     },
-    model::{PageId, Rect, Vec2, VectorLine},
+    model::{PageId, Rect, Vec2, VectorLine, deterministic_hypot},
     validate::{validate_non_negative, validate_unit_interval},
 };
 
@@ -847,7 +847,7 @@ fn ruled_grid_proves_parallel_rows(
             y: left.bbox.max.y.max(right.bbox.max.y),
         },
     };
-    let tolerance = ((table.max.x - table.min.x).hypot(table.max.y - table.min.y)
+    let tolerance = (deterministic_hypot(table.max.x - table.min.x, table.max.y - table.min.y)
         * VECTOR_AXIS_TOLERANCE_RATIO)
         .max(f64::EPSILON);
     let has_vertical_separator = vector_lines.iter().any(|line| {

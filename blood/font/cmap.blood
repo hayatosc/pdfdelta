@@ -1,0 +1,1479 @@
+/// ToUnicode and identity CMap parsing: a faithful port of
+/// `crates/pdfdelta-core/src/pdf/font/cmap.rs`.
+///
+/// Byte-exactness notes that must never regress:
+/// - the lexer treats only 0x00, 0x09, 0x0A, 0x0C, 0x0D, 0x20 as whitespace and
+///   `[` `]` `<` `>` `%` plus whitespace as word delimiters; `%` comments are
+///   skipped only between tokens, never inside words or hex strings.
+/// - hexadecimal strings filter whitespace bytes before decoding; validation
+///   order is per-byte digit validation, then digit-count parity, then length.
+/// - UTF-16BE destinations count one output scalar per `char::decode_utf16`
+///   item: a surrogate pair is one scalar, a lone surrogate is one scalar that
+///   invalidates the mapping (the text is discarded but the scalar is still
+///   charged against the output budget).
+/// - `increment_be` carries big-endian with wrap-around per byte; overflow of
+///   the most significant byte fails the range.
+namespace pdfdelta
+
+priv const MAX_PDF_CODE_BYTES: u64 = 4
+
+/// Entry, source-width, and output-scalar budgets for CMap parsing.
+@derive(Copy)
+pub struct CMapLimits {
+    pub max_entries: u64,
+    pub max_code_bytes: u64,
+    pub max_output_scalars: u64,
+}
+
+/// One decoded mapping destination.
+pub enum UnicodeMapping {
+    Mapped(str),
+    Unmapped,
+}
+
+/// Decoded source code plus its mapping; test support for `cmap_decode`.
+pub struct DecodedCode {
+    pub source: Vec<u8>,
+    pub mapping: UnicodeMapping,
+}
+
+/// A parsed ToUnicode CMap: codespaces bucketed by width (index width - 1)
+/// plus the sorted source-to-unicode mapping table.
+pub struct ToUnicodeCMap {
+    codespaces: Vec<Vec<CMapCodeSpace>>,
+    mappings: Map<Vec<u8>, UnicodeMapping>,
+    total_entries: u64,
+}
+
+/// A validated full-domain identity CID encoding.
+@derive(Copy)
+pub struct IdentityCidEncoding {
+    pub source_width: u64,
+    pub vertical: bool,
+    pub entries: u64,
+}
+
+priv struct CMapCodeSpace {
+    low: Vec<u8>,
+    high: Vec<u8>,
+}
+
+priv struct CMapDecodedDestination {
+    mapping: UnicodeMapping,
+    output_scalars: u64,
+}
+
+@derive(Copy)
+priv enum CMapWrapper {
+    Bare,
+    Abbreviated,
+    Prolog(u64),
+    CMap(u64, u64),
+    Epilog(u64),
+}
+
+priv enum CMapToken {
+    Word(Vec<u8>),
+    Hex(Vec<u8>),
+    ArrayStart,
+    ArrayEnd,
+    Other,
+}
+
+@derive(Copy)
+priv struct CMapLexer {
+    input: [u8],
+    cursor: u64,
+}
+
+/// `is_pdf_whitespace`: 0x00, tab, LF, FF, CR, space.
+priv fn cmap_is_ws(b: u8) -> bool {
+    b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+priv fn cmap_is_delim(b: u8) -> bool {
+    cmap_is_ws(b) || b == 91 || b == 93 || b == 60 || b == 62 || b == 37
+}
+
+/// Byte comparison against an ASCII keyword.
+priv fn cmap_word_eq(word: [u8], keyword: str) -> bool {
+    std.slice.eq(word, std.bytes.of_str(keyword))
+}
+
+/// `word.starts_with(b"end")`.
+priv fn cmap_starts_with_end(word: [u8]) -> bool {
+    word.len() >= 3 && word[0] == 101 && word[1] == 110 && word[2] == 100
+}
+
+priv fn cmap_lexer_skip_ignored(mut lx: CMapLexer) {
+    loop {
+        while lx.cursor < lx.input.len() && cmap_is_ws(lx.input[lx.cursor]) {
+            lx.cursor += 1
+        }
+        if lx.cursor >= lx.input.len() || lx.input[lx.cursor] != 37 {
+            return
+        }
+        while lx.cursor < lx.input.len() && lx.input[lx.cursor] != 13 && lx.input[lx.cursor] != 10 {
+            lx.cursor += 1
+        }
+    }
+}
+
+priv fn cmap_lexer_next(mut lx: CMapLexer) -> Option<CMapToken> fails { PdfError } {
+    cmap_lexer_skip_ignored(mut lx)
+    if lx.cursor >= lx.input.len() {
+        return .None
+    }
+    let first = lx.input[lx.cursor]
+    if first == 91 {
+        lx.cursor += 1
+        return .Some(CMapToken.ArrayStart)
+    }
+    if first == 93 {
+        lx.cursor += 1
+        return .Some(CMapToken.ArrayEnd)
+    }
+    let doubled = lx.cursor + 1 < lx.input.len() && lx.input[lx.cursor + 1] == first
+    if first == 60 && !doubled {
+        let start = lx.cursor + 1
+        let pos = start
+        let found = false
+        while pos < lx.input.len() {
+            if lx.input[pos] == 62 {
+                found = true
+                break
+            }
+            pos += 1
+        }
+        if !found {
+            fail PdfError.UnresolvedContent
+        }
+        let raw = lx.input[start..pos].to_vec()
+        lx.cursor = pos + 1
+        return .Some(CMapToken.Hex(move raw))
+    }
+    if first == 60 || first == 62 {
+        if doubled {
+            lx.cursor += 2
+        } else {
+            lx.cursor += 1
+        }
+        return .Some(CMapToken.Other)
+    }
+    let start = lx.cursor
+    while lx.cursor < lx.input.len() && !cmap_is_delim(lx.input[lx.cursor]) {
+        lx.cursor += 1
+    }
+    .Some(CMapToken.Word(lx.input[start..lx.cursor].to_vec()))
+}
+
+priv fn cmap_hex_digit(digit: u8) -> u8 fails { PdfError } {
+    if digit >= 48 && digit <= 57 {
+        digit - 48
+    } else if digit >= 97 && digit <= 102 {
+        digit - 97 + 10
+    } else if digit >= 65 && digit <= 70 {
+        digit - 65 + 10
+    } else {
+        fail PdfError.UnresolvedContent
+    }
+}
+
+/// Counts hexadecimal digits after whitespace filtering; validates each digit
+/// before counting it, then requires an even digit count.
+priv fn cmap_hex_byte_len(raw: [u8]) -> u64 fails { PdfError } {
+    let digits: u64 = 0
+    for byte in raw {
+        if !cmap_is_ws(byte) {
+            let _d = cmap_hex_digit(byte)?
+            if digits == std.u64.MAX {
+                fail PdfError.UnresolvedContent
+            }
+            digits += 1
+        }
+    }
+    if digits % 2 != 0 {
+        fail PdfError.UnresolvedContent
+    }
+    digits / 2
+}
+
+/// Decodes whitespace-filtered hex digit pairs, high nibble first.
+priv fn cmap_decode_hex(raw: [u8], byte_len: u64) -> Vec<u8> fails { PdfError } {
+    let bytes = Vec.with_capacity<u8>(byte_len)
+    let have_high = false
+    let high_val: u8 = 0
+    for byte in raw {
+        if !cmap_is_ws(byte) {
+            let d = cmap_hex_digit(byte)?
+            if !have_high {
+                high_val = d
+                have_high = true
+            } else {
+                bytes.push((high_val.to_u32() * 16 + d.to_u32()).to_u8())
+                have_high = false
+            }
+        }
+    }
+    if have_high {
+        fail PdfError.UnresolvedContent
+    }
+    bytes
+}
+
+/// Big-endian fold of a code into u64; callers never pass more than four
+/// bytes, so the accumulation cannot overflow.
+priv fn cmap_code_value(code: [u8]) -> u64 {
+    let value: u64 = 0
+    for byte in code {
+        value = value * 256 + byte.to_u64()
+    }
+    value
+}
+
+/// `value.to_be_bytes()[8 - width..]`.
+priv fn cmap_fixed_width_code(value: u64, width: u64) -> Vec<u8> {
+    let out = Vec.new<u8>()
+    for i in 0..width {
+        let shift = (width - 1 - i) * 8
+        out.push(((value >> shift) & 255).to_u8())
+    }
+    out
+}
+
+/// Inclusive range length with Rust's checked-sub-then-checked-add ordering.
+priv fn cmap_range_len(low: [u8], high: [u8]) -> u64 fails { PdfError } {
+    let lv = cmap_code_value(low)
+    let hv = cmap_code_value(high)
+    if hv < lv {
+        fail PdfError.UnresolvedContent
+    }
+    let delta = hv - lv
+    if delta == std.u64.MAX {
+        fail PdfError.UnresolvedContent
+    }
+    delta + 1
+}
+
+/// Big-endian increment with wrap-around carry; false when everything carried.
+priv fn cmap_increment_be(mut bytes: Vec<u8>) -> bool {
+    let i = bytes.len()
+    while i > 0 {
+        i -= 1
+        let b = bytes[i]
+        if b == 255 {
+            bytes[i] = 0
+        } else {
+            bytes[i] = b + 1
+            return true
+        }
+    }
+    false
+}
+
+/// Decimal parse with the exact checked-mul-then-checked-add fold order.
+priv fn cmap_parse_decimal(word: [u8]) -> Option<u64> {
+    if word.len() == 0 {
+        return .None
+    }
+    let value: u64 = 0
+    for byte in word {
+        if byte < 48 || byte > 57 {
+            return .None
+        }
+        let dv = (byte - 48).to_u64()
+        if value > std.u64.MAX / 10 {
+            return .None
+        }
+        value *= 10
+        if value > std.u64.MAX - dv {
+            return .None
+        }
+        value += dv
+    }
+    .Some(value)
+}
+
+priv fn cmap_increment_depth(depth: u64) -> u64 fails { PdfError } {
+    if depth == std.u64.MAX {
+        fail PdfError.UnresolvedContent
+    }
+    depth + 1
+}
+
+/// Zero-extends or zero-truncates a source code to the decoder width.
+priv fn cmap_reconcile_source(move source: Vec<u8>, width: u64) -> Vec<u8> fails { PdfError } {
+    if source.len() < width {
+        let out = Vec.new<u8>()
+        let pad = width - source.len()
+        for _i in 0..pad {
+            out.push(0)
+        }
+        for byte in source {
+            out.push(byte)
+        }
+        return out
+    }
+    if source.len() == width {
+        return source
+    }
+    let prefix_len = source.len() - width
+    for i in 0..prefix_len {
+        if source[i] != 0 {
+            fail PdfError.UnresolvedContent
+        }
+    }
+    source[prefix_len..source.len()].to_vec()
+}
+
+/// Intersects a codespace range with the decoder width domain; `.None` when
+/// the range lies entirely outside it.
+priv fn cmap_reconcile_codespace(move low: Vec<u8>, move high: Vec<u8>, width: u64) -> Option<CMapCodeSpace> fails { PdfError } {
+    let lv = cmap_code_value(low)
+    let hv = cmap_code_value(high)
+    if lv > hv {
+        fail PdfError.UnresolvedContent
+    }
+    let max: u64 = (1 << (width * 8)) - 1
+    if lv > max {
+        return .None
+    }
+    .Some(CMapCodeSpace {
+        low: cmap_fixed_width_code(lv, width),
+        high: cmap_fixed_width_code(std.num.min(hv, max), width),
+    })
+}
+
+/// Binary search over non-overlapping ranges sorted by `low`.
+priv fn cmap_interval_contains(spaces: Vec<CMapCodeSpace>, code: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = spaces.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let space = spaces[mid]
+        if std.slice.cmp(space.high, code) == .Less {
+            lo = mid + 1
+        } else if std.slice.cmp(space.low, code) == .Greater {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Prefix variant of the interval search used for truncated-code detection.
+priv fn cmap_interval_contains_prefix(spaces: Vec<CMapCodeSpace>, prefix: [u8]) -> bool {
+    let lo: u64 = 0
+    let hi: u64 = spaces.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let space = spaces[mid]
+        let plen = prefix.len()
+        if std.slice.cmp(space.high[0..plen], prefix) == .Less {
+            lo = mid + 1
+        } else if std.slice.cmp(space.low[0..plen], prefix) == .Greater {
+            hi = mid
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Merge-scan overlap detection between short codespaces and the prefixes of
+/// longer ones.
+priv fn cmap_prefix_ranges_overlap(short: Vec<CMapCodeSpace>, long: Vec<CMapCodeSpace>, prefix_len: u64) -> bool {
+    let si: u64 = 0
+    let li: u64 = 0
+    while si < short.len() && li < long.len() {
+        let s = short[si]
+        let l = long[li]
+        let long_low = l.low[0..prefix_len]
+        let long_high = l.high[0..prefix_len]
+        if std.slice.cmp(s.high, long_low) == .Less {
+            si += 1
+        } else if std.slice.cmp(long_high, s.low) == .Less {
+            li += 1
+        } else {
+            return true
+        }
+    }
+    false
+}
+
+/// Sorts each width bucket by `low` and rejects overlapping or prefix-
+/// ambiguous codespaces.
+priv fn cmap_validate_codespaces(mut spaces: Vec<Vec<CMapCodeSpace>>) fails { PdfError } {
+    for bi in 0..spaces.len() {
+        spaces[bi].sort_by { left, right => std.slice.cmp(left.low, right.low) }
+        let blen = spaces[bi].len()
+        if blen >= 2 {
+            for i in 0..(blen - 1) {
+                if std.slice.cmp(spaces[bi][i + 1].low, spaces[bi][i].high) != .Greater {
+                    fail PdfError.UnresolvedContent
+                }
+            }
+        }
+    }
+    for short_width in 1..4 {
+        for long_width in (short_width + 1)..=4 {
+            if cmap_prefix_ranges_overlap(spaces[short_width - 1], spaces[long_width - 1], short_width) {
+                fail PdfError.UnresolvedContent
+            }
+        }
+    }
+}
+
+/// `max_output_scalars.saturating_mul(4)`.
+priv fn cmap_saturating_mul4(x: u64) -> u64 {
+    if x > std.u64.MAX / 4 {
+        std.u64.MAX
+    } else {
+        x * 4
+    }
+}
+
+/// UTF-16BE decode replicating `char::decode_utf16` item counting exactly:
+/// each item — valid scalar, combined pair, or lone surrogate — is one scalar.
+/// Lone surrogates invalidate the mapping but the text budget is still charged.
+priv fn cmap_decode_utf16(bytes: [u8], scalar_limit: u64) -> CMapDecodedDestination fails { PdfError } {
+    if bytes.len() == 0 || bytes.len() % 2 != 0 {
+        fail PdfError.UnresolvedContent
+    }
+    let nunits = bytes.len() / 2
+    let scalar_count: u64 = 0
+    let text = ""
+    let valid = true
+    let i: u64 = 0
+    while i < nunits {
+        let unit = bytes[2 * i].to_u32() * 256 + bytes[2 * i + 1].to_u32()
+        if scalar_count == std.u64.MAX {
+            fail PdfError.LimitCmapEntries
+        }
+        scalar_count += 1
+        if scalar_count > scalar_limit {
+            fail PdfError.LimitCmapEntries
+        }
+        if unit >= 55296 && unit <= 56319 {
+            if i + 1 < nunits {
+                let next = bytes[2 * (i + 1)].to_u32() * 256 + bytes[2 * (i + 1) + 1].to_u32()
+                if next >= 56320 && next <= 57343 {
+                    let combined = 65536 + (unit - 55296) * 1024 + (next - 56320)
+                    std.text.push_scalar(mut text, combined)
+                    i += 2
+                } else {
+                    valid = false
+                    i += 1
+                }
+            } else {
+                valid = false
+                i += 1
+            }
+        } else if unit >= 56320 && unit <= 57343 {
+            valid = false
+            i += 1
+        } else {
+            std.text.push_scalar(mut text, unit)
+            i += 1
+        }
+    }
+    if valid {
+        CMapDecodedDestination { mapping: UnicodeMapping.Mapped(move text), output_scalars: scalar_count }
+    } else {
+        CMapDecodedDestination { mapping: UnicodeMapping.Unmapped, output_scalars: scalar_count }
+    }
+}
+
+priv struct CMapParser {
+    lexer: CMapLexer,
+    limits: CMapLimits,
+    source_width: Option<u64>,
+    cmap: ToUnicodeCMap,
+    entries: u64,
+    output_scalars: u64,
+}
+
+/// Expects a hexadecimal source token of one to four bytes within the
+/// configured width budget.
+priv fn cmap_source_hex(mut p: CMapParser) -> Vec<u8> fails { PdfError } {
+    let tok = cmap_lexer_next(mut p.lexer)?
+    let raw = match tok {
+        .Some(CMapToken.Hex(raw)) => raw,
+        _ => fail PdfError.UnresolvedContent,
+    }
+    let byte_len = cmap_hex_byte_len(raw)?
+    if byte_len == 0 || byte_len > MAX_PDF_CODE_BYTES {
+        fail PdfError.UnresolvedContent
+    }
+    if byte_len > p.limits.max_code_bytes {
+        fail PdfError.LimitCmapEntries
+    }
+    cmap_decode_hex(raw, byte_len)?
+}
+
+priv fn cmap_parser_reconcile_source(p: CMapParser, move source: Vec<u8>) -> Vec<u8> fails { PdfError } {
+    match p.source_width {
+        .Some(width) => cmap_reconcile_source(move source, width)?,
+        .None => source,
+    }
+}
+
+priv fn cmap_destination_bytes(limits: CMapLimits, raw: [u8]) -> Vec<u8> fails { PdfError } {
+    let byte_len = cmap_hex_byte_len(raw)?
+    let max_bytes = cmap_saturating_mul4(limits.max_output_scalars)
+    if byte_len > max_bytes {
+        fail PdfError.LimitCmapEntries
+    }
+    cmap_decode_hex(raw, byte_len)?
+}
+
+priv fn cmap_decode_destination(p: CMapParser, bytes: [u8]) -> CMapDecodedDestination fails { PdfError } {
+    let remaining = if p.limits.max_output_scalars >= p.output_scalars {
+        p.limits.max_output_scalars - p.output_scalars
+    } else {
+        0
+    }
+    cmap_decode_utf16(bytes, remaining)?
+}
+
+priv fn cmap_destination(mut p: CMapParser) -> CMapDecodedDestination fails { PdfError } {
+    let tok = cmap_lexer_next(mut p.lexer)?
+    let raw = match tok {
+        .Some(CMapToken.Hex(raw)) => raw,
+        _ => fail PdfError.UnresolvedContent,
+    }
+    let bytes = cmap_destination_bytes(p.limits, raw)?
+    cmap_decode_destination(p, bytes)?
+}
+
+priv fn cmap_insert_mapping(mut p: CMapParser, move source: Vec<u8>, move dest: CMapDecodedDestination) fails { PdfError } {
+    if p.output_scalars > std.u64.MAX - dest.output_scalars {
+        fail PdfError.LimitCmapEntries
+    }
+    let next = p.output_scalars + dest.output_scalars
+    if next > p.limits.max_output_scalars {
+        fail PdfError.LimitCmapEntries
+    }
+    if p.cmap.mappings.contains(source) {
+        fail PdfError.UnresolvedContent
+    }
+    p.output_scalars = next
+    p.cmap.mappings.insert(move source, move dest.mapping)
+}
+
+priv fn cmap_reserve_entries(mut p: CMapParser, additional: u64) fails { PdfError } {
+    if p.entries > std.u64.MAX - additional {
+        fail PdfError.LimitCmapEntries
+    }
+    let next = p.entries + additional
+    if next > p.limits.max_entries {
+        fail PdfError.LimitCmapEntries
+    }
+    p.entries = next
+}
+
+priv fn cmap_expect_word(mut p: CMapParser, expected: str) fails { PdfError } {
+    let tok = cmap_lexer_next(mut p.lexer)?
+    let ok = match tok {
+        .Some(CMapToken.Word(word)) => cmap_word_eq(word, expected),
+        _ => false,
+    }
+    if !ok {
+        fail PdfError.UnresolvedContent
+    }
+}
+
+priv fn cmap_parse_codespaces(mut p: CMapParser, count: u64) fails { PdfError } {
+    cmap_reserve_entries(mut p, count)?
+    for _i in 0..count {
+        let low = cmap_source_hex(mut p)?
+        let high = cmap_source_hex(mut p)?
+        let reconciled = match p.source_width {
+            .Some(width) => cmap_reconcile_codespace(move low, move high, width)?,
+            .None => {
+                if low.len() == high.len() && std.slice.cmp(low, high) != .Greater {
+                    Option.Some(CMapCodeSpace { low: move low, high: move high })
+                } else {
+                    fail PdfError.UnresolvedContent
+                }
+            },
+        }
+        if reconciled is .Some(candidate) {
+            let index = candidate.low.len() - 1
+            p.cmap.codespaces[index].push(move candidate)
+        }
+    }
+    cmap_expect_word(mut p, "endcodespacerange")?
+}
+
+priv fn cmap_parse_bfchars(mut p: CMapParser, count: u64) fails { PdfError } {
+    cmap_reserve_entries(mut p, count)?
+    for _i in 0..count {
+        let raw_source = cmap_source_hex(mut p)?
+        let source = cmap_parser_reconcile_source(p, move raw_source)?
+        let dest = cmap_destination(mut p)?
+        cmap_insert_mapping(mut p, move source, move dest)?
+    }
+    cmap_expect_word(mut p, "endbfchar")?
+}
+
+priv fn cmap_parse_sequential_range(mut p: CMapParser, mut source: Vec<u8>, count: u64, raw: [u8]) fails { PdfError } {
+    let dest_bytes = cmap_destination_bytes(p.limits, raw)?
+    for index in 0..count {
+        let dest = cmap_decode_destination(p, dest_bytes)?
+        cmap_insert_mapping(mut p, source.clone(), move dest)?
+        if index + 1 < count {
+            if !cmap_increment_be(mut source) {
+                fail PdfError.UnresolvedContent
+            }
+            if !cmap_increment_be(mut dest_bytes) {
+                fail PdfError.UnresolvedContent
+            }
+        }
+    }
+}
+
+priv fn cmap_parse_array_range(mut p: CMapParser, mut source: Vec<u8>, count: u64) fails { PdfError } {
+    for index in 0..count {
+        let dest = cmap_destination(mut p)?
+        cmap_insert_mapping(mut p, source.clone(), move dest)?
+        if index + 1 < count {
+            if !cmap_increment_be(mut source) {
+                fail PdfError.UnresolvedContent
+            }
+        }
+    }
+    let tok = cmap_lexer_next(mut p.lexer)?
+    match tok {
+        .Some(CMapToken.ArrayEnd) => (),
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+priv fn cmap_parse_bfranges(mut p: CMapParser, declarations: u64) fails { PdfError } {
+    for _i in 0..declarations {
+        let raw_low = cmap_source_hex(mut p)?
+        let raw_high = cmap_source_hex(mut p)?
+        let low: Vec<u8> = []
+        let high: Vec<u8> = []
+        match p.source_width {
+            .Some(width) => {
+                low = cmap_reconcile_source(move raw_low, width)?
+                high = cmap_reconcile_source(move raw_high, width)?
+            },
+            .None => {
+                if raw_low.len() != raw_high.len() {
+                    fail PdfError.UnresolvedContent
+                }
+                low = raw_low
+                high = raw_high
+            },
+        }
+        if std.slice.cmp(low, high) == .Greater {
+            fail PdfError.UnresolvedContent
+        }
+        let count = cmap_range_len(low, high)?
+        cmap_reserve_entries(mut p, count)?
+        let tok = cmap_lexer_next(mut p.lexer)?
+        match tok {
+            .Some(CMapToken.Hex(raw)) => cmap_parse_sequential_range(mut p, mut low, count, raw)?,
+            .Some(CMapToken.ArrayStart) => cmap_parse_array_range(mut p, mut low, count)?,
+            _ => fail PdfError.UnresolvedContent,
+        }
+    }
+    cmap_expect_word(mut p, "endbfrange")?
+}
+
+priv fn cmap_mapping_wrapper_state(wrapper: CMapWrapper) -> CMapWrapper fails { PdfError } {
+    match wrapper {
+        CMapWrapper.Bare => CMapWrapper.Abbreviated,
+        CMapWrapper.Abbreviated => CMapWrapper.Abbreviated,
+        CMapWrapper.CMap(o, i) => CMapWrapper.CMap(o, i),
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+priv fn cmap_required_count(count: Option<u64>) -> u64 fails { PdfError } {
+    match count {
+        .Some(value) => value,
+        .None => fail PdfError.UnresolvedContent,
+    }
+}
+
+priv fn cmap_parser_parse(move p0: CMapParser) -> ToUnicodeCMap fails { PdfError } {
+    let p = p0
+    let pending_count: Option<u64> = .None
+    let wrapper = CMapWrapper.Bare
+
+    loop {
+        let tok_opt = cmap_lexer_next(mut p.lexer)?
+        let .Some(tok) = tok_opt else { break }
+        match tok {
+            CMapToken.Word(word) => {
+                if cmap_word_eq(word, "begin") {
+                    match wrapper {
+                        CMapWrapper.Bare => {
+                            wrapper = CMapWrapper.Prolog(1)
+                        },
+                        CMapWrapper.Prolog(outer_depth) => {
+                            wrapper = CMapWrapper.Prolog(cmap_increment_depth(outer_depth)?)
+                        },
+                        CMapWrapper.CMap(outer_depth, inner_depth) => {
+                            wrapper = CMapWrapper.CMap(outer_depth, cmap_increment_depth(inner_depth)?)
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "begincmap") {
+                    match wrapper {
+                        CMapWrapper.Bare => {
+                            wrapper = CMapWrapper.CMap(0, 0)
+                        },
+                        CMapWrapper.Prolog(outer_depth) => {
+                            wrapper = CMapWrapper.CMap(outer_depth, 0)
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "endcmap") {
+                    match wrapper {
+                        CMapWrapper.CMap(outer_depth, inner_depth) => {
+                            if inner_depth != 0 {
+                                fail PdfError.UnresolvedContent
+                            }
+                            wrapper = CMapWrapper.Epilog(outer_depth)
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "end") {
+                    match wrapper {
+                        CMapWrapper.CMap(outer_depth, inner_depth) => {
+                            if inner_depth > 0 {
+                                wrapper = CMapWrapper.CMap(outer_depth, inner_depth - 1)
+                            } else {
+                                fail PdfError.UnresolvedContent
+                            }
+                        },
+                        CMapWrapper.Epilog(outer_depth) => {
+                            if outer_depth > 0 {
+                                wrapper = CMapWrapper.Epilog(outer_depth - 1)
+                            } else {
+                                fail PdfError.UnresolvedContent
+                            }
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "begincodespacerange") {
+                    wrapper = cmap_mapping_wrapper_state(wrapper)?
+                    let count = cmap_required_count(pending_count)?
+                    cmap_parse_codespaces(mut p, count)?
+                    pending_count = .None
+                } else if cmap_word_eq(word, "beginbfchar") {
+                    wrapper = cmap_mapping_wrapper_state(wrapper)?
+                    let count = cmap_required_count(pending_count)?
+                    cmap_parse_bfchars(mut p, count)?
+                    pending_count = .None
+                } else if cmap_word_eq(word, "beginbfrange") {
+                    wrapper = cmap_mapping_wrapper_state(wrapper)?
+                    let count = cmap_required_count(pending_count)?
+                    cmap_parse_bfranges(mut p, count)?
+                    pending_count = .None
+                } else if cmap_word_eq(word, "usecmap") || cmap_word_eq(word, "begincidchar") || cmap_word_eq(word, "begincidrange") {
+                    fail PdfError.UnsupportedContent
+                } else if cmap_starts_with_end(word) {
+                    fail PdfError.UnresolvedContent
+                } else {
+                    pending_count = cmap_parse_decimal(word)
+                }
+            },
+            _ => {
+                pending_count = .None
+            },
+        }
+    }
+
+    let closed = match wrapper {
+        CMapWrapper.Abbreviated => true,
+        CMapWrapper.Epilog(outer_depth) => outer_depth == 0,
+        _ => false,
+    }
+    if !closed {
+        fail pdf_error_message(1, "CMap wrapper has an unclosed scope")
+    }
+
+    let any_codespaces = false
+    for bucket in p.cmap.codespaces {
+        if bucket.len() > 0 {
+            any_codespaces = true
+        }
+    }
+    if !any_codespaces {
+        fail PdfError.UnresolvedContent
+    }
+    cmap_validate_codespaces(mut p.cmap.codespaces)?
+    for key in p.cmap.mappings.keys_view() {
+        if !cmap_contains_code(p.cmap, key) {
+            fail PdfError.UnresolvedContent
+        }
+    }
+
+    p.cmap.total_entries = p.entries
+    move p.cmap
+}
+
+priv fn cmap_parse_with_width(input: [u8], limits: CMapLimits, source_width: Option<u64>) -> ToUnicodeCMap fails { PdfError } {
+    let p = CMapParser {
+        lexer: CMapLexer { input, cursor: 0 },
+        limits,
+        source_width,
+        cmap: ToUnicodeCMap {
+            codespaces: [[], [], [], []],
+            mappings: Map.new<Vec<u8>, UnicodeMapping>(),
+            total_entries: 0,
+        },
+        entries: 0,
+        output_scalars: 0,
+    }
+    cmap_parser_parse(move p)?
+}
+
+pub fn parse_to_unicode(input: [u8], limits: CMapLimits) -> ToUnicodeCMap fails { PdfError } {
+    cmap_parse_with_width(input, limits, .None)?
+}
+
+pub fn parse_to_unicode_for_width(input: [u8], limits: CMapLimits, source_width: u64) -> ToUnicodeCMap fails { PdfError } {
+    if source_width == 0 || source_width > MAX_PDF_CODE_BYTES {
+        fail PdfError.UnresolvedContent
+    }
+    if source_width > limits.max_code_bytes {
+        fail PdfError.LimitCmapEntries
+    }
+    cmap_parse_with_width(input, limits, .Some(source_width))?
+}
+
+pub fn ToUnicodeCMap.uses_only_widths(c: ToUnicodeCMap, widths: [u64]) -> bool {
+    for index in 0..c.codespaces.len() {
+        if c.codespaces[index].len() > 0 {
+            let wanted = index + 1
+            let found = false
+            for width in widths {
+                if width == wanted {
+                    found = true
+                }
+            }
+            if !found {
+                return false
+            }
+        }
+    }
+    true
+}
+
+pub fn ToUnicodeCMap.entry_count(c: ToUnicodeCMap) -> u64 {
+    c.total_entries
+}
+
+pub fn ToUnicodeCMap.exact_mapping_entry(c: ToUnicodeCMap, source: [u8]) -> Option<UnicodeMapping> {
+    let index = c.mappings.index_of_slice_opt(source)
+    if index is .Some(i) {
+        .Some(c.mappings.values_view()[i].clone())
+    } else {
+        .None
+    }
+}
+
+pub fn ToUnicodeCMap.contains_code(c: ToUnicodeCMap, code: [u8]) -> bool {
+    cmap_contains_code(c, code)
+}
+
+priv fn cmap_contains_code(c: ToUnicodeCMap, code: [u8]) -> bool {
+    if code.len() == 0 {
+        return false
+    }
+    let index = code.len() - 1
+    if index >= c.codespaces.len() {
+        return false
+    }
+    cmap_interval_contains(c.codespaces[index], code)
+}
+
+priv fn cmap_is_truncated_prefix(c: ToUnicodeCMap, code: [u8]) -> bool {
+    for index in code.len()..c.codespaces.len() {
+        if cmap_interval_contains_prefix(c.codespaces[index], code) {
+            return true
+        }
+    }
+    false
+}
+
+/// Test-only decode mirror of the Rust `#[cfg(test)]` decoder: longest-match
+/// source lookup with mapped-text byte budgeting.
+priv fn cmap_decode(c: ToUnicodeCMap, input: [u8], max_mapped_text_bytes: u64) -> Vec<DecodedCode> fails { PdfError } ensures { r => r.len() <= input.len() } {
+    let decoded = Vec.new<DecodedCode>()
+    let cursor: u64 = 0
+    let mapped_text_bytes: u64 = 0
+
+    while cursor < input.len() {
+        let remaining_len = input.len() - cursor
+        let max_width = std.num.min(remaining_len, MAX_PDF_CODE_BYTES)
+        let width = max_width
+        let found = false
+        while width >= 1 && !found {
+            if cmap_contains_code(c, input[cursor..cursor + width]) {
+                found = true
+            } else {
+                width -= 1
+            }
+        }
+        if !found {
+            if cmap_is_truncated_prefix(c, input[cursor..input.len()]) {
+                fail PdfError.UnresolvedContent
+            }
+            fail PdfError.UnresolvedContent
+        }
+
+        let source = input[cursor..cursor + width].to_vec()
+        let entry = c.exact_mapping_entry(source)
+        let mapping = match entry {
+            .Some(UnicodeMapping.Mapped(text)) => {
+                if mapped_text_bytes > std.u64.MAX - text.len() {
+                    fail PdfError.LimitDecodedUnicodeTextBytes { limit: max_mapped_text_bytes }
+                }
+                mapped_text_bytes += text.len()
+                if mapped_text_bytes > max_mapped_text_bytes {
+                    fail PdfError.LimitDecodedUnicodeTextBytes { limit: max_mapped_text_bytes }
+                }
+                UnicodeMapping.Mapped(move text)
+            },
+            .Some(UnicodeMapping.Unmapped) => UnicodeMapping.Unmapped,
+            .None => UnicodeMapping.Unmapped,
+        }
+        decoded.push(DecodedCode { source: move source, mapping: move mapping })
+        cursor += width
+    }
+
+    decoded
+}
+
+/// Standalone hexadecimal source read for the identity-CID wrapper.
+priv fn cmap_lex_source_hex(mut lx: CMapLexer, limits: CMapLimits) -> Vec<u8> fails { PdfError } {
+    let tok = cmap_lexer_next(mut lx)?
+    let raw = match tok {
+        .Some(CMapToken.Hex(raw)) => raw,
+        _ => fail PdfError.UnresolvedContent,
+    }
+    let byte_len = cmap_hex_byte_len(raw)?
+    if byte_len == 0 || byte_len > MAX_PDF_CODE_BYTES {
+        fail PdfError.UnresolvedContent
+    }
+    if byte_len > limits.max_code_bytes {
+        fail PdfError.LimitCmapEntries
+    }
+    cmap_decode_hex(raw, byte_len)?
+}
+
+priv fn cmap_expect_lexer_word(mut lx: CMapLexer, expected: str) fails { PdfError } {
+    let tok = cmap_lexer_next(mut lx)?
+    let ok = match tok {
+        .Some(CMapToken.Word(word)) => cmap_word_eq(word, expected),
+        _ => false,
+    }
+    if !ok {
+        fail PdfError.UnresolvedContent
+    }
+}
+
+/// Parses a custom Type0 identity encoding: one full-domain identity
+/// codespace, one matching identity CID range, optional WMode.
+pub fn parse_identity_cid_encoding(input: [u8], limits: CMapLimits) -> IdentityCidEncoding fails { PdfError } {
+    let lx = CMapLexer { input, cursor: 0 }
+    let pending_count: Option<u64> = .None
+    let wrapper = CMapWrapper.Bare
+    let codespace: Option<(Vec<u8>, Vec<u8>)> = .None
+    let cid_range: Option<(Vec<u8>, Vec<u8>, u64)> = .None
+    let vertical: Option<bool> = .None
+
+    loop {
+        let tok_opt = cmap_lexer_next(mut lx)?
+        let .Some(tok) = tok_opt else { break }
+        match tok {
+            CMapToken.Word(word) => {
+                if cmap_word_eq(word, "begin") {
+                    match wrapper {
+                        CMapWrapper.Bare => {
+                            wrapper = CMapWrapper.Prolog(1)
+                        },
+                        CMapWrapper.Prolog(outer_depth) => {
+                            wrapper = CMapWrapper.Prolog(cmap_increment_depth(outer_depth)?)
+                        },
+                        CMapWrapper.CMap(outer_depth, inner_depth) => {
+                            wrapper = CMapWrapper.CMap(outer_depth, cmap_increment_depth(inner_depth)?)
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "begincmap") {
+                    match wrapper {
+                        CMapWrapper.Bare => {
+                            wrapper = CMapWrapper.CMap(0, 0)
+                        },
+                        CMapWrapper.Prolog(outer_depth) => {
+                            wrapper = CMapWrapper.CMap(outer_depth, 0)
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "endcmap") {
+                    match wrapper {
+                        CMapWrapper.CMap(outer_depth, inner_depth) => {
+                            if inner_depth != 0 {
+                                fail PdfError.UnresolvedContent
+                            }
+                            wrapper = CMapWrapper.Epilog(outer_depth)
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "end") {
+                    match wrapper {
+                        CMapWrapper.CMap(outer_depth, inner_depth) => {
+                            if inner_depth > 0 {
+                                wrapper = CMapWrapper.CMap(outer_depth, inner_depth - 1)
+                            } else {
+                                fail PdfError.UnresolvedContent
+                            }
+                        },
+                        CMapWrapper.Epilog(outer_depth) => {
+                            if outer_depth > 0 {
+                                wrapper = CMapWrapper.Epilog(outer_depth - 1)
+                            } else {
+                                fail PdfError.UnresolvedContent
+                            }
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    pending_count = .None
+                } else if cmap_word_eq(word, "/WMode") {
+                    if vertical.is_some() {
+                        fail PdfError.UnresolvedContent
+                    }
+                    let mode_tok = cmap_lexer_next(mut lx)?
+                    let mode = match mode_tok {
+                        .Some(CMapToken.Word(w)) => {
+                            if cmap_word_eq(w, "0") {
+                                false
+                            } else if cmap_word_eq(w, "1") {
+                                true
+                            } else {
+                                fail PdfError.UnresolvedContent
+                            }
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    let def_tok = cmap_lexer_next(mut lx)?
+                    let is_def = match def_tok {
+                        .Some(CMapToken.Word(w)) => cmap_word_eq(w, "def"),
+                        _ => false,
+                    }
+                    if !is_def {
+                        fail PdfError.UnresolvedContent
+                    }
+                    vertical = .Some(mode)
+                    pending_count = .None
+                } else if cmap_word_eq(word, "begincodespacerange") {
+                    wrapper = cmap_mapping_wrapper_state(wrapper)?
+                    let count = cmap_required_count(pending_count)?
+                    if count != 1 || codespace.is_some() {
+                        fail PdfError.UnsupportedContent
+                    }
+                    let low = cmap_lex_source_hex(mut lx, limits)?
+                    let high = cmap_lex_source_hex(mut lx, limits)?
+                    cmap_expect_lexer_word(mut lx, "endcodespacerange")?
+                    codespace = .Some((low, high))
+                    pending_count = .None
+                } else if cmap_word_eq(word, "begincidrange") {
+                    wrapper = cmap_mapping_wrapper_state(wrapper)?
+                    let count = cmap_required_count(pending_count)?
+                    if count != 1 || cid_range.is_some() {
+                        fail PdfError.UnsupportedContent
+                    }
+                    let low = cmap_lex_source_hex(mut lx, limits)?
+                    let high = cmap_lex_source_hex(mut lx, limits)?
+                    let dest_tok = cmap_lexer_next(mut lx)?
+                    let destination = match dest_tok {
+                        .Some(CMapToken.Word(w)) => {
+                            match cmap_parse_decimal(w) {
+                                .Some(value) => {
+                                    if value <= 65535 {
+                                        value
+                                    } else {
+                                        fail PdfError.UnresolvedContent
+                                    }
+                                },
+                                .None => fail PdfError.UnresolvedContent,
+                            }
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                    cmap_expect_lexer_word(mut lx, "endcidrange")?
+                    cid_range = .Some((low, high, destination))
+                    pending_count = .None
+                } else if cmap_word_eq(word, "usecmap") || cmap_word_eq(word, "begincidchar") || cmap_word_eq(word, "beginnotdefchar") || cmap_word_eq(word, "beginnotdefrange") {
+                    fail PdfError.UnsupportedContent
+                } else if cmap_word_eq(word, "beginbfchar") || cmap_word_eq(word, "beginbfrange") {
+                    fail PdfError.UnresolvedContent
+                } else if cmap_starts_with_end(word) {
+                    fail PdfError.UnresolvedContent
+                } else {
+                    pending_count = cmap_parse_decimal(word)
+                }
+            },
+            _ => {
+                pending_count = .None
+            },
+        }
+    }
+
+    let closed = match wrapper {
+        CMapWrapper.Abbreviated => true,
+        CMapWrapper.Epilog(outer_depth) => outer_depth == 0,
+        _ => false,
+    }
+    if !closed {
+        fail pdf_error_message(1, "CMap wrapper has an unclosed scope")
+    }
+    let .Some(space_pair) = codespace else {
+        fail PdfError.UnresolvedContent
+    }
+    let .Some(range_triple) = cid_range else {
+        fail PdfError.UnresolvedContent
+    }
+    let space_low = space_pair.0
+    let space_high = space_pair.1
+    if !std.slice.eq(space_low, range_triple.0) || !std.slice.eq(space_high, range_triple.1) {
+        fail PdfError.UnsupportedContent
+    }
+    let source_width = space_low.len()
+    let width_ok = source_width == 1 || source_width == 2
+    let low_all_zero = true
+    for byte in space_low {
+        if byte != 0 {
+            low_all_zero = false
+        }
+    }
+    let high_all_max = true
+    for byte in space_high {
+        if byte != 255 {
+            high_all_max = false
+        }
+    }
+    if !width_ok || space_high.len() != source_width || !low_all_zero || !high_all_max || range_triple.2 != 0 {
+        fail PdfError.UnsupportedContent
+    }
+    let mapped_entries = cmap_range_len(space_low, space_high)?
+    if mapped_entries == std.u64.MAX {
+        fail PdfError.LimitCmapEntries
+    }
+    let entries = mapped_entries + 1
+    if entries > limits.max_entries {
+        fail PdfError.LimitCmapEntries
+    }
+    IdentityCidEncoding {
+        source_width,
+        vertical: vertical ?? false,
+        entries,
+    }
+}
+
+// Test fixtures mirroring the Rust tests module.
+priv fn cmap_test_limits() -> CMapLimits {
+    CMapLimits { max_entries: 32, max_code_bytes: 4, max_output_scalars: 64 }
+}
+
+priv fn cmap_expect_mapped(code: DecodedCode, source: [u8], text: str) {
+    assert std.slice.eq(code.source, source)
+    match code.mapping {
+        UnicodeMapping.Mapped(t) => assert t == text,
+        _ => assert false,
+    }
+}
+
+priv fn cmap_expect_unmapped(code: DecodedCode, source: [u8]) {
+    assert std.slice.eq(code.source, source)
+    match code.mapping {
+        UnicodeMapping.Unmapped => (),
+        _ => assert false,
+    }
+}
+
+priv fn cmap_expect_unresolved(input: [u8]) {
+    let r = try parse_to_unicode(input, cmap_test_limits())
+    let ok = match r {
+        .Err(PdfError.UnresolvedContent) => true,
+        .Err(PdfError.Message { kind, .. }) => kind == 1,
+        _ => false,
+    }
+    assert ok
+}
+
+priv fn cmap_expect_unsupported(input: [u8]) {
+    let r = try parse_to_unicode(input, cmap_test_limits())
+    assert r is .Err(PdfError.UnsupportedContent)
+}
+
+priv fn cmap_expect_limit(input: [u8]) {
+    let r = try parse_to_unicode(input, cmap_test_limits())
+    assert r is .Err(PdfError.LimitCmapEntries)
+}
+
+test "parses char and both range forms" {
+    let input = std.bytes.of_str("2 begincodespacerange <00> <7F> <8100> <81FF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar 1 beginbfrange <42> <44> <0042> endbfrange 1 beginbfrange <8100> <8101> [<0066 0069> <0066 006C>] endbfrange")
+    let cmap = parse_to_unicode(input, cmap_test_limits())?
+    assert cmap.entry_count() == 8
+    let decoded = cmap_decode(cmap, [65, 66, 68, 129, 0, 69], std.u64.MAX)?
+    assert decoded.len() == 5
+    cmap_expect_mapped(decoded[0], [65], "A")
+    cmap_expect_mapped(decoded[1], [66], "B")
+    cmap_expect_mapped(decoded[2], [68], "D")
+    cmap_expect_mapped(decoded[3], [129, 0], "fi")
+    cmap_expect_unmapped(decoded[4], [69])
+}
+
+test "parses standard postscript wrapper" {
+    let input = std.bytes.of_str("/CIDInit /ProcSet findresource begin 12 dict begin begincmap 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end")
+    let cmap = parse_to_unicode(input, cmap_test_limits())?
+    let decoded = cmap_decode(cmap, [65], std.u64.MAX)?
+    assert decoded.len() == 1
+    cmap_expect_mapped(decoded[0], [65], "A")
+}
+
+test "parses cid system info dictionary inside cmap" {
+    let input = std.bytes.of_str("/CIDInit /ProcSet findresource begin 12 dict begin begincmap /CIDSystemInfo 3 dict dup begin /Registry (Adobe) def /Ordering (UCS) def /Supplement 0 def end def 1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar endcmap CMapName currentdict /CMap defineresource pop end end")
+    let cmap = parse_to_unicode(input, cmap_test_limits())?
+    let decoded = cmap_decode(cmap, [65], std.u64.MAX)?
+    assert decoded.len() == 1
+    cmap_expect_mapped(decoded[0], [65], "A")
+}
+
+test "rejects stray or unbalanced wrapper terminators" {
+    let valid = "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar"
+    for suffix in ["endcmap", "end", "endcodespacerange", "endbfchar", "endbfrange"] {
+        let input = std.text.concat(std.text.concat(valid, " "), suffix)
+        cmap_expect_unresolved(std.bytes.of_str(input))
+    }
+    for suffix in ["/Parent usecmap", "0 begincidchar", "0 begincidrange"] {
+        let input = std.text.concat(std.text.concat(valid, " "), suffix)
+        cmap_expect_unsupported(std.bytes.of_str(input))
+    }
+    let unclosed_wrapper = std.text.concat(std.text.concat("begin begincmap ", valid), " endcmap")
+    cmap_expect_unresolved(std.bytes.of_str(unclosed_wrapper))
+    let unclosed_inner = std.text.concat(std.text.concat("begincmap 3 dict begin ", valid), " endcmap")
+    cmap_expect_unresolved(std.bytes.of_str(unclosed_inner))
+    let mapping_in_prolog = std.text.concat(std.text.concat("begin ", valid), " begincmap endcmap end")
+    cmap_expect_unresolved(std.bytes.of_str(mapping_in_prolog))
+    let mapping_before_wrapper = std.text.concat(valid, " begincmap endcmap")
+    cmap_expect_unresolved(std.bytes.of_str(mapping_before_wrapper))
+    let r = try parse_to_unicode(std.bytes.of_str(valid), cmap_test_limits())
+    assert r is .Ok(_)
+    let mapping_after_endcmap = std.text.concat(std.text.concat("begincmap ", valid), " endcmap 0 beginbfchar endbfchar")
+    cmap_expect_unresolved(std.bytes.of_str(mapping_after_endcmap))
+}
+
+test "decodes japanese and surrogate pair destinations" {
+    let input = std.bytes.of_str("1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <1234> <65E5> <1235> <D83DDE00> endbfchar")
+    let cmap = parse_to_unicode(input, cmap_test_limits())?
+    let decoded = cmap_decode(cmap, [18, 52, 18, 53], std.u64.MAX)?
+    assert decoded.len() == 2
+    cmap_expect_mapped(decoded[0], [18, 52], "日")
+    let grinning = ""
+    std.text.push_scalar(mut grinning, 128512)
+    cmap_expect_mapped(decoded[1], [18, 53], grinning)
+}
+
+test "preserves tesseract full bmp surrogates as unmapped" {
+    let input = std.bytes.of_str("1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfrange <0000> <FFFF> <0000> endbfrange")
+    let limits = CMapLimits { max_entries: 65537, max_code_bytes: 4, max_output_scalars: 65536 }
+    let cmap = parse_to_unicode_for_width(input, limits, 2)?
+    assert cmap.entry_count() == 65537
+    let decoded = cmap_decode(cmap, [0, 65, 216, 0, 220, 0, 224, 0], std.u64.MAX)?
+    assert decoded.len() == 4
+    cmap_expect_mapped(decoded[0], [0, 65], "A")
+    cmap_expect_unmapped(decoded[1], [216, 0])
+    cmap_expect_unmapped(decoded[2], [220, 0])
+    let private_use = ""
+    std.text.push_scalar(mut private_use, 57344)
+    cmap_expect_mapped(decoded[3], [224, 0], private_use)
+
+    let entries_constrained = CMapLimits { max_entries: 65536, max_code_bytes: 4, max_output_scalars: 65536 }
+    let r1 = try parse_to_unicode_for_width(input, entries_constrained, 2)
+    assert r1 is .Err(PdfError.LimitCmapEntries)
+    let scalars_constrained = CMapLimits { max_entries: 65537, max_code_bytes: 4, max_output_scalars: 65535 }
+    let r2 = try parse_to_unicode_for_width(input, scalars_constrained, 2)
+    assert r2 is .Err(PdfError.LimitCmapEntries)
+}
+
+test "reconciles zero extended sources to decoder width" {
+    let simple_input = std.bytes.of_str("1 begincodespacerange <0000> <FFFF> endcodespacerange 1 beginbfchar <20> <0020> endbfchar")
+    let simple = parse_to_unicode_for_width(simple_input, cmap_test_limits(), 1)?
+    let simple_decoded = cmap_decode(simple, [32], std.u64.MAX)?
+    assert simple_decoded.len() == 1
+    cmap_expect_mapped(simple_decoded[0], [32], " ")
+
+    let range_input = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <ae> <00ff> <00AE> endbfrange")
+    let range_limits = CMapLimits { max_entries: 128, max_code_bytes: 4, max_output_scalars: 128 }
+    let range = parse_to_unicode_for_width(range_input, range_limits, 1)?
+    let range_decoded = cmap_decode(range, [174, 255], std.u64.MAX)?
+    assert range_decoded.len() == 2
+    let registered = ""
+    std.text.push_scalar(mut registered, 174)
+    let yuml = ""
+    std.text.push_scalar(mut yuml, 255)
+    cmap_expect_mapped(range_decoded[0], [174], registered)
+    cmap_expect_mapped(range_decoded[1], [255], yuml)
+}
+
+test "parses bounded full domain identity cid encodings" {
+    let limits = CMapLimits { max_entries: 300, max_code_bytes: 4, max_output_scalars: 64 }
+    let input = std.bytes.of_str("begincmap /WMode 1 def 1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange endcmap")
+    let encoding = parse_identity_cid_encoding(input, limits)?
+    assert encoding.source_width == 1
+    assert encoding.vertical
+    assert encoding.entries == 257
+
+    let nonzero_dest = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 1 endcidrange")
+    let r1 = try parse_identity_cid_encoding(nonzero_dest, limits)
+    assert r1 is .Err(PdfError.UnsupportedContent)
+
+    let double_wmode = std.bytes.of_str("/WMode 0 def /WMode 1 def 1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange")
+    let r2 = try parse_identity_cid_encoding(double_wmode, limits)
+    assert r2 is .Err(PdfError.UnresolvedContent)
+
+    let notdef = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange 1 beginnotdefrange <00> <00> 0 endnotdefrange")
+    let r3 = try parse_identity_cid_encoding(notdef, limits)
+    assert r3 is .Err(PdfError.UnsupportedContent)
+
+    let tight_limits = CMapLimits { max_entries: 256, max_code_bytes: 4, max_output_scalars: 64 }
+    let full = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 begincidrange <00> <FF> 0 endcidrange")
+    let r4 = try parse_identity_cid_encoding(full, tight_limits)
+    assert r4 is .Err(PdfError.LimitCmapEntries)
+}
+
+test "ignores codespaces outside the decoder domain when a usable range remains" {
+    let input = std.bytes.of_str("2 begincodespacerange <00> <EF> <F000> <FFFF> endcodespacerange 1 beginbfchar <41> <0041> endbfchar")
+    let cmap = parse_to_unicode_for_width(input, cmap_test_limits(), 1)?
+    let decoded = cmap_decode(cmap, [65], std.u64.MAX)?
+    assert decoded.len() == 1
+    cmap_expect_mapped(decoded[0], [65], "A")
+}
+
+test "rejects unsafe or ambiguous width reconciliation" {
+    let non_zero_truncation = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <0120> <0020> endbfchar")
+    let r1 = try parse_to_unicode_for_width(non_zero_truncation, cmap_test_limits(), 1)
+    assert r1 is .Err(PdfError.UnresolvedContent)
+
+    let duplicate = std.bytes.of_str("1 begincodespacerange <0000> <FFFF> endcodespacerange 2 beginbfchar <20> <0020> <0020> <0041> endbfchar")
+    let r2 = try parse_to_unicode_for_width(duplicate, cmap_test_limits(), 1)
+    assert r2 is .Err(PdfError.UnresolvedContent)
+
+    let outside_decoder_domain = std.bytes.of_str("1 begincodespacerange <0100> <FFFF> endcodespacerange")
+    let r3 = try parse_to_unicode_for_width(outside_decoder_domain, cmap_test_limits(), 1)
+    assert r3 is .Err(PdfError.UnresolvedContent)
+
+    let outside_codespace = std.bytes.of_str("1 begincodespacerange <0020> <0030> endcodespacerange 1 beginbfchar <31> <0031> endbfchar")
+    let r4 = try parse_to_unicode_for_width(outside_codespace, cmap_test_limits(), 1)
+    assert r4 is .Err(PdfError.UnresolvedContent)
+}
+
+test "rejects ambiguous codespaces and truncated codes" {
+    let ambiguous = std.bytes.of_str("2 begincodespacerange <00> <7F> <0000> <7FFF> endcodespacerange")
+    cmap_expect_unresolved(ambiguous)
+
+    let input = std.bytes.of_str("1 begincodespacerange <8100> <81FF> endcodespacerange")
+    let cmap = parse_to_unicode(input, cmap_test_limits())?
+    let r = try cmap_decode(cmap, [129], std.u64.MAX)
+    assert r is .Err(PdfError.UnresolvedContent)
+}
+
+test "accepts adjacent codespaces and rejects overlap" {
+    let adjacent = std.bytes.of_str("2 begincodespacerange <00> <7F> <80> <FF> endcodespacerange")
+    let cmap = parse_to_unicode(adjacent, cmap_test_limits())?
+    assert cmap.entry_count() == 2
+
+    let overlap = std.bytes.of_str("2 begincodespacerange <00> <80> <80> <FF> endcodespacerange")
+    cmap_expect_unresolved(overlap)
+}
+
+priv fn cmap_push_upper_hex4(mut buf: std.bytes.Bytes, value: u64) {
+    for i in 0..4 {
+        let shift = (3 - i) * 4
+        let nibble = (value >> shift) & 15
+        if nibble < 10 {
+            buf.push_byte((48 + nibble).to_u8())
+        } else {
+            buf.push_byte((55 + nibble).to_u8())
+        }
+    }
+}
+
+test "indexes many codespaces without pairwise scanning" {
+    let entry_count: u64 = 16384
+    let buf = std.bytes.Bytes.new()
+    buf.push_str("16384 begincodespacerange ")
+    for code in 0..entry_count {
+        buf.push_byte(60)
+        cmap_push_upper_hex4(mut buf, code)
+        buf.push_byte(62)
+        buf.push_byte(32)
+        buf.push_byte(60)
+        cmap_push_upper_hex4(mut buf, code)
+        buf.push_byte(62)
+        buf.push_byte(32)
+    }
+    buf.push_str("endcodespacerange")
+    let input = std.bytes.Bytes.into_vec(move buf)
+
+    let limits = CMapLimits { max_entries: 16384, max_code_bytes: 4, max_output_scalars: 64 }
+    let cmap = parse_to_unicode(input, limits)?
+    assert cmap.entry_count() == 16384
+    let decoded = cmap_decode(cmap, [18, 52], std.u64.MAX)?
+    assert decoded.len() == 1
+    cmap_expect_unmapped(decoded[0], [18, 52])
+}
+
+test "preserves isolated surrogates and enforces limits" {
+    let surrogate_input = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <D800> endbfchar")
+    let invalid_utf16 = parse_to_unicode(surrogate_input, cmap_test_limits())?
+    match invalid_utf16.exact_mapping_entry([65]) {
+        .Some(UnicodeMapping.Unmapped) => (),
+        _ => assert false,
+    }
+    assert invalid_utf16.exact_mapping_entry([66]) is .None
+    let decoded = cmap_decode(invalid_utf16, [65, 66], std.u64.MAX)?
+    assert decoded.len() == 2
+    cmap_expect_unmapped(decoded[0], [65])
+    cmap_expect_unmapped(decoded[1], [66])
+
+    let prefix = "1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> "
+    for malformed in ["<>", "<0>", "<GG>"] {
+        let input = std.text.concat(std.text.concat(prefix, malformed), " endbfchar")
+        cmap_expect_unresolved(std.bytes.of_str(input))
+    }
+
+    let entry_input = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfrange <41> <43> <0041> endbfrange")
+    let entry_limits = CMapLimits { max_entries: 3, max_code_bytes: 4, max_output_scalars: 64 }
+    let re = try parse_to_unicode(entry_input, entry_limits)
+    assert re is .Err(PdfError.LimitCmapEntries)
+
+    let output_input = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <00660069> endbfchar")
+    let output_limits = CMapLimits { max_entries: 32, max_code_bytes: 4, max_output_scalars: 1 }
+    let ro = try parse_to_unicode(output_input, output_limits)
+    assert ro is .Err(PdfError.LimitCmapEntries)
+
+    let repeated_input = std.bytes.of_str("1 begincodespacerange <00> <FF> endcodespacerange 1 beginbfchar <41> <00610062006300640065006600670068> endbfchar")
+    let repeated_mapping = parse_to_unicode(repeated_input, cmap_test_limits())?
+    let rr = try cmap_decode(repeated_mapping, [65, 65, 65, 65], 31)
+    assert rr is .Err(PdfError.LimitDecodedUnicodeTextBytes { .. })
+}

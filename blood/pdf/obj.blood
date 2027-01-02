@@ -1,0 +1,1857 @@
+/// PDF object lexer and cross-reference parsing: a faithful port of the
+/// lopdf 0.45 grammar (`parser/mod.rs`, `parser_aux.rs`, `xref.rs`).
+///
+/// Byte-exactness notes that must never regress:
+/// - real numbers in objects are parsed as IEEE-754 single precision and then
+///   widened to f64 (lopdf `real` parses `f32`).
+/// - literal strings keep their exact bytes: escapes, octal wrap-around,
+///   line continuations, nested parentheses, and verbatim EOL sequences.
+/// - names end at the first non-regular byte; `#` starts a two-hex-digit
+///   escape or terminates the name when not followed by two hex digits.
+/// - dictionaries keep last-wins duplicate keys and byte-sorted order
+///   (lopdf `Dictionary::set` into a `BTreeMap` conversion).
+namespace pdfdelta
+
+/// One parsed PDF object. Streams carry their decoded-position metadata the
+/// same way lopdf does: `stream_start` is `std.u64.MAX` when the content was
+/// captured inline, otherwise the byte offset where the payload begins and
+/// must be re-read once `/Length` becomes resolvable.
+pub struct PdfStream {
+    pub dict: PdfDictPairs,
+    pub content: Vec<u8>,
+    pub start: u64,
+}
+
+pub enum PdfObj {
+    Null,
+    Boolean(bool),
+    Integer(i64),
+    Real(f64),
+    Name(Vec<u8>),
+    String(Vec<u8>),
+    Array(Vec<PdfObj>),
+    Dictionary(PdfDictPairs),
+    Stream(Box<PdfStream>),
+    Reference(u32, u16),
+}
+
+pub fn pdf_stream_obj(move dict: PdfDictPairs, move content: Vec<u8>, start: u64) -> PdfObj {
+    PdfObj.Stream(Box.new(PdfStream { dict, content, start }))
+}
+
+/// Dictionary entries sorted by key bytes; duplicate keys overwrite.
+pub struct PdfDictPairs {
+    pairs: Vec<(Vec<u8>, PdfObj)>,
+}
+
+pub fn dict_new() -> PdfDictPairs {
+    PdfDictPairs { pairs: [] }
+}
+
+fn key_cmp(a: [u8], b: [u8]) -> i64 {
+    let n = std.num.min(a.len(), b.len())
+    for i in 0..n {
+        if a[i] != b[i] {
+            return a[i].to_i64() - b[i].to_i64()
+        }
+    }
+    a.len().to_i64() - b.len().to_i64()
+}
+
+/// Sets `key` to `value`, overwriting any existing entry (lopdf `set`).
+pub fn dict_set(mut d: PdfDictPairs, move key: Vec<u8>, move value: PdfObj) {
+    let lo: u64 = 0
+    let hi: u64 = d.pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cmp = key_cmp(d.pairs[mid].0, key)
+        if cmp == 0 {
+            d.pairs[mid].1 = value
+            return
+        } else if cmp < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    let _i = d.pairs.insert(lo, (key, value)) ?? ()
+}
+
+/// Looks up `key` without resolving references.
+pub fn dict_get(d: PdfDictPairs, key: [u8]) -> Option<PdfObj> {
+    let lo: u64 = 0
+    let hi: u64 = d.pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cmp = key_cmp(d.pairs[mid].0, key)
+        if cmp == 0 {
+            return .Some(d.pairs[mid].1.clone())
+        } else if cmp < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn dict_has_key(d: PdfDictPairs, key: [u8]) -> bool {
+    dict_get(d, key).is_some()
+}
+
+/// `/Type` match used for `/ObjStm`, `/Page`, `/Pages`, `/XRef` detection.
+pub fn dict_type_is(d: PdfDictPairs, type_name: [u8]) -> bool {
+    match dict_get(d, [84, 121, 112, 101]) {
+        .Some(PdfObj.Name(n)) => std.slice.eq(n, type_name),
+        _ => false,
+    }
+}
+
+
+/// Builds a copyable diagnostic payload. Diagnostics longer than 255 bytes are
+/// truncated; extraction diagnostics in the Rust implementation are short.
+pub fn pdf_error_message(kind: u8, text: str) -> PdfError {
+    let source = std.bytes.of_str(text)
+    let len = std.num.min(source.len(), 255)
+    let bytes: [u8; 256] = [0u8; 256]
+    for i in 0..len {
+        bytes[i] = source[i]
+    }
+    PdfError.Message { kind: kind, len: len.to_u8(), bytes: bytes }
+}
+
+pub fn pdf_error_message_text(len: u8, bytes: [u8; 256]) -> str {
+    let raw: Vec<u8> = []
+    for i in 0..len.to_u64() {
+        raw.push(bytes[i])
+    }
+    std.text.from_utf8_lossy(raw)
+}
+
+/// Errors of the object/xref layer. Every malformed input fails loudly.
+@derive(Copy)
+pub enum PdfError {
+    InvalidHeader,
+    InvalidXref,
+    MissingXrefEntry,
+    InvalidTrailer,
+    InvalidOffset,
+    XrefStart,
+    XrefPrevStart,
+    XrefStreamStart,
+    Syntax,
+    IndirectObject,
+    StreamLength,
+    ObjectIdMismatch,
+    DepthLimit,
+    ReferenceCycle,
+    ObjectNotFound,
+    InvalidObjectStream,
+    NumericCast,
+    UnsupportedEncryption,
+    LimitInputBytes,
+    LimitObjects,
+    LimitDecodedObjectStreamBytes,
+    LimitReferenceDepth,
+    LimitNestingDepth,
+    LimitDecodedStreamBytes,
+    LimitPages,
+    LimitPageTreeNodes,
+    LimitPageTreeDepth,
+    InvalidConfiguration,
+    UnresolvedContent,
+    UnsupportedContent,
+    LimitContentNodes,
+    LimitContentOperators,
+    LimitGlyphs,
+    LimitDecodedSimpleFontGlyphs { limit: u64 },
+    LimitDecodedCompositeFontGlyphs { limit: u64 },
+    LimitDecodedUnicodeTextBytes { limit: u64 },
+    LimitFormDepth,
+    LimitStreamInvocations,
+    LimitTotalDecodedBytes,
+    LimitFonts,
+    LimitCmapEntries,
+    LimitCidWidthEntries,
+    LimitVectorLines,
+    FlateStageEmpty { stage: u64 },
+    FlateStageBadHeader { stage: u64 },
+    FlateStageTruncated { stage: u64 },
+    FlateStageMalformed { stage: u64 },
+    FlateStreamMalformed { object_number: u32, generation: u16, stage: u64, detail: u8 },
+    ResolveObjectNotFound { object_number: u32, generation: u16 },
+    ResolveObjectReferenceCycle { object_number: u32, generation: u16 },
+    BackendContextObjectNotFound { context: u8, object_number: u32, generation: u16 },
+    UnsupportedStreamDecode,
+    Message { kind: u8, len: u8, bytes: [u8; 256] },
+}
+
+pub const MAX_BRACKET_DEPTH: u64 = 100
+pub const MAX_NESTING_DEPTH: u64 = 100
+
+/// Byte cursor over the PDF buffer.
+@derive(Copy)
+pub struct Cursor {
+    data: [u8],
+    pos: u64,
+}
+
+pub fn cursor_at(data: [u8], pos: u64) -> Cursor {
+    Cursor { data, pos }
+}
+
+fn is_whitespace_byte(c: u8) -> bool {
+    c == 32 || c == 9 || c == 10 || c == 13 || c == 0 || c == 12
+}
+
+fn is_delimiter_byte(c: u8) -> bool {
+    c == 40 || c == 41 || c == 60 || c == 62 || c == 91 || c == 93 || c == 123 || c == 125
+        || c == 47 || c == 37
+}
+
+fn is_regular_byte(c: u8) -> bool {
+    !is_whitespace_byte(c) && !is_delimiter_byte(c)
+}
+
+
+fn scan_skip_literal_string(mut c: Cursor) {
+    let depth: u64 = 1
+    c.pos += 1
+    while c.pos < c.data.len() && depth > 0 {
+        let b = c.data[c.pos]
+        c.pos += 1
+        if b == 92 {
+            if c.pos < c.data.len() {
+                c.pos += 1
+            }
+        } else if b == 40 {
+            depth += 1
+        } else if b == 41 {
+            depth -= 1
+        }
+    }
+}
+
+fn scan_skip_hex_string(mut c: Cursor) {
+    c.pos += 1
+    while c.pos < c.data.len() {
+        let b = c.data[c.pos]
+        c.pos += 1
+        if b == 62 {
+            return
+        }
+    }
+}
+
+fn scan_skip_regular(mut c: Cursor) {
+    while c.pos < c.data.len() && is_regular_byte(c.data[c.pos]) {
+        c.pos += 1
+    }
+}
+
+fn scan_array_element_count(data: [u8], start: u64) -> u64 {
+    let c = cursor_at(data, start)
+    let count: u64 = 0
+    let nested: u64 = 0
+    while c.pos < c.data.len() {
+        skip_space(mut c)
+        if c.pos >= c.data.len() {
+            break
+        }
+        let b = c.data[c.pos]
+        if b == 93 {
+            if nested == 0 {
+                return count
+            }
+            nested -= 1
+            c.pos += 1
+            continue
+        }
+        if b == 62 && c.pos + 1 < c.data.len() && c.data[c.pos + 1] == 62 {
+            if nested > 0 {
+                nested -= 1
+            }
+            c.pos += 2
+            continue
+        }
+        let object_start = b == 40 || b == 60 || b == 91 || b == 47 || is_regular_byte(b)
+        if nested == 0 && object_start {
+            count += 1
+        }
+        if b == 40 {
+            scan_skip_literal_string(mut c)
+        } else if b == 60 {
+            if c.pos + 1 < c.data.len() && c.data[c.pos + 1] == 60 {
+                nested += 1
+                c.pos += 2
+            } else {
+                scan_skip_hex_string(mut c)
+            }
+        } else if b == 91 {
+            nested += 1
+            c.pos += 1
+        } else if b == 47 {
+            c.pos += 1
+            scan_skip_regular(mut c)
+        } else if is_regular_byte(b) {
+            scan_skip_regular(mut c)
+        } else {
+            c.pos += 1
+        }
+    }
+    count
+}
+
+fn peek(c: Cursor) -> Option<u8> {
+    if c.pos < c.data.len() {
+        .Some(c.data[c.pos])
+    } else {
+        .None
+    }
+}
+
+fn starts_with(c: Cursor, tag: [u8]) -> bool {
+    if c.pos + tag.len() > c.data.len() {
+        return false
+    }
+    for i in 0..tag.len() {
+        if c.data[c.pos + i] != tag[i] {
+            return false
+        }
+    }
+    true
+}
+
+/// Consumes one EOL marker: `\r\n`, `\n`, or `\r`.
+fn parse_eol(mut c: Cursor) -> bool {
+    match peek(c) {
+        .Some(13) => {
+            c.pos += 1
+            if peek(c) == .Some(10) {
+                c.pos += 1
+            }
+            true
+        },
+        .Some(10) => {
+            c.pos += 1
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Consumes one `%` comment including its terminating EOL; fails (and does
+/// not advance) when the comment never ends.
+fn parse_comment(mut c: Cursor) -> bool {
+    if peek(c) != .Some(37) {
+        return false
+    }
+    let start = c.pos
+    c.pos += 1
+    while c.pos < c.data.len() && c.data[c.pos] != 13 && c.data[c.pos] != 10 {
+        c.pos += 1
+    }
+    if !parse_eol(mut c) {
+        c.pos = start
+        return false
+    }
+    true
+}
+
+/// lopdf `white_space`: zero or more whitespace bytes.
+fn skip_white_space(mut c: Cursor) {
+    while c.pos < c.data.len() && is_whitespace_byte(c.data[c.pos]) {
+        c.pos += 1
+    }
+}
+
+/// lopdf `space`: interleaved whitespace runs and comments.
+pub fn skip_space(mut c: Cursor) {
+    loop {
+        let before = c.pos
+        skip_white_space(mut c)
+        if c.pos == before {
+            if !parse_comment(mut c) {
+                return
+            }
+        } else {
+            let _eaten = parse_comment(mut c)
+        }
+        if c.pos == before {
+            return
+        }
+    }
+}
+
+fn is_digit(c: u8) -> bool {
+    c >= 48 && c <= 57
+}
+
+fn digit_run(mut c: Cursor) -> u64 {
+    let start = c.pos
+    while c.pos < c.data.len() && is_digit(c.data[c.pos]) {
+        c.pos += 1
+    }
+    c.pos - start
+}
+
+/// Parses `[+-]?digits` as i64; overflow is a syntax error (FromStr parity).
+pub fn parse_integer(mut c: Cursor) -> Option<i64> {
+    let start = c.pos
+    if peek(c) == .Some(43) || peek(c) == .Some(45) {
+        c.pos += 1
+    }
+    if digit_run(mut c) == 0 {
+        c.pos = start
+        return .None
+    }
+    let text = c.data[start..c.pos]
+    let v = std.num.parse_i64_bytes(text) catch {
+        _ => {
+            c.pos = start
+            return .None
+        }
+    }
+    .Some(v)
+}
+
+/// Parses unsigned digits as u64; fails on overflow like `u64::from_str`.
+pub fn parse_u64_digits(mut c: Cursor) -> Option<u64> {
+    let start = c.pos
+    if digit_run(mut c) == 0 {
+        return .None
+    }
+    let text = c.data[start..c.pos]
+    try { .Some(std.num.parse_u64_bytes(text)?) } catch { _ => .None }
+}
+
+/// Parses a real as single precision, widened to f64 (lopdf parity).
+/// Grammar: `[+-]? (digit1 '.' digit0 | '.' digit1)`.
+pub fn parse_real(mut c: Cursor) -> Option<f64> {
+    let start = c.pos
+    if peek(c) == .Some(43) || peek(c) == .Some(45) {
+        c.pos += 1
+    }
+    let lead = digit_run(mut c)
+    if peek(c) != .Some(46) {
+        c.pos = start
+        return .None
+    }
+    c.pos += 1
+    let frac = digit_run(mut c)
+    if lead == 0 && frac == 0 {
+        c.pos = start
+        return .None
+    }
+    let text = c.data[start..c.pos]
+    let v = std.num.parse_f32_bytes(text) catch {
+        _ => {
+            c.pos = start
+            return .None
+        }
+    }
+    .Some(v.to_f64())
+}
+
+fn hex_value(c: u8) -> Option<u8> {
+    if c >= 48 && c <= 57 {
+        .Some(c - 48)
+    } else if c >= 65 && c <= 70 {
+        .Some(c - 55)
+    } else if c >= 97 && c <= 102 {
+        .Some(c - 87)
+    } else {
+        .None
+    }
+}
+
+/// Parses a name object: `/` plus regular bytes and `#xx` escapes.
+pub fn parse_name(mut c: Cursor) -> Option<Vec<u8>> {
+    if peek(c) != .Some(47) {
+        return .None
+    }
+    c.pos += 1
+    let out: Vec<u8> = []
+    loop {
+        let byte = peek(c) ?? break
+        if byte == 35 {
+            // '#xx' escape: exactly two hex digits, or the name ends.
+            if c.pos + 2 < c.data.len() {
+                let h = hex_value(c.data[c.pos + 1])
+                let l = hex_value(c.data[c.pos + 2])
+                match h {
+                    .Some(hv) => match l {
+                        .Some(lv) => {
+                            out.push(hv * 16 + lv)
+                            c.pos += 3
+                            continue
+                        },
+                        .None => {},
+                    },
+                    .None => {},
+                }
+            }
+            break
+        }
+        if !is_regular_byte(byte) {
+            break
+        }
+        out.push(byte)
+        c.pos += 1
+    }
+    .Some(out)
+}
+
+/// One escape sequence inside a literal string; None means line continuation.
+fn parse_escape(mut c: Cursor) -> Option<Option<u8>> {
+    if peek(c) != .Some(92) {
+        return .None
+    }
+    c.pos += 1
+    let byte = peek(c) ?? return .None
+    match byte {
+        110 => {
+            c.pos += 1
+            .Some(.Some(10))
+        },
+        114 => {
+            c.pos += 1
+            .Some(.Some(13))
+        },
+        116 => {
+            c.pos += 1
+            .Some(.Some(9))
+        },
+        98 => {
+            c.pos += 1
+            .Some(.Some(8))
+        },
+        102 => {
+            c.pos += 1
+            .Some(.Some(12))
+        },
+        13 => {
+            c.pos += 1
+            if peek(c) == .Some(10) {
+                c.pos += 1
+            }
+            .Some(.None)
+        },
+        10 => {
+            c.pos += 1
+            .Some(.None)
+        },
+        48 | 49 | 50 | 51 | 52 | 53 | 54 | 55 => {
+            let oct: u32 = (byte - 48).to_u32()
+            let used: u64 = 1
+            c.pos += 1
+            while used < 3 {
+                match peek(c) {
+                    .Some(nb) => {
+                        if nb >= 48 && nb <= 55 {
+                            oct = oct * 8 + (nb - 48).to_u32()
+                            c.pos += 1
+                            used += 1
+                        } else {
+                            break
+                        }
+                    },
+                    .None => break,
+                }
+            }
+            .Some(.Some((oct % 256).to_u8()))
+        },
+        _ => {
+            c.pos += 1
+            .Some(.Some(byte))
+        },
+    }
+}
+
+/// Parses the inner content of a literal string at nesting `depth`,
+/// reproducing lopdf: direct runs, escapes, verbatim EOLs, nested parens.
+fn parse_inner_literal(mut c: Cursor, mut out: Vec<u8>, depth: u64) fails { PdfError } {
+    loop {
+        let byte = peek(c) ?? return
+        if byte == 41 || byte == 40 || byte == 92 || byte == 13 || byte == 10 {
+            if byte == 41 {
+                return
+            }
+            if byte == 92 {
+                match parse_escape(mut c) {
+                    .Some(.Some(b)) => out.push(b),
+                    .Some(.None) => {},
+                    .None => fail PdfError.Syntax,
+                }
+            } else if byte == 40 {
+                if depth == 0 {
+                    fail PdfError.DepthLimit
+                }
+                c.pos += 1
+                out.push(40)
+                parse_inner_literal(mut c, mut out, depth - 1)?
+                if peek(c) != .Some(41) {
+                    fail PdfError.Syntax
+                }
+                c.pos += 1
+                out.push(41)
+            } else {
+                // verbatim EOL bytes
+                parse_eol_bytes(mut c, mut out)?
+            }
+        } else {
+            out.push(byte)
+            c.pos += 1
+        }
+    }
+}
+
+fn parse_eol_bytes(mut c: Cursor, mut out: Vec<u8>) fails { PdfError } {
+    match peek(c) {
+        .Some(13) => {
+            c.pos += 1
+            out.push(13)
+            if peek(c) == .Some(10) {
+                c.pos += 1
+                out.push(10)
+            }
+        },
+        .Some(10) => {
+            c.pos += 1
+            out.push(10)
+        },
+        _ => fail PdfError.Syntax,
+    }
+}
+
+/// Parses `( ... )` literal string bytes.
+pub fn parse_literal_string(mut c: Cursor) -> Option<Vec<u8>> fails { PdfError } {
+    if peek(c) != .Some(40) {
+        return .None
+    }
+    c.pos += 1
+    let out: Vec<u8> = []
+    parse_inner_literal(mut c, mut out, MAX_BRACKET_DEPTH)?
+    if peek(c) != .Some(41) {
+        fail PdfError.Syntax
+    }
+    c.pos += 1
+    .Some(out)
+}
+
+/// Parses `<...>` hexadecimal string bytes; odd trailing nibble pads low.
+pub fn parse_hex_string(mut c: Cursor) -> Option<Vec<u8>> fails { PdfError } {
+    if peek(c) != .Some(60) {
+        return .None
+    }
+    if c.pos + 1 < c.data.len() && c.data[c.pos + 1] == 60 {
+        return .None
+    }
+    c.pos += 1
+    let out: Vec<u8> = []
+    let high: u8 = 255
+    loop {
+        let byte = peek(c) ?? fail PdfError.Syntax
+        if byte == 62 {
+            c.pos += 1
+            if high != 255 {
+                out.push(high * 16)
+            }
+            return .Some(out)
+        }
+        if is_whitespace_byte(byte) {
+            c.pos += 1
+            continue
+        }
+        let digit = hex_value(byte) ?? fail PdfError.Syntax
+        if high == 255 {
+            high = digit
+        } else {
+            out.push(high * 16 + digit)
+            high = 255
+        }
+        c.pos += 1
+    }
+}
+
+/// Parses `true`/`false`.
+pub fn parse_boolean(mut c: Cursor) -> Option<bool> {
+    if starts_with(c, [116, 114, 117, 101]) {
+        c.pos += 4
+        .Some(true)
+    } else if starts_with(c, [102, 97, 108, 115, 101]) {
+        c.pos += 5
+        .Some(false)
+    } else {
+        .None
+    }
+}
+
+/// Parses `null`.
+pub fn parse_null(mut c: Cursor) -> bool {
+    if starts_with(c, [110, 117, 108, 108]) {
+        c.pos += 4
+        true
+    } else {
+        false
+    }
+}
+
+/// Parses `N G R` indirect reference.
+pub fn parse_reference(mut c: Cursor) -> Option<(u32, u16)> {
+    let start = c.pos
+    let object_number = parse_u64_digits(mut c) ?? {
+        c.pos = start
+        return .None
+    }
+    if object_number > 4294967295 {
+        c.pos = start
+        return .None
+    }
+    skip_space(mut c)
+    let generation = parse_u64_digits(mut c) ?? {
+        c.pos = start
+        return .None
+    }
+    if generation > 65535 {
+        c.pos = start
+        return .None
+    }
+    skip_space(mut c)
+    if peek(c) != .Some(82) {
+        c.pos = start
+        return .None
+    }
+    c.pos += 1
+    .Some((object_number.to_u32(), generation.to_u16()))
+}
+
+/// Parses one direct object variant in lopdf `alt` order. Does not consume
+/// trailing whitespace; caller (`parse_direct_object`) does.
+fn parse_direct_variant(mut c: Cursor, depth: u64) -> PdfObj fails { PdfError } {
+    if parse_null(mut c) {
+        return PdfObj.Null
+    }
+    match parse_boolean(mut c) {
+        .Some(b) => return PdfObj.Boolean(b),
+        .None => {},
+    }
+    match parse_reference(mut c) {
+        .Some(r) => return PdfObj.Reference(r.0, r.1),
+        .None => {},
+    }
+    match parse_real(mut c) {
+        .Some(v) => return PdfObj.Real(v),
+        .None => {},
+    }
+    match parse_integer(mut c) {
+        .Some(v) => return PdfObj.Integer(v),
+        .None => {},
+    }
+    match parse_name(mut c) {
+        .Some(n) => return PdfObj.Name(n),
+        .None => {},
+    }
+    match parse_literal_string(mut c)? {
+        .Some(s) => return PdfObj.String(s),
+        .None => {},
+    }
+    match parse_hex_string(mut c)? {
+        .Some(s) => return PdfObj.String(s),
+        .None => {},
+    }
+    if peek(c) == .Some(91) {
+        c.pos += 1
+        skip_space(mut c)
+        let items: Vec<PdfObj> = Vec.with_capacity(scan_array_element_count(c.data, c.pos))
+        loop {
+            if peek(c) == .Some(93) {
+                c.pos += 1
+                return PdfObj.Array(items)
+            }
+            if c.pos >= c.data.len() {
+                fail PdfError.Syntax
+            }
+            let before = c.pos
+            let item = try {
+                parse_direct_object(mut c, depth)?
+            } catch {
+                _ => {
+                    fail PdfError.Syntax
+                },
+            }
+            if c.pos == before {
+                fail PdfError.Syntax
+            }
+            items.push(item)
+        }
+    }
+    if starts_with(c, [60, 60]) {
+        c.pos += 2
+        skip_space(mut c)
+        let dict = dict_new()
+        loop {
+            if starts_with(c, [62, 62]) {
+                c.pos += 2
+                return PdfObj.Dictionary(dict)
+            }
+            if c.pos >= c.data.len() {
+                fail PdfError.Syntax
+            }
+            let key = parse_name(mut c) ?? fail PdfError.Syntax
+            skip_space(mut c)
+            let before = c.pos
+            let value = try {
+                parse_direct_object(mut c, depth)?
+            } catch {
+                _ => {
+                    fail PdfError.Syntax
+                },
+            }
+            if c.pos == before {
+                fail PdfError.Syntax
+            }
+            dict_set(mut dict, key, value)
+        }
+    }
+    fail PdfError.Syntax
+}
+
+/// lopdf `_direct_object`: variant parse plus trailing space, depth-limited.
+pub fn parse_direct_object(mut c: Cursor, depth: u64) -> PdfObj fails { PdfError } {
+    if depth == 0 {
+        fail PdfError.DepthLimit
+    }
+    let obj = parse_direct_variant(mut c, depth - 1)?
+    skip_space(mut c)
+    obj
+}
+
+/// Object-stream member parse entry point (lopdf `direct_object`).
+pub fn parse_direct_object_full(data: [u8]) -> Option<PdfObj> {
+    let c = cursor_at(data, 0)
+    try { .Some(parse_direct_object(mut c, MAX_NESTING_DEPTH)?) } catch { _ => .None }
+}
+
+/// One cross-reference table entry.
+@derive(Copy)
+pub enum XrefEntry {
+    Free,
+    UnusableFree,
+    Normal(u32, u16),
+    Compressed(u32, u16),
+}
+
+/// The merged cross-reference table: entries sorted by object number,
+/// first writer wins (lopdf `merge` semantics).
+pub struct Xref {
+    ids: Vec<u32>,
+    entries: Vec<XrefEntry>,
+    size: u32,
+    invalid_entry_type: bool,
+}
+
+pub fn xref_new(size: u32) -> Xref {
+    Xref { ids: [], entries: [], size, invalid_entry_type: false }
+}
+
+/// Inserts or overwrites `id` (used while parsing one section).
+pub fn xref_insert(mut x: Xref, id: u32, entry: XrefEntry) {
+    let lo: u64 = 0
+    let hi: u64 = x.ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.ids[mid] == id {
+            x.entries[mid] = entry
+            if id >= x.size {
+                x.size = id + 1
+            }
+            return
+        } else if x.ids[mid] < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    x.ids.insert(lo, id) ?? ()
+    x.entries.insert(lo, entry) ?? ()
+    if id >= x.size {
+        x.size = id + 1
+    }
+}
+
+/// lopdf `merge`: only adds entries not already present.
+pub fn xref_merge(mut x: Xref, other: Xref) {
+    for i in 0..other.ids.len() {
+        if xref_lookup(x, other.ids[i]).is_none() {
+            xref_insert(mut x, other.ids[i], other.entries[i])
+        }
+    }
+}
+
+
+pub fn xref_shape_valid(x: Xref) -> bool {
+    if x.ids.len() != x.entries.len() {
+        return false
+    }
+    for i in 1..x.ids.len() {
+        if x.ids[i - 1] >= x.ids[i] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn xref_lookup(x: Xref, id: u32) -> Option<XrefEntry> {
+    let lo: u64 = 0
+    let hi: u64 = x.ids.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if x.ids[mid] == id {
+            return .Some(x.entries[mid])
+        } else if x.ids[mid] < id {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn xref_len(x: Xref) -> u64 {
+    x.ids.len()
+}
+
+pub fn xref_max_id(x: Xref) -> u32 {
+    if x.ids.is_empty() {
+        0
+    } else {
+        x.ids[x.ids.len() - 1]
+    }
+}
+
+/// Parses one classic xref entry line: `offset generation n|f` + terminator.
+fn parse_xref_line(mut c: Cursor) -> Option<(u64, u64, bool)> {
+    let start = c.pos
+    let offset = parse_u64_digits(mut c) ?? {
+        c.pos = start
+        return .None
+    }
+    if offset > 4294967295 {
+        c.pos = start
+        return .None
+    }
+    if peek(c) != .Some(32) {
+        c.pos = start
+        return .None
+    }
+    c.pos += 1
+    let generation = parse_u64_digits(mut c) ?? {
+        c.pos = start
+        return .None
+    }
+    if generation > 4294967295 {
+        c.pos = start
+        return .None
+    }
+    if peek(c) != .Some(32) {
+        c.pos = start
+        return .None
+    }
+    c.pos += 1
+    let kind = peek(c) ?? {
+        c.pos = start
+        return .None
+    }
+    if kind != 110 && kind != 102 {
+        c.pos = start
+        return .None
+    }
+    c.pos += 1
+    // terminator: " \r", " \n", "\r\n" first, then lenient "\n"/"\r"
+    if starts_with(c, [32, 13]) {
+        c.pos += 2
+    } else if starts_with(c, [32, 10]) {
+        c.pos += 2
+    } else if starts_with(c, [13, 10]) {
+        c.pos += 2
+    } else if peek(c) == .Some(10) {
+        c.pos += 1
+    } else if peek(c) == .Some(13) {
+        c.pos += 1
+    } else {
+        c.pos = start
+        return .None
+    }
+    .Some((offset, generation, kind == 110))
+}
+
+/// Parses a classic `xref` table.
+pub fn parse_xref_table(mut c: Cursor) -> Xref fails { PdfError } {
+    if !starts_with(c, [120, 114, 101, 102]) {
+        fail PdfError.InvalidXref
+    }
+    c.pos += 4
+    if peek(c) == .Some(32) {
+        c.pos += 1
+    }
+    if !parse_eol(mut c) {
+        fail PdfError.InvalidXref
+    }
+    let xref = xref_new(0)
+    let sections: u64 = 0
+    loop {
+        let save = c.pos
+        let start_id = parse_u64_digits(mut c) ?? break
+        if peek(c) != .Some(32) {
+            c.pos = save
+            break
+        }
+        c.pos += 1
+        let _count = parse_u64_digits(mut c) ?? {
+            c.pos = save
+            break
+        }
+        if peek(c) == .Some(32) {
+            c.pos += 1
+        }
+        if !parse_eol(mut c) {
+            c.pos = save
+            break
+        }
+        let index: u64 = 0
+        loop {
+            let before = c.pos
+            let line = parse_xref_line(mut c) ?? break
+            if c.pos == before {
+                break
+            }
+            let (offset, generation, is_normal) = line
+            if is_normal && generation <= 65535 && index <= 4294967295 && start_id <= 4294967295 - index {
+                xref_insert(mut xref, (start_id + index).to_u32(), XrefEntry.Normal(offset.to_u32(), generation.to_u16()))
+            }
+            index += 1
+        }
+        sections += 1
+    }
+    if sections == 0 {
+        fail PdfError.InvalidXref
+    }
+    skip_space(mut c)
+    xref
+}
+
+/// Parses `trailer` dictionary.
+pub fn parse_trailer(mut c: Cursor) -> PdfDictPairs fails { PdfError } {
+    if !starts_with(c, [116, 114, 97, 105, 108, 101, 114]) {
+        fail PdfError.InvalidTrailer
+    }
+    c.pos += 7
+    skip_space(mut c)
+    let obj = parse_direct_object(mut c, MAX_NESTING_DEPTH)?
+    match obj {
+        PdfObj.Dictionary(d) => d,
+        _ => fail PdfError.InvalidTrailer,
+    }
+}
+
+/// Reads `width` big-endian bytes as u64.
+fn read_be(data: [u8], mut pos: u64, width: u64) -> u64 fails { PdfError } {
+    let v: u64 = 0
+    for i in 0..width {
+        if pos >= data.len() {
+            fail PdfError.InvalidXref
+        }
+        v = v * 256 + data[pos].to_u64()
+        pos += 1
+    }
+    v
+}
+
+/// Decodes a cross-reference stream body into an `Xref` (lopdf
+/// `decode_xref_stream_with_limit`, strictness quirks included).
+pub fn decode_xref_stream(
+    dict: PdfDictPairs,
+    content: [u8],
+) -> Xref fails { PdfError } ensures { r => xref_shape_valid(r) } {
+    let size = match dict_get(dict, [83, 105, 122, 101]) {
+        .Some(PdfObj.Integer(v)) => v,
+        _ => fail PdfError.InvalidXref,
+    }
+    if size < 0 {
+        fail PdfError.InvalidXref
+    }
+    let index_pairs: Vec<i64> = match dict_get(dict, [73, 110, 100, 101, 120]) {
+        .Some(PdfObj.Array(items)) => {
+            let out: Vec<i64> = []
+            for item in items {
+                match item {
+                    PdfObj.Integer(v) => out.push(v),
+                    _ => fail PdfError.InvalidXref,
+                }
+            }
+            out
+        },
+        _ => [0, size],
+    }
+    let widths: Vec<i64> = match dict_get(dict, [87]) {
+        .Some(PdfObj.Array(items)) => {
+            let out: Vec<i64> = []
+            for item in items {
+                match item {
+                    PdfObj.Integer(v) => out.push(v),
+                    _ => fail PdfError.InvalidXref,
+                }
+            }
+            out
+        },
+        _ => fail PdfError.InvalidXref,
+    }
+    if widths.len() < 3 || widths[0] < 0 || widths[1] < 0 || widths[2] < 0
+        || widths[0] > 8 || widths[1] > 8 || widths[2] > 8 {
+        fail PdfError.InvalidXref
+    }
+    let entry_width = (widths[0] + widths[1] + widths[2]).to_u64()
+    if entry_width == 0 {
+        fail PdfError.InvalidXref
+    }
+    let total_entries: u64 = 0
+    for i in 0..(index_pairs.len() / 2) {
+        let count = index_pairs[i * 2 + 1]
+        if count < 0 {
+            fail PdfError.InvalidXref
+        }
+        total_entries += count.to_u64()
+    }
+    if total_entries > content.len() / std.num.max(entry_width, 3) {
+        fail PdfError.InvalidXref
+    }
+    // lopdf arithmetic wraps: `as u32`/`as u16` casts truncate, and the
+    // big-endian reader accumulates in u32.
+    let xref = xref_new(wrap_u32(size))
+    let pos: u64 = 0
+    let w0 = widths[0].to_u64()
+    let w1 = widths[1].to_u64()
+    let w2 = widths[2].to_u64()
+    for i in 0..(index_pairs.len() / 2) {
+        let start = index_pairs[i * 2]
+        let count = index_pairs[i * 2 + 1]
+        if count < 0 {
+            fail PdfError.InvalidXref
+        }
+        for j in 0..count.to_u64() {
+            let entry_type = if w0 == 0 {
+                1
+            } else {
+                read_be32(content, mut pos, w0)?
+            }
+            let id = wrap_u32(start + j.to_i64())
+            if entry_type == 0 {
+                let _f1 = read_be32(content, mut pos, w1)?
+                let _f2 = read_be32(content, mut pos, w2)?
+            } else if entry_type == 1 {
+                let offset = read_be32(content, mut pos, w1)?
+                let generation = if w2 == 0 { 0 } else { read_be32(content, mut pos, w2)? }
+                xref_insert(mut xref, id, XrefEntry.Normal(offset, (generation % 65536).to_u16()))
+            } else if entry_type == 2 {
+                let container = read_be32(content, mut pos, w1)?
+                let index = read_be32(content, mut pos, w2)?
+                xref_insert(mut xref, id, XrefEntry.Compressed(container, (index % 65536).to_u16()))
+            } else {
+                xref.invalid_entry_type = true
+            }
+        }
+    }
+    xref
+}
+
+fn wrap_u32(v: i64) -> u32 {
+    (((v % 4294967296) + 4294967296) % 4294967296).to_u32()
+}
+
+/// Big-endian read of `width` bytes with u32 wrapping accumulation (lopdf
+/// `read_big_endian_integer`).
+fn read_be32(data: [u8], mut pos: u64, width: u64) -> u32 fails { PdfError } {
+    if pos + width > data.len() {
+        fail PdfError.InvalidXref
+    }
+    let v: u64 = 0
+    for i in 0..width {
+        v = (v * 256 + data[pos + i].to_u64()) % 4294967296
+    }
+    pos += width
+    v.to_u32()
+}
+
+/// Parses the `startxref` block: `startxref` EOL integer EOL `%%EOF` space.
+pub fn parse_startxref_offset(data: [u8], at: u64) -> Option<u64> {
+    let c = cursor_at(data, at)
+    if !starts_with(c, [115, 116, 97, 114, 116, 120, 114, 101, 102]) {
+        return .None
+    }
+    c.pos += 9
+    if peek(c) == .Some(32) {
+        c.pos += 1
+    }
+    if !parse_eol(mut c) {
+        return .None
+    }
+    // trim_spaces: optional spaces around the integer
+    while peek(c) == .Some(32) {
+        c.pos += 1
+    }
+    let value = parse_integer(mut c) ?? return .None
+    while peek(c) == .Some(32) {
+        c.pos += 1
+    }
+    if !parse_eol(mut c) {
+        return .None
+    }
+    if !starts_with(c, [37, 37, 69, 79, 70]) {
+        return .None
+    }
+    if value < 0 {
+        return .None
+    }
+    .Some(value.to_u64())
+}
+
+test "names decode hex escapes and stop at delimiters" {
+    let src: Vec<u8> = [47, 70, 111, 111, 35, 52, 50, 66, 97, 40]
+    let c = cursor_at(src, 0)
+    let name = parse_name(mut c) ?? []
+    let want: Vec<u8> = [70, 111, 111, 66, 66, 97]
+    assert std.slice.eq(name, want)
+    assert c.pos == 9
+}
+
+test "literal strings keep escapes and nesting verbatim" {
+    // (a\n(b)c\52) + EOL continuation (a\<LF>b)
+    let src: Vec<u8> = [40, 97, 92, 110, 40, 98, 41, 99, 92, 53, 50, 41, 32]
+    let c = cursor_at(src, 0)
+    let s = try { parse_literal_string(mut c)? } catch { _ => .None } ?? []
+    let want: Vec<u8> = [97, 10, 40, 98, 41, 99, 42]
+    assert std.slice.eq(s, want)
+    let src2: Vec<u8> = [40, 97, 92, 10, 98, 41]
+    let c2 = cursor_at(src2, 0)
+    let s2 = try { parse_literal_string(mut c2)? } catch { _ => .None } ?? []
+    let want2: Vec<u8> = [97, 98]
+    assert std.slice.eq(s2, want2)
+}
+
+test "hex strings pad the trailing nibble" {
+    let src: Vec<u8> = [60, 52, 70, 54, 62]
+    let c = cursor_at(src, 0)
+    let s = try { parse_hex_string(mut c)? } catch { _ => .None } ?? []
+    let want: Vec<u8> = [79, 96]
+    assert std.slice.eq(s, want)
+}
+
+test "references require R" {
+    let src: Vec<u8> = [49, 50, 32, 48, 32, 82]
+    let c = cursor_at(src, 0)
+    let r = parse_reference(mut c) ?? (0, 0)
+    assert r.0 == 12 && r.1 == 0
+    let src2: Vec<u8> = [49, 50, 32, 48]
+    let c2 = cursor_at(src2, 0)
+    assert parse_reference(mut c2).is_none()
+    assert c2.pos == 0
+    let compact: Vec<u8> = [49, 50, 32, 48, 82]
+    let cc = cursor_at(compact, 0)
+    let cr = parse_reference(mut cc) ?? (0, 0)
+    assert cr.0 == 12 && cr.1 == 0
+}
+
+test "xref tables ignore declared entry counts" {
+    let src = b"xref\n0 1\n0000000016 00000 n\r\n0000000068 00000 n\r\n".to_vec()
+    let c = cursor_at(src, 0)
+    let parsed: Option<Xref> = try { Option.Some(parse_xref_table(mut c)?) } catch { _ => Option.None }
+    let x = parsed ?? assert false
+    assert xref_lookup(x, 0).is_some()
+    assert xref_lookup(x, 1).is_some()
+    assert xref_max_id(x) == 1
+}
+
+test "reals parse through single precision" {
+    let src: Vec<u8> = [51, 46, 49, 52, 49, 53, 57]
+    let c = cursor_at(src, 0)
+    let v = parse_real(mut c) ?? 0.0
+    // f32 nearest to 3.14159 widened to f64
+    assert v == 3.1415901184082031
+}
+
+test "integers reject overflow" {
+    let src: Vec<u8> = [57, 50, 50, 51, 51, 55, 50, 48, 51, 54, 56, 53, 52, 55, 55, 53, 56, 48, 56]
+    let c = cursor_at(src, 0)
+    assert parse_integer(mut c).is_none()
+    assert c.pos == 0
+}
+
+test "array capacity scan counts nested objects and strings" {
+    let text = "[ 1 (a\\) [ ] b) [2 3] << /A (]) >> <0a> /Name %x\n 4 ]"
+    let src = std.bytes.of_str(text)
+    assert scan_array_element_count(src, 1) == 7
+    let c = cursor_at(src, 0)
+    let obj = try { parse_direct_object(mut c, MAX_NESTING_DEPTH)? } catch { _ => PdfObj.Null }
+    match obj {
+        PdfObj.Array(items) => assert items.len() == 7,
+        _ => assert false,
+    }
+}
+
+test "arrays and dicts parse nested with last-wins keys" {
+    // << /A 1 /A 2 /B [true null] >>
+    let src: Vec<u8> = [
+        60, 60, 32, 47, 65, 32, 49, 32, 47, 65, 32, 50, 32, 47, 66, 32, 91, 116, 114, 117,
+        101, 32, 110, 117, 108, 108, 93, 32, 62, 62,
+    ]
+    let c = cursor_at(src, 0)
+    let obj = try { parse_direct_object(mut c, MAX_NESTING_DEPTH)? } catch { _ => PdfObj.Null }
+    match obj {
+        PdfObj.Dictionary(d) => {
+            match dict_get(d, [65]) {
+                .Some(PdfObj.Integer(v)) => assert v == 2,
+                _ => assert false,
+            }
+            match dict_get(d, [66]) {
+                .Some(PdfObj.Array(items)) => assert items.len() == 2,
+                _ => assert false,
+            }
+        },
+        _ => assert false,
+    }
+}
+
+
+// ── deterministic randomness ───────────────────────────────────────────────
+
+@derive(Copy)
+struct PropRng {
+    state: u64,
+}
+
+priv fn prop_rng_new(seed: u64, stream: u64) -> PropRng {
+    // xor/shift-only mixing: u64 multiply overflow traps in blood.
+    let mixed = prop_xs_step(seed ^ (stream << 32) ^ (stream << 1))
+    PropRng { state: mixed | 1 }
+}
+
+fn prop_xs_step(x: u64) -> u64 {
+    let y = x ^ (x << 13)
+    y = y ^ (y >> 7)
+    y = y ^ (y << 17)
+    y
+}
+
+fn prop_rng_next(mut r: PropRng) -> u64 {
+    r.state = prop_xs_step(r.state)
+    r.state
+}
+
+priv fn prop_rng_byte(mut r: PropRng) -> u8 {
+    (prop_rng_next(mut r) & 255).to_u8()
+}
+
+priv fn prop_rng_below(mut r: PropRng, limit: u64) -> u64 {
+    prop_rng_next(mut r) % limit
+}
+
+// ── shared small helpers ───────────────────────────────────────────────────
+
+fn prop_u64_bytes(v0: u64) -> Vec<u8> {
+    if v0 == 0 {
+        return b"0".to_vec()
+    }
+    let tmp: Vec<u8> = []
+    let v = v0
+    while v > 0 {
+        tmp.push((48 + v % 10).to_u8())
+        v /= 10
+    }
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < tmp.len() {
+        out.push(tmp[tmp.len() - 1 - i])
+        i += 1
+    }
+    out
+}
+
+priv fn prop_u64_bytes_pad10(v: u64) -> Vec<u8> {
+    let digits = prop_u64_bytes(v)
+    let out: Vec<u8> = []
+    let i: u64 = digits.len()
+    while i < 10 {
+        out.push(48)
+        i += 1
+    }
+    out.push_bytes(digits)
+    out
+}
+
+priv fn prop_i64_bytes(v: i64) -> Vec<u8> {
+    if v < 0 {
+        let out: Vec<u8> = b"-".to_vec()
+        out.push_bytes(prop_u64_bytes((0 - v).to_u64()))
+        out
+    } else {
+        prop_u64_bytes(v.to_u64())
+    }
+}
+
+priv fn prop_hex_byte(b: u8) -> (u8, u8) {
+    let digits = b"0123456789ABCDEF"
+    (digits[b.to_u64() / 16], digits[b.to_u64() % 16])
+}
+
+priv fn prop_adler32(data: [u8]) -> u32 {
+    let a: u32 = 1
+    let b: u32 = 0
+    for byte in data {
+        a = (a + byte.to_u32()) % 65521
+        b = (b + a) % 65521
+    }
+    (b << 16) | a
+}
+
+// ── object-parser metamorphic properties ───────────────────────────────────
+
+const PROP_NAME_ALPHABET: [u8; 62] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
+
+priv fn prop_gen_object(mut rng: PropRng, depth: u64) -> PdfObj {
+    let kinds = if depth >= 4 { 5 } else { 7 }
+    let kind = prop_rng_below(mut rng, kinds)
+    if kind == 0 {
+        PdfObj.Null
+    } else if kind == 1 {
+        PdfObj.Boolean(prop_rng_below(mut rng, 2) == 1)
+    } else if kind == 2 {
+        let v = prop_rng_below(mut rng, 2000000).to_i64() - 1000000
+        PdfObj.Integer(v)
+    } else if kind == 3 {
+        let len = 1 + prop_rng_below(mut rng, 8)
+        let name: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            name.push(PROP_NAME_ALPHABET[prop_rng_below(mut rng, 62)])
+            i += 1
+        }
+        PdfObj.Name(name)
+    } else if kind == 4 {
+        let len = prop_rng_below(mut rng, 24)
+        let bytes: Vec<u8> = []
+        let i: u64 = 0
+        while i < len {
+            bytes.push(prop_rng_byte(mut rng))
+            i += 1
+        }
+        PdfObj.String(bytes)
+    } else if kind == 5 {
+        let len = prop_rng_below(mut rng, 4)
+        let items: Vec<PdfObj> = []
+        let i: u64 = 0
+        while i < len {
+            items.push(prop_gen_object(mut rng, depth + 1))
+            i += 1
+        }
+        PdfObj.Array(items)
+    } else {
+        let len = prop_rng_below(mut rng, 4)
+        let dict = dict_new()
+        let i: u64 = 0
+        while i < len {
+            let klen = 1 + prop_rng_below(mut rng, 6)
+            let key: Vec<u8> = []
+            let j: u64 = 0
+            while j < klen {
+                key.push(PROP_NAME_ALPHABET[prop_rng_below(mut rng, 62)])
+                j += 1
+            }
+            dict_set(mut dict, move key, prop_gen_object(mut rng, depth + 1))
+            i += 1
+        }
+        PdfObj.Dictionary(dict)
+    }
+}
+
+/// Prints an object as space-joined tokens; separators are re-souped per
+/// test. Real and Stream never appear (never generated).
+priv fn prop_print_tokens(obj: PdfObj, mut tokens: Vec<Vec<u8>>) {
+    match obj {
+        PdfObj.Null => tokens.push(b"null".to_vec()),
+        PdfObj.Boolean(b) => tokens.push(if b { b"true".to_vec() } else { b"false".to_vec() }),
+        PdfObj.Integer(v) => tokens.push(prop_i64_bytes(v)),
+        PdfObj.Real(_v) => assert false,
+        PdfObj.Name(name) => {
+            let tok: Vec<u8> = b"/".to_vec()
+            tok.push_bytes(name)
+            tokens.push(tok)
+        },
+        PdfObj.String(bytes) => {
+            let tok: Vec<u8> = b"<".to_vec()
+            for b in bytes {
+                let pair = prop_hex_byte(b)
+                tok.push(pair.0)
+                tok.push(pair.1)
+            }
+            tok.push(62)
+            tokens.push(tok)
+        },
+        PdfObj.Array(items) => {
+            tokens.push(b"[".to_vec())
+            for item in items {
+                prop_print_tokens(item, mut tokens)
+            }
+            tokens.push(b"]".to_vec())
+        },
+        PdfObj.Dictionary(dict) => {
+            tokens.push(b"<<".to_vec())
+            let i: u64 = 0
+            while i < dict.pairs.len() {
+                let keytok: Vec<u8> = b"/".to_vec()
+                keytok.push_bytes(dict.pairs[i].0.clone())
+                tokens.push(keytok)
+                prop_print_tokens(dict.pairs[i].1.clone(), mut tokens)
+                i += 1
+            }
+            tokens.push(b">>".to_vec())
+        },
+        PdfObj.Stream(_) => assert false,
+        PdfObj.Reference(num, gen) => {
+            let tok = prop_u64_bytes(num.to_u64())
+            tok.push(32)
+            tok.push_bytes(prop_u64_bytes(gen.to_u64()))
+            tok.push(32)
+            tok.push(82)
+            tokens.push(tok)
+        },
+    }
+}
+
+priv fn prop_join_tokens(tokens: [Vec<u8>], sep: [u8]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < tokens.len() {
+        if i > 0 {
+            out.push_bytes(sep)
+        }
+        out.push_bytes(tokens[i].clone())
+        i += 1
+    }
+    out
+}
+
+/// Random PDF whitespace plus occasional `%` comments.
+priv fn prop_sep_soup(mut rng: PropRng) -> Vec<u8> {
+    let whites: Vec<u8> = [32, 9, 10, 13, 0, 12]
+    let out: Vec<u8> = []
+    let n = 1 + prop_rng_below(mut rng, 4)
+    let i: u64 = 0
+    while i < n {
+        out.push(whites[prop_rng_below(mut rng, 6)])
+        i += 1
+    }
+    if prop_rng_below(mut rng, 3) == 0 {
+        out.push(37)
+        let clen = prop_rng_below(mut rng, 12)
+        let j: u64 = 0
+        while j < clen {
+            let c = prop_rng_byte(mut rng)
+            if c != 10 && c != 13 {
+                out.push(c)
+            }
+            j += 1
+        }
+        out.push(10)
+    }
+    out
+}
+
+priv fn prop_obj_eq(a: PdfObj, b: PdfObj) -> bool {
+    match a {
+        PdfObj.Null => match b {
+            PdfObj.Null => true,
+            _ => false,
+        },
+        PdfObj.Boolean(x) => match b {
+            PdfObj.Boolean(y) => x == y,
+            _ => false,
+        },
+        PdfObj.Integer(x) => match b {
+            PdfObj.Integer(y) => x == y,
+            _ => false,
+        },
+        PdfObj.Real(x) => match b {
+            PdfObj.Real(y) => x == y,
+            _ => false,
+        },
+        PdfObj.Name(x) => match b {
+            PdfObj.Name(y) => std.slice.eq(x, y),
+            _ => false,
+        },
+        PdfObj.String(x) => match b {
+            PdfObj.String(y) => std.slice.eq(x, y),
+            _ => false,
+        },
+        PdfObj.Array(x) => match b {
+            PdfObj.Array(y) => {
+                if x.len() != y.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < x.len() {
+                    if !prop_obj_eq(x[i].clone(), y[i].clone()) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+        PdfObj.Dictionary(x) => match b {
+            PdfObj.Dictionary(y) => {
+                if x.pairs.len() != y.pairs.len() {
+                    return false
+                }
+                let i: u64 = 0
+                while i < x.pairs.len() {
+                    if !std.slice.eq(x.pairs[i].0.clone(), y.pairs[i].0.clone()) {
+                        return false
+                    }
+                    if !prop_obj_eq(x.pairs[i].1.clone(), y.pairs[i].1.clone()) {
+                        return false
+                    }
+                    i += 1
+                }
+                true
+            },
+            _ => false,
+        },
+        PdfObj.Stream(xbox) => match b {
+            PdfObj.Stream(ybox) => {
+                let xstream = xbox.view()
+                let ystream = ybox.view()
+                std.slice.eq(xstream.content, ystream.content)
+            },
+            _ => false,
+        },
+        PdfObj.Reference(xn, xg) => match b {
+            PdfObj.Reference(yn, yg) => xn == yn && xg == yg,
+            _ => false,
+        },
+    }
+}
+
+test "props object parse print parse identity" (seed: u64) {
+    let rng = prop_rng_new(seed, 41)
+    let iter: u64 = 0
+    while iter < 30 {
+        let obj = prop_gen_object(mut rng, 0)
+        let tokens: Vec<Vec<u8>> = []
+        prop_print_tokens(obj, mut tokens)
+        let text = prop_join_tokens(tokens, b" ")
+        let parsed = parse_direct_object_full(text) ?? assert false
+        assert prop_obj_eq(parsed, obj)
+        // printing the re-parse reproduces the identical token stream.
+        let tokens2: Vec<Vec<u8>> = []
+        prop_print_tokens(parsed, mut tokens2)
+        assert tokens.len() == tokens2.len()
+        let i: u64 = 0
+        while i < tokens.len() {
+            assert std.slice.eq(tokens[i].clone(), tokens2[i].clone())
+            i += 1
+        }
+        iter += 1
+    }
+}
+
+test "props object whitespace comment insertion invariance" (seed: u64) {
+    let rng = prop_rng_new(seed, 43)
+    let iter: u64 = 0
+    while iter < 24 {
+        let obj = prop_gen_object(mut rng, 0)
+        let tokens: Vec<Vec<u8>> = []
+        prop_print_tokens(obj, mut tokens)
+        let text: Vec<u8> = []
+        let i: u64 = 0
+        while i < tokens.len() {
+            if i > 0 {
+                text.push_bytes(prop_sep_soup(mut rng))
+            }
+            text.push_bytes(tokens[i].clone())
+            i += 1
+        }
+        let parsed = parse_direct_object_full(text) ?? assert false
+        assert prop_obj_eq(parsed, obj)
+        iter += 1
+    }
+}
+
+
+priv fn lp_obj(data: [u8]) -> Option<PdfObj> {
+    parse_direct_object_full(data)
+}
+
+priv fn lp_xref(data: [u8]) -> Option<Xref> {
+    let c = cursor_at(data, 0)
+    try {
+        .Some(parse_xref_table(mut c)?)
+    } catch {
+        _ => .None,
+    }
+}
+
+priv fn lp_assert_bytes(got: [u8], want: [u8]) {
+    assert std.slice.eq(got, want)
+}
+
+test "lopdf parser real number forms" {
+    let c = cursor_at(b"0.12".to_vec(), 0)
+    let z: f64 = 0.0
+    assert (parse_real(mut c) ?? z) == 0.11999999731779099
+    c = cursor_at(b"-.12".to_vec(), 0)
+    assert (parse_real(mut c) ?? z) == -0.11999999731779099
+    c = cursor_at(b"10.".to_vec(), 0)
+    assert (parse_real(mut c) ?? z) == 10.0
+}
+
+test "lopdf parser literal string cases" {
+    let cases: Vec<(Vec<u8>, Vec<u8>)> = [
+        (b"()".to_vec(), Vec.with_capacity<u8>(0)),
+        (b"(text())".to_vec(), b"text()".to_vec()),
+        (b"(text\r\n\\\\(nested\\t\\b\\f))".to_vec(), b"text\r\n\\(nested\t\x08\x0c)".to_vec()),
+        (b"(text\\0\\53\\053\\0053)".to_vec(), b"text\x00++\x053".to_vec()),
+        (b"(text line\\\n())".to_vec(), b"text line()".to_vec()),
+    ]
+    for case in cases {
+        let c = cursor_at(case.0, 0)
+        let got = try { parse_literal_string(mut c)? } catch { _ => .None } ?? assert false
+        lp_assert_bytes(got, case.1)
+    }
+}
+
+test "lopdf parser names decode hex bytes" {
+    let c = cursor_at(b"/ABC#5f".to_vec(), 0)
+    lp_assert_bytes(parse_name(mut c) ?? [], b"ABC\x5f")
+    c = cursor_at(b"/#cb#ce#cc#e5".to_vec(), 0)
+    lp_assert_bytes(parse_name(mut c) ?? [], b"\xcb\xce\xcc\xe5")
+}
+
+test "lopdf parser hexadecimal strings ignore whitespace and pad" {
+    for input in [b"<901FA>".to_vec(), b"<9 01F A>".to_vec()] {
+        let c = cursor_at(input, 0)
+        let got = try { parse_hex_string(mut c)? } catch { _ => .None } ?? assert false
+        lp_assert_bytes(got, b"\x90\x1f\xa0")
+    }
+}
+
+test "lopdf xref accepts trailing space after keyword" {
+    let input = b"xref \n0 3\n0000000000 65535 f \n0000000017 00000 n \n0000000081 00000 n \ntrailer\n<</Size 3/Root 1 0 R>>\nstartxref\n175\n%%EOF\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 2
+}
+
+test "lopdf xref accepts bare LF and CR entry terminators" {
+    let lf = b"xref\n0 3\n0000000000 65535 f\n0000000017 00000 n\n0000000081 00000 n\ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec()
+    let xlf = lp_xref(lf) ?? assert false
+    assert xref_len(xlf) == 2
+    let cr = b"xref\n0 3\n0000000000 65535 f\r0000000017 00000 n\r0000000081 00000 n\rtrailer\n<</Size 3/Root 1 0 R>>\n".to_vec()
+    let xcr = lp_xref(cr) ?? assert false
+    assert xref_len(xcr) == 2
+}
+
+test "lopdf xref accepts all conforming terminators" {
+    let inputs: Vec<Vec<u8>> = [
+        b"xref\n0 3\n0000000000 65535 f \n0000000017 00000 n \n0000000081 00000 n \ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec(),
+        b"xref\n0 3\n0000000000 65535 f \r0000000017 00000 n \r0000000081 00000 n \rtrailer\n<</Size 3/Root 1 0 R>>\n".to_vec(),
+        b"xref\n0 3\n0000000000 65535 f\r\n0000000017 00000 n\r\n0000000081 00000 n\r\ntrailer\n<</Size 3/Root 1 0 R>>\n".to_vec(),
+    ]
+    for input in inputs {
+        let x = lp_xref(input) ?? assert false
+        assert xref_len(x) == 2
+    }
+}
+
+test "lopdf xref skips unrepresentable subsection starts" {
+    let input = b"xref\n18446744073709551615 2\n0000000000 65535 f \n0000000009 00000 n \ntrailer\n<</Size 2/Root 1 0 R>>\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 0
+}
+
+test "lopdf xref beyond u32 start does not displace entries" {
+    let input = b"xref\n0 2\n0000000000 65535 f \n0000000009 00000 n \n4294967297 1\n0000000999 00000 n \ntrailer\n<</Size 2/Root 1 0 R>>\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 1
+    match xref_lookup(x, 1) {
+        .Some(XrefEntry.Normal(offset, generation)) => {
+            assert offset == 9
+            assert generation == 0
+        },
+        _ => assert false,
+    }
+}
+
+test "lopdf xref skips generation above u16" {
+    let input = b"xref\n0 1\n0000000000 65536 f \n0 2\n0000000009 00000 n \n0000000019 00000 n \ntrailer\n<</Size 2/Root 1 0 R>>\n".to_vec()
+    let x = lp_xref(input) ?? assert false
+    assert xref_len(x) == 2
+    assert xref_lookup(x, 0).is_some()
+    assert xref_lookup(x, 1).is_some()
+}
+
+test "lopdf startxref allows spaces around number and keyword" {
+    assert (parse_startxref_offset(b"startxref \n135738\n%%EOF\n".to_vec(), 0) ?? 0u64) == 135738
+    assert (parse_startxref_offset(b"startxref\n 153804 \n%%EOF\n".to_vec(), 0) ?? 0u64) == 153804
+}
+
+test "lopdf direct object nesting depth is enforced" {
+    let input: Vec<u8> = []
+    for _ in 0..200000 {
+        input.push(91)
+    }
+    for _ in 0..200000 {
+        input.push(93)
+    }
+    assert lp_obj(input).is_none()
+    assert lp_obj(b"[[[[[1]]]]]".to_vec()).is_some()
+}
+
+test "lopdf object headers accept only real headers" {
+    let good: Vec<(Vec<u8>, u32, u16)> = [
+        (b"12 0 obj<<".to_vec(), 12, 0),
+        (b"007 0 obj\n".to_vec(), 7, 0),
+        (b"5 2 obj>>".to_vec(), 5, 2),
+        (b"12\t3\r\nobj[".to_vec(), 12, 3),
+    ]
+    for case in good {
+        let got = parse_object_header(case.0, 0) ?? assert false
+        assert got.0 == case.1 && got.1 == case.2
+    }
+    for bad in [
+        b"2 0 objects".to_vec(),
+        b"99 88 objx".to_vec(),
+        b"12345678901 0 obj".to_vec(),
+        b"1 70000 obj".to_vec(),
+        b"1 0obj".to_vec(),
+        b"1  obj".to_vec(),
+        b"x 0 obj".to_vec(),
+    ] {
+        assert parse_object_header(bad, 0).is_none()
+    }
+}
+
+test "xref stream unknown entry types do not consume fields" {
+    let dict = dict_new()
+    dict_set(mut dict, b"Size".to_vec(), PdfObj.Integer(3))
+    dict_set(mut dict, b"W".to_vec(), PdfObj.Array([PdfObj.Integer(1), PdfObj.Integer(2), PdfObj.Integer(1)]))
+    let xref = decode_xref_stream(dict, [
+        0, 0, 0, 0,
+        3, 18, 52, 9,
+        1, 0, 5, 0,
+    ])?
+    assert xref.invalid_entry_type
+    assert xref_shape_valid(xref)
+    assert xref_len(xref) == 0
+    assert xref_lookup(xref, 2).is_none()
+}

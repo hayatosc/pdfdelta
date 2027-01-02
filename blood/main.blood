@@ -1,0 +1,1973 @@
+/// Command-line harness: diffs two token dumps in the v1 exchange format and
+/// prints the canonical script encoding, byte-identical to the Rust harness
+/// (`pdfbench flow-tsv-diff`).
+namespace pdfdelta
+
+
+fn pdf_lopdf_error_text(e: PdfError) -> str {
+    match e {
+        PdfError.InvalidHeader => "couldn't parse input",
+        PdfError.InvalidXref => "couldn't parse input",
+        PdfError.MissingXrefEntry => "missing xref entry",
+        PdfError.InvalidTrailer => "couldn't parse input",
+        PdfError.InvalidOffset => "invalid byte offset",
+        PdfError.XrefStart => "failed parsing cross reference table",
+        PdfError.XrefPrevStart => "failed parsing cross reference table",
+        PdfError.XrefStreamStart => "failed parsing cross reference table",
+        PdfError.Syntax => "couldn't parse input",
+        PdfError.IndirectObject => "invalid indirect object",
+        PdfError.StreamLength => "invalid stream",
+        PdfError.ObjectIdMismatch => "found object ID does not match expected object ID",
+        PdfError.DepthLimit => "object graph traversal reached the nesting-depth limit, may indicate a reference cycle",
+        PdfError.ReferenceCycle => "reference cycle",
+        PdfError.ObjectNotFound => "object ID not found",
+        PdfError.ResolveObjectNotFound { object_number, generation } => "resolving object ${object_number} ${generation}: object not found",
+        PdfError.ResolveObjectReferenceCycle { object_number, generation } => "resolving object ${object_number} ${generation}: reference cycle",
+        PdfError.BackendContextObjectNotFound { object_number, generation, .. } => "reading catalog: object ${object_number} ${generation} not found",
+        PdfError.InvalidObjectStream => "invalid object stream",
+        PdfError.NumericCast => "numberic type cast failed",
+        PdfError.UnsupportedEncryption => "invalid password for encrypted PDF",
+        PdfError.LimitInputBytes => "input exceeds parse limits",
+        PdfError.LimitObjects => "object count limit exceeded",
+        PdfError.LimitDecodedObjectStreamBytes => "object stream byte limit exceeded",
+        PdfError.LimitReferenceDepth => "dereferencing object reached limit, may indicate a reference cycle",
+        PdfError.LimitNestingDepth => "object graph traversal reached the nesting-depth limit, may indicate a reference cycle",
+        PdfError.LimitDecodedStreamBytes => "decompressed output exceeded the 67108864-byte limit (possible decompression bomb)",
+        PdfError.Message { kind, len, bytes } => if kind == 3 { pdf_error_message_text(len, bytes) } else { pdf_error_name(PdfError.Message { kind: kind, len: len, bytes: bytes }) },
+        _ => pdf_error_name(e),
+    }
+}
+
+fn pdf_core_error_text(e: PdfError) -> str {
+    match e {
+        PdfError.LimitInputBytes => "PDF input bytes exceeded its limit of 268435456",
+        PdfError.LimitObjects => "PDF object count exceeded its limit of 1000000",
+        PdfError.LimitDecodedObjectStreamBytes => "PDF total object stream bytes exceeded its limit of 268435456",
+        PdfError.LimitReferenceDepth => "PDF reference depth exceeded its limit of 128",
+        PdfError.LimitNestingDepth => "PDF object nesting depth exceeded its limit of 128",
+        PdfError.LimitDecodedStreamBytes => "PDF decoded stream bytes exceeded its limit of 67108864",
+        PdfError.LimitPages => "PDF page count exceeded its limit of 100000",
+        PdfError.LimitPageTreeNodes => "PDF page tree node count exceeded its limit of 100000",
+        PdfError.LimitPageTreeDepth => "PDF page tree depth exceeded its limit of 128",
+        PdfError.UnsupportedEncryption => "unsupported feature: PDF password is missing, invalid, or unsupported",
+        PdfError.ResolveObjectNotFound { object_number, generation } => "backend error: resolving object ${object_number} ${generation}: object not found",
+        PdfError.ResolveObjectReferenceCycle { object_number, generation } => "backend error: resolving object ${object_number} ${generation}: reference cycle",
+        PdfError.BackendContextObjectNotFound { object_number, generation, .. } => "backend error: reading catalog: object ${object_number} ${generation} not found",
+        PdfError.UnresolvedContent => "unresolved content: unresolved PDF content",
+        PdfError.UnsupportedContent => "unsupported feature: unsupported PDF content",
+        PdfError.UnsupportedStreamDecode => "unsupported feature: decoding stream: decompression algorithms",
+        PdfError.Message { kind, len, bytes } => if kind == 2 { std.text.concat("backend error: ", pdf_error_message_text(len, bytes)) } else if kind == 3 { std.text.concat("backend error: parsing PDF: ", pdf_error_message_text(len, bytes)) } else { pdf_error_message_text(len, bytes) },
+        PdfError.LimitContentNodes => "content operand nodes exceeded its limit of 1000000",
+        PdfError.LimitContentOperators => "content operators exceeded its limit of 1000000",
+        PdfError.LimitGlyphs => "extracted glyph count exceeded its limit of 5000000",
+        PdfError.LimitDecodedSimpleFontGlyphs { limit } => "decoded simple-font glyphs exceeded its limit of ${limit}",
+        PdfError.LimitDecodedCompositeFontGlyphs { limit } => "decoded composite-font glyphs exceeded its limit of ${limit}",
+        PdfError.LimitDecodedUnicodeTextBytes { limit } => "decoded Unicode text bytes exceeded its limit of ${limit}",
+        PdfError.LimitFormDepth => "Form XObject recursion depth exceeded its limit of 32",
+        PdfError.LimitStreamInvocations => "content stream invocations exceeded its limit of 100000",
+        PdfError.LimitTotalDecodedBytes => "decoded extraction bytes exceeded its limit of 268435456",
+        PdfError.LimitFonts => "loaded font count exceeded its limit of 10000",
+        PdfError.LimitCmapEntries => "CMap entries exceeded its limit of 1000000",
+        PdfError.LimitCidWidthEntries => "CID width entries exceeded its limit of 100000",
+        PdfError.LimitVectorLines => "vector line count exceeded its limit of 1000000",
+        _ => std.text.concat("backend error: parsing PDF: ", pdf_lopdf_error_text(e)),
+    }
+}
+
+fn write_core_stage_error(stage: str, e: PdfError) needs { std.sys.Stdio } {
+    write_stderr("core ")
+    write_stderr(stage)
+    write_stderr(" failed: ")
+    write_stderr(pdf_core_error_text(e))
+    write_stderr("\n")
+}
+
+pub fn pdf_error_name(e: PdfError) -> str {
+    match e {
+        PdfError.InvalidHeader => "InvalidHeader",
+        PdfError.InvalidXref => "InvalidXref",
+        PdfError.MissingXrefEntry => "MissingXrefEntry",
+        PdfError.InvalidTrailer => "InvalidTrailer",
+        PdfError.InvalidOffset => "InvalidOffset",
+        PdfError.XrefStart => "XrefStart",
+        PdfError.XrefPrevStart => "XrefPrevStart",
+        PdfError.XrefStreamStart => "XrefStreamStart",
+        PdfError.Syntax => "Syntax",
+        PdfError.IndirectObject => "IndirectObject",
+        PdfError.StreamLength => "StreamLength",
+        PdfError.ObjectIdMismatch => "ObjectIdMismatch",
+        PdfError.DepthLimit => "DepthLimit",
+        PdfError.ReferenceCycle => "ReferenceCycle",
+        PdfError.ObjectNotFound => "ObjectNotFound",
+        PdfError.InvalidObjectStream => "InvalidObjectStream",
+        PdfError.NumericCast => "NumericCast",
+        PdfError.UnsupportedEncryption => "UnsupportedEncryption",
+        PdfError.LimitInputBytes => "LimitInputBytes",
+        PdfError.LimitObjects => "LimitObjects",
+        PdfError.LimitDecodedObjectStreamBytes => "LimitDecodedObjectStreamBytes",
+        PdfError.LimitReferenceDepth => "LimitReferenceDepth",
+        PdfError.LimitNestingDepth => "LimitNestingDepth",
+        PdfError.LimitDecodedStreamBytes => "LimitDecodedStreamBytes",
+        PdfError.LimitPages => "LimitPages",
+        PdfError.LimitPageTreeNodes => "LimitPageTreeNodes",
+        PdfError.LimitPageTreeDepth => "LimitPageTreeDepth",
+        PdfError.InvalidConfiguration => "InvalidConfiguration",
+        PdfError.UnresolvedContent => "UnresolvedContent",
+        PdfError.UnsupportedContent => "UnsupportedContent",
+        PdfError.LimitContentNodes => "LimitContentNodes",
+        PdfError.LimitContentOperators => "LimitContentOperators",
+        PdfError.LimitGlyphs => "LimitGlyphs",
+        PdfError.LimitDecodedSimpleFontGlyphs { .. } => "LimitDecodedSimpleFontGlyphs",
+        PdfError.LimitDecodedCompositeFontGlyphs { .. } => "LimitDecodedCompositeFontGlyphs",
+        PdfError.LimitDecodedUnicodeTextBytes { .. } => "LimitDecodedUnicodeTextBytes",
+        PdfError.LimitFormDepth => "LimitFormDepth",
+        PdfError.LimitStreamInvocations => "LimitStreamInvocations",
+        PdfError.LimitTotalDecodedBytes => "LimitTotalDecodedBytes",
+        PdfError.LimitFonts => "LimitFonts",
+        PdfError.LimitCmapEntries => "LimitCmapEntries",
+        PdfError.LimitCidWidthEntries => "LimitCidWidthEntries",
+        PdfError.LimitVectorLines => "LimitVectorLines",
+        PdfError.FlateStageEmpty { .. } => "FlateStageEmpty",
+        PdfError.FlateStageBadHeader { .. } => "FlateStageBadHeader",
+        PdfError.FlateStageTruncated { .. } => "FlateStageTruncated",
+        PdfError.FlateStageMalformed { .. } => "FlateStageMalformed",
+        PdfError.FlateStreamMalformed { .. } => "FlateStreamMalformed",
+        PdfError.ResolveObjectNotFound { .. } => "ResolveObjectNotFound",
+        PdfError.ResolveObjectReferenceCycle { .. } => "ResolveObjectReferenceCycle",
+        PdfError.BackendContextObjectNotFound { .. } => "BackendContextObjectNotFound",
+        PdfError.UnsupportedStreamDecode => "UnsupportedStreamDecode",
+        PdfError.Message { .. } => "Message",
+    }
+}
+
+/// Input failures; surfaced as exit code 2.
+@derive(Copy)
+pub enum InputError {
+    BadHeader,
+    BadLine { line: u64 },
+    VerifyFailed,
+}
+
+/// Token dumps are small; one GiB is a generous cap.
+const MAX_DUMP_BYTES: u64 = 1_073_741_824
+
+fn read_dump(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed } {
+    let bytes = std.sys.Fs.read_regular_bounded(path, MAX_DUMP_BYTES)?
+    std.bytes.Bytes.to_str(bytes)?
+}
+
+fn parse_field_u64(s: str, line_number: u64) -> u64 fails { InputError } {
+    try {
+        std.num.parse_u64(s)?
+    } catch {
+        _ => fail InputError.BadLine { line: line_number },
+    }
+}
+
+fn parse_field_u32(s: str, line_number: u64) -> u32 fails { InputError } {
+    try {
+        std.num.parse_u32(s)?
+    } catch {
+        _ => fail InputError.BadLine { line: line_number },
+    }
+}
+
+fn parse_field_f64(s: str, line_number: u64) -> f64 fails { InputError } {
+    try {
+        std.num.parse_f64(s)?
+    } catch {
+        _ => fail InputError.BadLine { line: line_number },
+    }
+}
+
+fn parse_token_line(line: str, line_number: u64) -> Token fails { InputError } {
+    let fields = std.text.split(line, "\t")
+    if fields.len() != 9 {
+        fail InputError.BadLine { line: line_number }
+    }
+    let bounds: Option<EvidenceRect> = if fields[5].is_empty() {
+        if !fields[6].is_empty() || !fields[7].is_empty() || !fields[8].is_empty() {
+            fail InputError.BadLine { line: line_number }
+        }
+        Option.None
+    } else {
+        Option.Some(EvidenceRect {
+            x0: parse_field_f64(fields[5], line_number)?,
+            y0: parse_field_f64(fields[6], line_number)?,
+            x1: parse_field_f64(fields[7], line_number)?,
+            y1: parse_field_f64(fields[8], line_number)?,
+        })
+    }
+    Token {
+        text: fields[0].clone(),
+        page: parse_field_u32(fields[1], line_number)?,
+        block: parse_field_u64(fields[2], line_number)?,
+        uncertain: false,
+        line_break_after: parse_field_u64(fields[3], line_number)? != 0,
+        page_break_after: parse_field_u64(fields[4], line_number)? != 0,
+        evidence: pdfdelta.token_evidence(bounds, .None, .None, .None, 0),
+    }
+}
+
+/// Parses one token dump back into tokens.
+pub fn parse_tokens(text: str) -> Vec<Token> fails { InputError } {
+    let lines = std.text.lines(text)
+    if lines.len() == 0 || lines[0] != "#pdfdelta-tokens-v1" {
+        fail InputError.BadHeader
+    }
+    let tokens: Vec<Token> = []
+    for i in 1..lines.len() {
+        tokens.push(parse_token_line(lines[i], i + 1)?)
+    }
+    tokens
+}
+
+fn render_kind_stats(mut out: str, name: str, ks: ChangeStats) {
+    out.push("stats\t${name}\t${ks.changes}\t${ks.old_tokens}\t${ks.new_tokens}\n")
+}
+
+/// Prints the canonical script encoding of a verified diff.
+pub fn render_diff(d: Diff) -> str {
+    let out = "#pdfdelta-diff-v1\n"
+    for change in d.changes {
+        let old = change.old_range()
+        let new = change.new_range()
+        let kind = change.kind_name()
+        out.push("change\t${kind}\t${old.start}\t${old.end}\t${new.start}\t${new.end}\n")
+    }
+    let stats = d.stats()
+    out.push("stats\told_tokens\t${stats.old_tokens}\n")
+    out.push("stats\tnew_tokens\t${stats.new_tokens}\n")
+    out.push("stats\tequal_tokens\t${stats.equal_tokens}\n")
+    render_kind_stats(mut out, "delete", stats.delete)
+    render_kind_stats(mut out, "insert", stats.insert)
+    render_kind_stats(mut out, "replace", stats.replace)
+    render_kind_stats(mut out, "move", stats.moves)
+    render_kind_stats(mut out, "reading-order", stats.reading_order)
+    render_kind_stats(mut out, "layout-only", stats.layout_only)
+    out
+}
+
+fn write_stdout(s: str) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _done = std.sys.Stdio.write_out_or_broken_pipe(s)?
+}
+
+fn write_stderr(s: str) needs { std.sys.Stdio } {
+    let _ok = (try std.sys.Stdio.write_err_bytes(s)).is_ok()
+}
+
+fn write_extraction_incomplete(issue: ExtractionIssue) needs { std.sys.Stdio } {
+    write_stderr("invalid benchmark input: extraction is incomplete: ")
+    write_stderr(issue.description)
+    write_stderr("\n")
+}
+
+fn cli_args() -> Vec<str> needs { std.sys.Env } {
+    let args: Vec<str> = []
+    let i: u64 = 0
+    let more = true
+    while more {
+        match std.sys.Env.arg(i) {
+            .Some(arg) => {
+                args.push(arg)
+                i += 1
+            },
+            .None => more = false,
+        }
+    }
+    args
+}
+
+fn write_bytes_stdout(bytes: [u8]) needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let _done = std.sys.Stdio.write_out_or_broken_pipe(bytes)?
+}
+
+
+
+
+fn io_error_os_code(kind: std.sys.IoKind) -> i32 {
+    match kind {
+        std.sys.IoKind.NotFound => std.os.ENOENT,
+        std.sys.IoKind.Denied => std.os.EACCES,
+        std.sys.IoKind.Exists => std.os.EEXIST,
+        std.sys.IoKind.NotDir => std.os.ENOTDIR,
+        std.sys.IoKind.IsDir => std.os.EISDIR,
+        std.sys.IoKind.Invalid => std.os.EINVAL,
+        std.sys.IoKind.Other { code } => code,
+        std.sys.IoKind.NotEmpty => std.os.ENOTEMPTY,
+        std.sys.IoKind.TimedOut => std.os.ETIMEDOUT,
+        std.sys.IoKind.BrokenPipe => std.os.EPIPE,
+        std.sys.IoKind.UnexpectedEof => 0,
+        std.sys.IoKind.WouldBlock => std.os.EAGAIN,
+        std.sys.IoKind.NotPermitted => std.os.EPERM,
+    }
+}
+
+fn cannot_open_message(error: std.sys.IoError) -> str {
+    let out = "cannot open "
+    std.text.push(mut out, error.path)
+    std.text.push(mut out, ": ")
+    std.text.push(mut out, error.kind.message())
+    std.text.push(mut out, " (os error ")
+    let code = io_error_os_code(error.kind)
+    std.text.push(mut out, "${code}")
+    std.text.push(mut out, ")")
+    out
+}
+
+fn write_cannot_open(error: std.sys.IoError) needs { std.sys.Stdio } {
+    write_stderr(cannot_open_message(error))
+    write_stderr("\n")
+}
+
+fn cli_write_trace_payload(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    if cli_path_is_gz(path) {
+        std.sys.Fs.write_atomic(path, std.compress.gzip.compress(bytes))?
+    } else {
+        std.sys.Fs.write_atomic(path, bytes)?
+    }
+}
+
+fn cli_optional_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
+    try {
+        std.Option.Some(std.sys.Fs.stat(path)?)
+    } catch {
+        _ => std.Option.None,
+    }
+}
+
+
+
+fn cli_bytes_eq_ascii_case(bytes: [u8], ascii: str) -> bool {
+    if bytes.len() != ascii.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let left = bytes[i]
+        let right = ascii.byte(i)
+        let folded = if left >= 65 && left <= 90 { left + 32 } else { left }
+        if folded != right {
+            return false
+        }
+    }
+    true
+}
+
+fn cli_path_is_gz(path: str) -> bool {
+    let os_path = std.path.OsPath.from_str(path)
+    match os_path.extension() {
+        .Some(extension) => cli_bytes_eq_ascii_case(extension, "gz"),
+        .None => false,
+    }
+}
+
+fn cli_token_sidecar_path(report_path: str, side: str, compressed: bool) -> str {
+    let base_view = if compressed { report_path[0..report_path.len() - 3] } else { report_path[0..report_path.len()] }
+    let suffix = if compressed { ".gz" } else { "" }
+    "${base_view}.${side}-tokens.jsonl${suffix}"
+}
+
+fn cli_output_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _stat = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn cli_refuse_existing_output(path: str, kind: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !cli_output_exists(path) {
+        return false
+    }
+    write_stderr("refusing to overwrite existing ${kind} ${path}: output path already exists
+")
+    true
+}
+
+fn cli_paths_refer_to_same_file(first: str, second: str) -> bool needs { std.sys.Fs } {
+    if first == "-" || second == "-" {
+        return false
+    }
+    if first == second {
+        return true
+    }
+    let first_stat = cli_optional_stat(first)
+    let second_stat = cli_optional_stat(second)
+    if first_stat is .Some(a) && second_stat is .Some(b) {
+        if a.dev == b.dev && a.inode == b.inode && a.inode_hi == b.inode_hi {
+            return true
+        }
+        let resolved: Option<(str, str)> = try {
+            std.Option.Some((std.sys.Fs.resolve(first)?, std.sys.Fs.resolve(second)?))
+        } catch {
+            _ => std.Option.None,
+        }
+        if resolved is .Some(pair) {
+            return pair.0 == pair.1
+        }
+    }
+    std.path.normalize(first) == std.path.normalize(second)
+}
+
+fn write_dump_output_error(context: str, error: std.sys.IoError) needs { std.sys.Stdio } {
+    write_stderr("cannot write ")
+    write_stderr(context)
+    write_stderr(": ")
+    write_stderr(error.kind.message())
+    write_stderr(" (os error ")
+    write_stderr("${io_error_os_code(error.kind)}")
+    write_stderr(")\n")
+}
+
+fn cli_read_input(path: str) -> std.bytes.Bytes needs { std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    if path == "-" {
+        std.sys.Stdio.read_all_bytes(MAX_DUMP_BYTES)?
+    } else {
+        std.sys.Fs.read_regular_bounded(path, MAX_DUMP_BYTES)?
+    }
+}
+
+fn cli_read_password_file(path: str) -> str needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PdfError } {
+    if path == "-" {
+        fail PdfError.InvalidConfiguration
+    }
+    let bytes = std.sys.Fs.read_regular_bounded(path, 4096)?
+    let len = bytes.len()
+    let end = if len >= 2 && bytes.byte(len - 2) == 13 && bytes.byte(len - 1) == 10 {
+        len - 2
+    } else if len >= 1 && bytes.byte(len - 1) == 10 {
+        len - 1
+    } else {
+        len
+    }
+    std.text.from_utf8_slice(bytes.view_of()[..end])?
+}
+
+fn cli_read_optional_password_file(path: Option<str>) -> Option<str> needs { std.sys.Fs } fails { std.sys.IoError, std.Malformed, PdfError } {
+    match path {
+        .Some(password_path) => .Some(cli_read_password_file(password_path)?),
+        .None => .None,
+    }
+}
+
+fn cli_parse_font_identity(value: str, mut identities: Vec<(Vec<u8>, Vec<u8>)>) fails { PdfError } {
+    let parts = std.text.splitn(value, "=", 2)
+    if parts.len() != 2 {
+        fail PdfError.InvalidConfiguration
+    }
+    let base = if parts[0].len() > 0 && std.bytes.of_str(parts[0])[0] == 47 { parts[0][1..parts[0].len()] } else { parts[0] }
+    external_font_identities_insert(mut identities, std.bytes.of_str(base), std.bytes.of_str(parts[1]))?
+}
+
+fn clone_extraction_issue(issue: ExtractionIssue) -> ExtractionIssue {
+    ExtractionIssue { kind: issue.kind, scope: issue.scope, description: issue.description.clone() }
+}
+
+fn append_extraction_issues(base: [ExtractionIssue], extra: [ExtractionIssue]) -> Vec<ExtractionIssue> {
+    let out: Vec<ExtractionIssue> = []
+    for issue in base {
+        out.push(clone_extraction_issue(issue))
+    }
+    for issue in extra {
+        out.push(clone_extraction_issue(issue))
+    }
+    out
+}
+
+
+fn flow_issue_page(issue: ExtractionIssue) -> Option<u32> {
+    match issue.scope {
+        IssueScope.Page(page) => .Some(page),
+        IssueScope.PageGlyphGap(page, _, _) => .Some(page),
+        _ => .None,
+    }
+}
+
+fn flow_is_image_only_issue(issue: ExtractionIssue) -> bool {
+    issue.description.starts_with("page has a potentially visible image and no comparison-visible native glyphs")
+}
+
+fn flow_insert_sorted_u32(mut pages: Vec<u32>, page: u32) {
+    if pages.contains(page) {
+        return
+    }
+    let position = pages.len()
+    for i in 0..pages.len() {
+        if pages[i] > page {
+            position = i
+            break
+        }
+    }
+    pages.insert(position, page) ?? ()
+}
+
+fn flow_u32_slice_contains(values: [u32], needle: u32) -> bool {
+    for value in values {
+        if value == needle {
+            return true
+        }
+    }
+    false
+}
+
+fn flow_image_issue_pages(issues: [ExtractionIssue]) -> Vec<u32> {
+    let pages: Vec<u32> = []
+    for issue in issues {
+        if flow_is_image_only_issue(issue) {
+            if flow_issue_page(issue) is .Some(page) {
+                flow_insert_sorted_u32(mut pages, page)
+            }
+        }
+    }
+    pages
+}
+
+fn flow_encoded_image_lookup(encoded: [(u32, str)], page: u32) -> Option<str> {
+    for entry in encoded {
+        if entry.0 == page {
+            return .Some(entry.1.clone())
+        }
+    }
+    .None
+}
+
+fn flow_insert_image_token_entry(mut entries: Vec<(u32, str)>, page: u32, text: str) {
+    let position = entries.len()
+    for i in 0..entries.len() {
+        if entries[i].0 > page {
+            position = i
+            break
+        }
+    }
+    entries.insert(position, (page, text.clone())) ?? ()
+}
+
+fn flow_insert_image_rule(mut entries: Vec<(u64, u8)>, page: u32, rule: u8) {
+    let page_number = page.to_u64() + 1
+    let position = entries.len()
+    for i in 0..entries.len() {
+        if entries[i].0 > page_number {
+            position = i
+            break
+        }
+    }
+    entries.insert(position, (page_number, rule)) ?? ()
+}
+
+struct FlowImageResolution {
+    old_tokens: Vec<(u32, str)>,
+    new_tokens: Vec<(u32, str)>,
+    old_resolved: Vec<u32>,
+    new_resolved: Vec<u32>,
+    old_rules: Vec<(u64, u8)>,
+    new_rules: Vec<(u64, u8)>,
+}
+
+fn flow_resolve_encoded_image_pages(
+    old_issue_pages: [u32],
+    old_encoded: [(u32, str)],
+    new_issue_pages: [u32],
+    new_encoded: [(u32, str)],
+    old_pixels: [(u32, str)],
+    new_pixels: [(u32, str)],
+) -> FlowImageResolution {
+    let result = FlowImageResolution {
+        old_tokens: [],
+        new_tokens: [],
+        old_resolved: [],
+        new_resolved: [],
+        old_rules: [],
+        new_rules: [],
+    }
+    for page in old_issue_pages {
+        if flow_u32_slice_contains(new_issue_pages, page) {
+            let old_hash = flow_encoded_image_lookup(old_encoded, page)
+            let new_hash = flow_encoded_image_lookup(new_encoded, page)
+            let encoded_equal = if old_hash is .Some(old_value) {
+                if new_hash is .Some(new_value) {
+                    old_value == new_value
+                } else {
+                    false
+                }
+            } else {
+                false
+            }
+            if encoded_equal {
+                let token = "⟦image-encoded:${old_hash ?? ""}⟧"
+                flow_insert_image_token_entry(mut result.old_tokens, page, token)
+                flow_insert_image_token_entry(mut result.new_tokens, page, token)
+                flow_insert_sorted_u32(mut result.old_resolved, page)
+                flow_insert_sorted_u32(mut result.new_resolved, page)
+                flow_insert_image_rule(mut result.old_rules, page, 1)
+                flow_insert_image_rule(mut result.new_rules, page, 1)
+            } else {
+                let old_pixel = flow_encoded_image_lookup(old_pixels, page)
+                let new_pixel = flow_encoded_image_lookup(new_pixels, page)
+                if old_pixel is .Some(old_value) {
+                    if new_pixel is .Some(new_value) {
+                        flow_insert_image_token_entry(mut result.old_tokens, page, "⟦image:${old_value}⟧")
+                        flow_insert_image_token_entry(mut result.new_tokens, page, "⟦image:${new_value}⟧")
+                        flow_insert_sorted_u32(mut result.old_resolved, page)
+                        flow_insert_sorted_u32(mut result.new_resolved, page)
+                        flow_insert_image_rule(mut result.old_rules, page, 2)
+                        flow_insert_image_rule(mut result.new_rules, page, 2)
+                    }
+                }
+            }
+        } else {
+            if flow_encoded_image_lookup(old_encoded, page) is .Some(hash) {
+                flow_insert_image_token_entry(mut result.old_tokens, page, "⟦image-encoded:${hash}⟧")
+                flow_insert_sorted_u32(mut result.old_resolved, page)
+                flow_insert_image_rule(mut result.old_rules, page, 1)
+            } else if flow_encoded_image_lookup(old_pixels, page) is .Some(hash) {
+                flow_insert_image_token_entry(mut result.old_tokens, page, "⟦image:${hash}⟧")
+                flow_insert_sorted_u32(mut result.old_resolved, page)
+                flow_insert_image_rule(mut result.old_rules, page, 2)
+            }
+        }
+    }
+    for page in new_issue_pages {
+        if !flow_u32_slice_contains(old_issue_pages, page) {
+            if flow_encoded_image_lookup(new_encoded, page) is .Some(hash) {
+                flow_insert_image_token_entry(mut result.new_tokens, page, "⟦image-encoded:${hash}⟧")
+                flow_insert_sorted_u32(mut result.new_resolved, page)
+                flow_insert_image_rule(mut result.new_rules, page, 1)
+            } else if flow_encoded_image_lookup(new_pixels, page) is .Some(hash) {
+                flow_insert_image_token_entry(mut result.new_tokens, page, "⟦image:${hash}⟧")
+                flow_insert_sorted_u32(mut result.new_resolved, page)
+                flow_insert_image_rule(mut result.new_rules, page, 2)
+            }
+        }
+    }
+    result
+}
+
+fn flow_empty_token() -> Token {
+    Token {
+        text: "",
+        page: 0,
+        evidence: .None,
+        block: 0,
+        uncertain: false,
+        line_break_after: false,
+        page_break_after: false,
+    }
+}
+
+fn flow_insert_image_tokens(mut stream: TokenStream, image_tokens: [(u32, str)]) {
+    if image_tokens.len() == 0 {
+        return
+    }
+    let present_pages: std.Set<u32> = std.Set.new()
+    for token in stream.tokens {
+        present_pages.insert(token.page)
+    }
+    let insertions: Vec<(u32, str)> = []
+    let inserted_pages: std.Set<u32> = std.Set.new()
+    for entry in image_tokens {
+        if present_pages.contains(entry.0) || inserted_pages.contains(entry.0) {
+            continue
+        }
+        inserted_pages.insert(entry.0)
+        insertions.push((entry.0, entry.1.clone()))
+    }
+    if insertions.len() == 0 {
+        return
+    }
+    let original_tokens = std.mem.take(mut stream.tokens)
+    let original_sources = std.mem.take(mut stream.source_glyphs)
+    let merged_tokens: Vec<Token> = Vec.with_capacity(original_tokens.len() + insertions.len())
+    let merged_sources: Vec<Vec<u64>> = if original_sources.len() > 0 { Vec.with_capacity(original_sources.len() + insertions.len()) } else { [] }
+    let token_index: u64 = 0
+    let insertion_index: u64 = 0
+    while insertion_index < insertions.len() {
+        let page = insertions[insertion_index].0
+        while token_index < original_tokens.len() && original_tokens[token_index].page < page {
+            merged_tokens.push(std.mem.replace(mut original_tokens[token_index], flow_empty_token()))
+            if original_sources.len() > 0 {
+                merged_sources.push(std.mem.take(mut original_sources[token_index]))
+            }
+            token_index += 1
+        }
+        merged_tokens.push(Token {
+            text: insertions[insertion_index].1.clone(),
+            page,
+            block: 0,
+            uncertain: false,
+            line_break_after: false,
+            page_break_after: false,
+            evidence: .None,
+        })
+        if original_sources.len() > 0 {
+            merged_sources.push([])
+        }
+        insertion_index += 1
+    }
+    while token_index < original_tokens.len() {
+        merged_tokens.push(original_tokens[token_index].clone())
+        if original_sources.len() > 0 {
+            merged_sources.push(original_sources[token_index].clone())
+        }
+        token_index += 1
+    }
+    stream.tokens = merged_tokens
+    stream.source_glyphs = merged_sources
+}
+
+fn flow_retained_image_issues(move issues: Vec<ExtractionIssue>, resolved: [u32]) -> Vec<ExtractionIssue> {
+    let retained: Vec<ExtractionIssue> = []
+    for issue in move issues {
+        let remove = false
+        if flow_is_image_only_issue(issue) {
+            if flow_issue_page(issue) is .Some(page) {
+                remove = flow_u32_slice_contains(resolved, page)
+            }
+        }
+        if !remove {
+            retained.push(move issue)
+        }
+    }
+    retained
+}
+
+struct FlowPairResult {
+    pair: OrderPair,
+    old_trace: FlowSideTrace,
+    new_trace: FlowSideTrace,
+    ordered_old_tokens: u64,
+    ordered_new_tokens: u64,
+    old_issues: Vec<ExtractionIssue>,
+    new_issues: Vec<ExtractionIssue>,
+    old_paint_issues: u64,
+    new_paint_issues: u64,
+    old_glyph_name_pages: Vec<u32>,
+    new_glyph_name_pages: Vec<u32>,
+    old_image_identity_pages: Vec<u64>,
+    new_image_identity_pages: Vec<u64>,
+    old_image_identity_rules: Vec<(u64, u8)>,
+    new_image_identity_rules: Vec<(u64, u8)>,
+    old_source_document: Option<GlyphDocument>,
+    new_source_document: Option<GlyphDocument>,
+}
+
+fn flow_extract_outcome_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TextExtractionOutcome fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
+}
+
+fn flow_extract_document_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> GlyphDocument fails { PdfError } {
+    let outcome = flow_extract_outcome_password(data, password, move identities, limit_scale)?
+    if outcome.issues.len() > 0 {
+        fail PdfError.UnresolvedContent
+    }
+    outcome.document
+}
+
+/// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
+fn flow_extract_stream_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TokenStream needs { std.tasks.Tasks } fails { PdfError } {
+    tokens_for_document_parallel(flow_extract_document_password(data, password, move identities, limit_scale)?)?
+}
+
+
+
+struct FlowSideTrace {
+    input_bytes: u64 = 0,
+    input_us: u64 = 0,
+    pages: u64 = 0,
+    parse_us: u64 = 0,
+    glyphs: u64 = 0,
+    extraction_issues: u64 = 0,
+    unresolved_issues: u64 = 0,
+    unsupported_issues: u64 = 0,
+    first_issue_kind: u8 = 0,
+    first_issue_description: str = "",
+    glyph_us: u64 = 0,
+    candidate_tokens: u64 = 0,
+    tokenization_us: u64 = 0,
+}
+
+struct FlowExtractedSide {
+    side: SideCandidates,
+    trace: FlowSideTrace,
+    issues: Vec<ExtractionIssue>,
+    glyph_name_identity_pages: Vec<u32>,
+    image_issue_pages: Vec<u32>,
+    encoded_image_pages: Vec<(u32, str)>,
+    pixel_image_pages: Vec<(u32, str)>,
+    source_document: Option<GlyphDocument>,
+}
+
+fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64, retain_sources: bool) -> FlowExtractedSide needs { std.tasks.Tasks, std.sys.Clock } fails { PdfError } {
+    let input_bytes = data.len()
+    let parse_timer = std.time.Timer.start()
+    let pdf = backend_load_with_password(data, parse_limits_default(), password)?
+    let parse_us = parse_timer.elapsed_ns() / 1000
+    let pages = pdf.pages.len()
+    let glyph_timer = std.time.Timer.start()
+    let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
+    let glyph_us = glyph_timer.elapsed_ns() / 1000
+    let glyphs = outcome.document.items.len()
+    let extraction_issues = outcome.issues.len()
+    let unsupported_issues: u64 = 0
+    let unresolved_issues: u64 = 0
+    let first_issue_kind: u8 = 0
+    let first_issue_description = ""
+    if outcome.issues.len() > 0 {
+        first_issue_kind = match outcome.issues[0].kind {
+            IssueKind.Unsupported => 1,
+            IssueKind.Unresolved => 2,
+        }
+        first_issue_description = outcome.issues[0].description.clone()
+    }
+    for issue in outcome.issues {
+        match issue.kind {
+            IssueKind.Unsupported => unsupported_issues += 1,
+            IssueKind.Unresolved => unresolved_issues += 1,
+        }
+    }
+    let source_document: Option<GlyphDocument> = if retain_sources { .Some(copy_glyph_document(outcome.document.items)) } else { .None }
+    let tokenization_timer = std.time.Timer.start()
+    let side = order_candidates_for_document_retention(move outcome.document, retain_sources)?
+    let tokenization_us = tokenization_timer.elapsed_ns() / 1000
+    let trace = FlowSideTrace {
+        input_bytes,
+        pages,
+        parse_us,
+        glyphs,
+        extraction_issues,
+        unresolved_issues,
+        unsupported_issues,
+        first_issue_kind,
+        first_issue_description,
+        glyph_us,
+        candidate_tokens: side.candidates.layout.tokens.len(),
+        tokenization_us,
+    }
+    FlowExtractedSide {
+        side,
+        trace,
+        image_issue_pages: flow_image_issue_pages(outcome.issues),
+        encoded_image_pages: outcome.encoded_image_pages.clone(),
+        pixel_image_pages: outcome.pixel_image_pages.clone(),
+        issues: outcome.issues,
+        glyph_name_identity_pages: outcome.glyph_name_identity_pages,
+        source_document,
+    }
+}
+
+fn pop_extraction_outcome_result(mut results: Vec<std.Result<FlowExtractedSide, PdfError>>) -> std.Result<FlowExtractedSide, PdfError> fails { PdfError } {
+    try {
+        results.pop()?
+    } catch {
+        std.NotFound {} => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn flow_extract_order_pair(
+    old_data: [u8],
+    old_password: Option<str>,
+    move old_identities: Vec<(Vec<u8>, Vec<u8>)>,
+    new_data: [u8],
+    new_password: Option<str>,
+    move new_identities: Vec<(Vec<u8>, Vec<u8>)>,
+    limit_scale: f64,
+    retain_sources: bool,
+) -> FlowPairResult needs { std.tasks.Tasks, std.sys.Clock } fails { PdfError } {
+    let extraction_indices: Vec<u64> = [0, 1]
+    let extraction_results = std.tasks.par_map(extraction_indices.view_of()) { index: u64 =>
+        if index == 0 {
+            try { flow_extract_side_password(old_data, old_password, old_identities.clone(), limit_scale, retain_sources)? }
+        } else {
+            try { flow_extract_side_password(new_data, new_password, new_identities.clone(), limit_scale, retain_sources)? }
+        }
+    }
+    let new_result = pop_extraction_outcome_result(mut extraction_results)?
+    let old_result = pop_extraction_outcome_result(mut extraction_results)?
+    let old_extracted = old_result?
+    let new_extracted = new_result?
+    let images = flow_resolve_encoded_image_pages(
+        old_extracted.image_issue_pages,
+        old_extracted.encoded_image_pages,
+        new_extracted.image_issue_pages,
+        new_extracted.encoded_image_pages,
+        old_extracted.pixel_image_pages,
+        new_extracted.pixel_image_pages,
+    )
+    let paint = paint_comparison_issues(old_extracted.side.paint_inventory, new_extracted.side.paint_inventory)
+    let old_paint_count = if paint.0.len() > 0 { 1 } else { 0 }
+    let new_paint_count = if paint.1.len() > 0 { 1 } else { 0 }
+    let pair = order_pair_from_sides(move old_extracted.side, move new_extracted.side)?
+    let ordered_old_tokens = pair.old.tokens.len()
+    let ordered_new_tokens = pair.new.tokens.len()
+    flow_insert_image_tokens(mut pair.old, images.old_tokens)
+    flow_insert_image_tokens(mut pair.new, images.new_tokens)
+    let old_base_issues = flow_retained_image_issues(move old_extracted.issues, images.old_resolved)
+    let new_base_issues = flow_retained_image_issues(move new_extracted.issues, images.new_resolved)
+    let old_image_pages: Vec<u64> = []
+    for rule in images.old_rules {
+        old_image_pages.push(rule.0)
+    }
+    let new_image_pages: Vec<u64> = []
+    for rule in images.new_rules {
+        new_image_pages.push(rule.0)
+    }
+    FlowPairResult {
+        pair,
+        old_trace: old_extracted.trace,
+        new_trace: new_extracted.trace,
+        ordered_old_tokens,
+        ordered_new_tokens,
+        old_issues: append_extraction_issues(old_base_issues, paint.0),
+        new_issues: append_extraction_issues(new_base_issues, paint.1),
+        old_paint_issues: old_paint_count,
+        new_paint_issues: new_paint_count,
+        old_glyph_name_pages: old_extracted.glyph_name_identity_pages.clone(),
+        new_glyph_name_pages: new_extracted.glyph_name_identity_pages.clone(),
+        old_image_identity_pages: old_image_pages,
+        new_image_identity_pages: new_image_pages,
+        old_image_identity_rules: images.old_rules,
+        new_image_identity_rules: images.new_rules,
+        old_source_document: move old_extracted.source_document,
+        new_source_document: move new_extracted.source_document,
+    }
+}
+
+fn empty_flow_side_report() -> FlowSideReport {
+    FlowSideReport { issues: [], paint_issues: 0, glyph_name_identity_pages: [], image_identity_pages: [], image_identity_rules: [] }
+}
+
+fn order_uncertain_pages(pages: [PageOrderEvidence]) -> std.Set<u32> {
+    let out: std.Set<u32> = std.Set.new()
+    for page in pages {
+        if page.uncertain {
+            let _ = out.insert(page.page)
+        }
+    }
+    out
+}
+
+fn flow_extract_tokens_password(data: [u8], password: Option<str>) -> Vec<Token> needs { std.tasks.Tasks } fails { PdfError } {
+    flow_extract_stream_password(data, password, [], 1.0)?.tokens
+}
+
+fn flow_extract_tokens(data: [u8]) -> Vec<Token> needs { std.tasks.Tasks } fails { PdfError } {
+    flow_extract_stream_password(data, .None, [], 1.0)?.tokens
+}
+
+fn extraction_outcome_from_error(error: PdfError) -> TextExtractionOutcome fails { PdfError } {
+    let issue = extraction_issue_from_error(IssueScope.Document, error)?
+    TextExtractionOutcome {
+        document: GlyphDocument { items: [], vector_lines: [], marked_content: [], displacements: [], non_text_paint_bounds: [] },
+        issues: [issue],
+        glyph_name_identity_pages: [],
+        encoded_image_pages: [],
+        pixel_image_pages: [],
+    }
+}
+
+fn extraction_outcome_for_input(data: [u8], password: Option<str>) -> TextExtractionOutcome fails { PdfError } {
+    let pdf = backend_load_with_password(data, parse_limits_default(), password) catch {
+        e => return extraction_outcome_from_error(e)?,
+    }
+    extract_outcome_for_flow(move pdf, move extraction_limits_default(), [])?
+}
+
+fn optional_password(args: Vec<str>, index: u64) -> Option<str> {
+    if args.len() > index {
+        return .Some(args[index].clone())
+    }
+    .None
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock } {
+    std.sys.Process.ignore_sigpipe()
+    let args = cli_args()
+    if args.len() == 2 && args[0] == "inflate" {
+        // Validation harness: inflate one zlib stream and write raw bytes.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let raw = std.bytes.Bytes.view_of(bytes)
+            let out = inflate_zlib(raw, 67108864)?
+            write_bytes_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            _ => {
+                write_stderr("error: inflate failed\n")
+                2
+            },
+        }
+    }
+    if args.len() == 2 && args[0] == "partialinflate" {
+        let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES) ?? return 1
+        let out: Vec<u8> = []
+        let err: std.Option<InflateError> = try {
+            inflate_zlib_into(std.bytes.Bytes.view_of(bytes), 67108864, mut out)?
+            .None
+        } catch {
+            e => .Some(e),
+        }
+        write_bytes_stdout(out) ?? return 1
+        if err is .Some(e) {
+            write_stderr("partial-error\n")
+        }
+        return 0
+    }
+    if args.len() == 2 && args[0] == "lenientinflate" {
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let raw = std.bytes.Bytes.view_of(bytes)
+            let out = inflate_zlib_lenient(raw, 67108864)?
+            write_bytes_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            _ => {
+                write_stderr("error: lenient inflate failed\n")
+                2
+            },
+        }
+    }
+    if args.len() == 2 && args[0] == "rawinflate" {
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let raw = std.bytes.Bytes.view_of(bytes)
+            let out: Vec<u8> = []
+            inflate_raw_into(raw, 67108864, mut out)?
+            write_bytes_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_stderr("error: raw inflate failed\n")
+                2
+            },
+        }
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "pdfobj-dump" {
+        // Validation harness: canonical object-level oracle dump of one PDF.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let doc = load_document_with_limits_password(std.bytes.Bytes.view_of(bytes), parse_limits_default(), optional_password(args, 2))?
+            let text = dump_objects(doc)
+            write_stdout(text)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_stderr("invalid benchmark input: cannot load PDF: ")
+                write_stderr(pdf_lopdf_error_text(e))
+                write_stderr("\n")
+                2
+            },
+        }
+    }
+    if args.len() == 2 && args[0] == "pdfpages" {
+        // Validation harness: page count, version, and per-page object ids.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let pdf = backend_load(std.bytes.Bytes.view_of(bytes), parse_limits_default())?
+            let out = ""
+            std.text.push(mut out, "version ")
+            std.text.push_u64(mut out, pdf.version.major.to_u64())
+            std.text.push(mut out, ".")
+            std.text.push_u64(mut out, pdf.version.minor.to_u64())
+            std.text.push(mut out, "\n")
+            for page in pdf.pages {
+                std.text.push(mut out, "page ")
+                std.text.push_u64(mut out, page.object_number.to_u64())
+                std.text.push(mut out, " ")
+                std.text.push_u64(mut out, page.generation.to_u64())
+                std.text.push(mut out, "\n")
+            }
+            std.text.push(mut out, "issues ")
+            std.text.push_u64(mut out, pdf.issues.len())
+            std.text.push(mut out, "\n")
+            write_stdout(out)?
+            0
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            _ => {
+                write_stderr("error: pdf backend failed\n")
+                2
+            },
+        }
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "pdfglyph-dump" {
+        // Extraction-level oracle: canonical glyph/vector-line inventory of
+        // one PDF, byte-identical to `pdfbench flow-glyph-dump`.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let outcome = extraction_outcome_for_input(std.bytes.Bytes.view_of(bytes), optional_password(args, 2))?
+            if outcome.issues.len() > 0 {
+                write_extraction_incomplete(outcome.issues[0])
+                2
+            } else {
+                let writer = std.io.StdoutWriter.with_capacity(262144)
+                let write_error: Option<std.sys.IoError> = try {
+                    provide { std.tasks.PoolTasks } { write_glyphs_stdout(outcome.document, mut writer)? }
+                    let _done = stdout_finish(move writer)?
+                    std.Option.None
+                } catch {
+                    e => std.Option.Some(e),
+                }
+                match write_error {
+                    .Some(error) => {
+                        write_dump_output_error("glyph dump", error)
+                        2
+                    },
+                    .None => 0,
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_core_stage_error("tsv extraction", e)
+                2
+            },
+        }
+    }
+    if (args.len() == 2 || args.len() == 3) && args[0] == "pdftokens-dump" {
+        // Token-pipeline oracle: canonical comparison token stream of one
+        // PDF, byte-identical to `pdfbench flow-tsv-dump`.
+        return try {
+            let bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let outcome = extraction_outcome_for_input(std.bytes.Bytes.view_of(bytes), optional_password(args, 2))?
+            if outcome.issues.len() > 0 {
+                write_extraction_incomplete(outcome.issues[0])
+                2
+            } else {
+                let stream = provide { std.tasks.PoolTasks } { tokens_for_document_parallel(outcome.document)? }
+                let writer = std.io.StdoutWriter.with_capacity(262144)
+                let write_error: Option<std.sys.IoError> = try {
+                    provide { std.tasks.PoolTasks } { write_tokens_stdout(stream, mut writer)? }
+                    let _done = stdout_finish(move writer)?
+                    std.Option.None
+                } catch {
+                    e => std.Option.Some(e),
+                }
+                match write_error {
+                    .Some(error) => {
+                        write_dump_output_error("token dump", error)
+                        2
+                    },
+                    .None => 0,
+                }
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_core_stage_error("tsv extraction", e)
+                2
+            },
+        }
+    }
+    if args.len() >= 3 && args[0] == "flow" {
+        return try {
+            let json_path: Option<str> = .None
+            let flow_json_path: Option<str> = .None
+            let trace_json_path: Option<str> = .None
+            let output_path: Option<str> = .None
+            let quiet = false
+            let include_tokens = false
+            let include_geometry = false
+            let full_json = false
+            let color_choice: u8 = 0
+            let limit_scale = 1.0
+            let old_password_file: Option<str> = .None
+            let new_password_file: Option<str> = .None
+            let old_identities: Vec<(Vec<u8>, Vec<u8>)> = []
+            let new_identities: Vec<(Vec<u8>, Vec<u8>)> = []
+            let inputs: Vec<str> = []
+            let i: u64 = 1
+            while i < args.len() {
+                let arg = args[i]
+                if (arg == "--json" || arg == "-j") && i + 1 < args.len() {
+                    json_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--compact-json" {
+                } else if arg == "--full-json" {
+                    full_json = true
+                } else if arg == "--color" && i + 1 < args.len() {
+                    if args[i + 1] == "always" {
+                        color_choice = 2
+                    } else if args[i + 1] == "never" {
+                        color_choice = 1
+                    } else if args[i + 1] != "auto" {
+                        fail PdfError.InvalidConfiguration
+                    }
+                    i += 1
+                } else if arg == "--flow-json" && i + 1 < args.len() {
+                    flow_json_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--trace-json" && i + 1 < args.len() {
+                    trace_json_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--tokens" {
+                    include_tokens = true
+                } else if arg == "--geometry" {
+                    include_geometry = true
+                } else if (arg == "--output" || arg == "-o") && i + 1 < args.len() {
+                    output_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--quiet" || arg == "-q" {
+                    quiet = true
+                } else if arg == "--limit-scale" && i + 1 < args.len() {
+                    limit_scale = try {
+                        std.num.parse_f64(args[i + 1])?
+                    } catch {
+                        std.Malformed { .. } => fail PdfError.InvalidConfiguration,
+                    }
+                    i += 1
+                } else if arg == "--old-password-file" && i + 1 < args.len() {
+                    old_password_file = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--new-password-file" && i + 1 < args.len() {
+                    new_password_file = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--old-font-identity" && i + 1 < args.len() {
+                    cli_parse_font_identity(args[i + 1], mut old_identities)?
+                    i += 1
+                } else if arg == "--new-font-identity" && i + 1 < args.len() {
+                    cli_parse_font_identity(args[i + 1], mut new_identities)?
+                    i += 1
+                } else if !(arg.len() >= 2 && std.bytes.of_str(arg)[0] == 45 && std.bytes.of_str(arg)[1] == 45) {
+                    inputs.push(arg.clone())
+                } else {
+                    fail PdfError.InvalidConfiguration
+                }
+                i += 1
+            }
+            if inputs.len() != 2 {
+                fail PdfError.InvalidConfiguration
+            }
+            let old_path = inputs[0]
+            let new_path = inputs[1]
+            if old_path == "-" && new_path == "-" {
+                write_stderr("cannot read both OLD_PDF and NEW_PDF from standard input\n")
+                return 2
+            }
+            if trace_json_path is .Some(trace_path) {
+                if cli_paths_refer_to_same_file(trace_path, old_path) {
+                    write_stderr("refusing trace output ${trace_path} because it refers to the old PDF ${old_path}\n")
+                    return 2
+                }
+                if cli_paths_refer_to_same_file(trace_path, new_path) {
+                    write_stderr("refusing trace output ${trace_path} because it refers to the new PDF ${new_path}\n")
+                    return 2
+                }
+                if json_path is .Some(json_report_path) {
+                    if cli_paths_refer_to_same_file(trace_path, json_report_path) {
+                        write_stderr("refusing trace output ${trace_path} because it refers to the JSON report ${json_report_path}\n")
+                        return 2
+                    }
+                }
+                if output_path is .Some(text_report_path) {
+                    if cli_paths_refer_to_same_file(trace_path, text_report_path) {
+                        write_stderr("refusing trace output ${trace_path} because it refers to the text report ${text_report_path}\n")
+                        return 2
+                    }
+                }
+                if cli_output_exists(trace_path) {
+                    write_stderr("refusing to overwrite existing flow trace report ${trace_path}: output path already exists\n")
+                    return 2
+                }
+            }
+            if output_path is .Some(report_path) {
+                if json_path is .Some(json_report_path) {
+                    if cli_paths_refer_to_same_file(report_path, json_report_path) {
+                        write_stderr("refusing text report output ${report_path} because it refers to the JSON report ${json_report_path}\n")
+                        return 2
+                    }
+                }
+            }
+            if json_path is .Some(report_path) {
+                if cli_paths_refer_to_same_file(report_path, old_path) {
+                    write_stderr("refusing JSON output ${report_path} because it refers to the old PDF ${old_path}\n")
+                    return 2
+                }
+                if cli_paths_refer_to_same_file(report_path, new_path) {
+                    write_stderr("refusing JSON output ${report_path} because it refers to the new PDF ${new_path}\n")
+                    return 2
+                }
+            }
+            if output_path is .Some(report_path) {
+                if cli_paths_refer_to_same_file(report_path, old_path) {
+                    write_stderr("refusing text report output ${report_path} because it refers to the old PDF ${old_path}\n")
+                    return 2
+                }
+                if cli_paths_refer_to_same_file(report_path, new_path) {
+                    write_stderr("refusing text report output ${report_path} because it refers to the new PDF ${new_path}\n")
+                    return 2
+                }
+            }
+            if (include_tokens || include_geometry) && flow_json_path is .None {
+                fail PdfError.InvalidConfiguration
+            }
+            if flow_json_path is .Some(report_path) {
+                let collision_others: Vec<str> = []
+                if json_path is .Some(path) { collision_others.push(path.clone()) }
+                if output_path is .Some(path) { collision_others.push(path.clone()) }
+                if trace_json_path is .Some(path) { collision_others.push(path.clone()) }
+                if old_password_file is .Some(path) { collision_others.push(path.clone()) }
+                if new_password_file is .Some(path) { collision_others.push(path.clone()) }
+                collision_others.push(old_path.clone())
+                collision_others.push(new_path.clone())
+                let compressed = cli_path_is_gz(report_path)
+                let flow_outputs: Vec<str> = [report_path.clone()]
+                if include_tokens {
+                    flow_outputs.push(cli_token_sidecar_path(report_path, "old", compressed))
+                    flow_outputs.push(cli_token_sidecar_path(report_path, "new", compressed))
+                }
+                for flow_output in flow_outputs {
+                    for other in collision_others {
+                        if cli_paths_refer_to_same_file(flow_output, other) {
+                            write_stderr("refusing flow output ${flow_output}: it names another input or output ${other}\n")
+                            return 2
+                        }
+                    }
+                    collision_others.push(flow_output.clone())
+                }
+            }
+            let old_password: Option<str> = match old_password_file {
+                .Some(password_path) => {
+                    let loaded_password: Option<str> = try {
+                        std.Option.Some(cli_read_password_file(password_path)?)
+                    } catch {
+                        std.sys.IoError { kind, path: error_path } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": ")
+                            write_cannot_open(std.sys.io(kind, error_path))
+                            return 2
+                        },
+                        std.Malformed { .. } => {
+                            write_stderr("password file ")
+                            write_stderr(password_path)
+                            write_stderr(" is not valid UTF-8\n")
+                            return 2
+                        },
+                        PdfError.InvalidConfiguration { .. } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": standard input is reserved for PDF input\n")
+                            return 2
+                        },
+                        e => fail e,
+                    }
+                    loaded_password
+                },
+                .None => std.Option.None,
+            }
+            let new_password: Option<str> = match new_password_file {
+                .Some(password_path) => {
+                    let loaded_password: Option<str> = try {
+                        std.Option.Some(cli_read_password_file(password_path)?)
+                    } catch {
+                        std.sys.IoError { kind, path: error_path } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": ")
+                            write_cannot_open(std.sys.io(kind, error_path))
+                            return 2
+                        },
+                        std.Malformed { .. } => {
+                            write_stderr("password file ")
+                            write_stderr(password_path)
+                            write_stderr(" is not valid UTF-8\n")
+                            return 2
+                        },
+                        PdfError.InvalidConfiguration { .. } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": standard input is reserved for PDF input\n")
+                            return 2
+                        },
+                        e => fail e,
+                    }
+                    loaded_password
+                },
+                .None => std.Option.None,
+            }
+            let old_input_timer = std.time.Timer.start()
+            let old_bytes: std.bytes.Bytes = try {
+                cli_read_input(old_path)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let message = cannot_open_message(std.sys.io(kind, path))
+                    if trace_json_path is .Some(trace_path) {
+                        cli_write_trace_payload(trace_path, flow_trace_input_failure_json(old_path, new_path, limit_scale, "old", message, false, 0, 0))?
+                    }
+                    write_stderr(message)
+                    write_stderr("\n")
+                    return 2
+                },
+            }
+            let old_input_us = old_input_timer.elapsed_ns() / 1000
+            let new_input_timer = std.time.Timer.start()
+            let new_bytes: std.bytes.Bytes = try {
+                cli_read_input(new_path)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let message = cannot_open_message(std.sys.io(kind, path))
+                    if trace_json_path is .Some(trace_path) {
+                        cli_write_trace_payload(trace_path, flow_trace_input_failure_json(old_path, new_path, limit_scale, "new", message, true, old_bytes.len(), old_input_us))?
+                    }
+                    write_stderr(message)
+                    write_stderr("\n")
+                    return 2
+                },
+            }
+            let new_input_us = new_input_timer.elapsed_ns() / 1000
+            let furniture_timer = std.time.Timer.start()
+            let result = provide { std.tasks.PoolTasks } {
+                let extracted_pair = flow_extract_order_pair(
+                    std.bytes.Bytes.view_of(old_bytes),
+                    old_password,
+                    old_identities.clone(),
+                    std.bytes.Bytes.view_of(new_bytes),
+                    new_password,
+                    new_identities.clone(),
+                    limit_scale,
+                    full_json,
+                )?
+                let diff_timer = std.time.Timer.start()
+                let diff_result = diff(extracted_pair.pair.old.tokens, extracted_pair.pair.new.tokens)
+                let diff_us = diff_timer.elapsed_ns() / 1000
+                (extracted_pair, diff_result, diff_us)
+            }
+            let furniture_us = furniture_timer.elapsed_ns() / 1000
+            match result.1 {
+                .Err(_error) => {
+                    write_stderr("error: diff failed self-verification\n")
+                    3
+                },
+                .Ok(d) => {
+                    let assessment_timer = std.time.Timer.start()
+                    let assessments = assess_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d, order_uncertain_pages(result.0.pair.old_pages), order_uncertain_pages(result.0.pair.new_pages))
+                    let formatting = formatting_changes(result.0.pair.old.tokens, result.0.pair.new.tokens, d.spine)
+                    let assessment_us = assessment_timer.elapsed_ns() / 1000
+                    let stats = d.stats()
+                    let detected = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes > 0
+                    let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone(), image_identity_pages: result.0.old_image_identity_pages.clone(), image_identity_rules: result.0.old_image_identity_rules.clone() }
+                    let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone(), image_identity_pages: result.0.new_image_identity_pages.clone(), image_identity_rules: result.0.new_image_identity_rules.clone() }
+                    let report_timer = std.time.Timer.start()
+                    if json_path is .Some(report_path) {
+                        let json_kind = if full_json { "full flow JSON report" } else { "native flow JSON report" }
+                        if cli_refuse_existing_output(report_path, json_kind) {
+                            return 2
+                        }
+                        let report = if full_json {
+                            let old_document = std.Option.view_of(result.0.old_source_document)
+                            let new_document = std.Option.view_of(result.0.new_source_document)
+                            if old_document is .Some(old_doc) {
+                                if new_document is .Some(new_doc) {
+                                    flow_full_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting, old_doc, new_doc)?
+                                } else {
+                                    fail PdfError.InvalidConfiguration
+                                }
+                            } else {
+                                fail PdfError.InvalidConfiguration
+                            }
+                        } else {
+                            flow_compact_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting)
+                        }
+                        let report_bytes = std.bytes.of_str(report)
+                        if report_path.ends_with(".gz") {
+                            std.sys.Fs.write_atomic(report_path, std.compress.gzip.compress(report_bytes))?
+                        } else {
+                            std.sys.Fs.write_atomic(report_path, report_bytes)?
+                        }
+                    }
+                    if flow_json_path is .Some(report_path) {
+                        if cli_refuse_existing_output(report_path, "flow report") {
+                            return 2
+                        }
+                        let report = flow_diagnostic_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting, include_geometry)
+                        let report_bytes = std.bytes.of_str(report)
+                        let compressed = cli_path_is_gz(report_path)
+                        if compressed {
+                            std.sys.Fs.write_atomic(report_path, std.compress.gzip.compress(report_bytes))?
+                        } else {
+                            std.sys.Fs.write_atomic(report_path, report_bytes)?
+                        }
+                        if include_tokens {
+                            for side_index in 0..2 {
+                                let side_name = if side_index == 0 { "old" } else { "new" }
+                                let sidecar_path = cli_token_sidecar_path(report_path, side_name, compressed)
+                                let token_lines = ""
+                                let stream = if side_index == 0 { result.0.pair.old } else { result.0.pair.new }
+                                for token in stream.tokens {
+                                    std.text.push(mut token_lines, json_string(token.text))
+                                    std.text.push(mut token_lines, "\n")
+                                }
+                                let token_bytes = std.bytes.of_str(token_lines)
+                                if cli_refuse_existing_output(sidecar_path, "flow token sidecar") {
+                                    return 2
+                                }
+                                if compressed {
+                                    std.sys.Fs.write_atomic(sidecar_path, std.compress.gzip.compress(token_bytes))?
+                                } else {
+                                    std.sys.Fs.write_atomic(sidecar_path, token_bytes)?
+                                }
+                            }
+                        }
+                    }
+                    let human = flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting)
+                    let human_out = if color_choice == 2 { flow_paint_report(human) } else { human }
+                    if output_path is .Some(report_path) {
+                        if cli_refuse_existing_output(report_path, "text report") {
+                            return 2
+                        }
+                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(human_out))?
+                    } else if !quiet {
+                        write_stdout(human_out)?
+                    }
+                    let broken = side_broken(old_report_side, result.0.pair.old) || side_broken(new_report_side, result.0.pair.new)
+                    let unexamined = old_report_side.paint_issues + new_report_side.paint_issues > 0
+                    let exit_code: u64 = if broken {
+                        3
+                    } else if detected {
+                        1
+                    } else if unexamined {
+                        3
+                    } else {
+                        0
+                    }
+                    if trace_json_path is .Some(trace_path) {
+                        let old_incomplete_conservation = if result.0.pair.old.conservation.used == result.0.pair.old.conservation.visible { 0 } else { 1 }
+                        let new_incomplete_conservation = if result.0.pair.new.conservation.used == result.0.pair.new.conservation.visible { 0 } else { 1 }
+                        let uncertain_pages: u64 = 0
+                        for page in result.0.pair.old_pages {
+                            if page.uncertain { uncertain_pages += 1 }
+                        }
+                        for page in result.0.pair.new_pages {
+                            if page.uncertain { uncertain_pages += 1 }
+                        }
+                        let ambiguous: u64 = 0
+                        for assessment in assessments {
+                            if assessment.ambiguity.len() > 0 { ambiguous += 1 }
+                        }
+                        let trace_data = FlowTraceData {
+                            old_path: old_path.clone(),
+                            new_path: new_path.clone(),
+                            limit_scale,
+                            old: FlowTraceSideData {
+                                input_bytes: old_bytes.len(),
+                                input_us: old_input_us,
+                                pages: result.0.old_trace.pages,
+                                parse_us: result.0.old_trace.parse_us,
+                                glyphs: result.0.old_trace.glyphs,
+                                extraction_issues: result.0.old_trace.extraction_issues,
+                                unresolved_issues: result.0.old_trace.unresolved_issues,
+                                unsupported_issues: result.0.old_trace.unsupported_issues,
+                                first_issue_kind: result.0.old_trace.first_issue_kind,
+                                first_issue_description: result.0.old_trace.first_issue_description.clone(),
+                                glyph_us: result.0.old_trace.glyph_us,
+                                candidate_tokens: result.0.old_trace.candidate_tokens,
+                                conservation_incomplete: old_incomplete_conservation,
+                                tokenization_us: result.0.old_trace.tokenization_us,
+                            },
+                            new: FlowTraceSideData {
+                                input_bytes: new_bytes.len(),
+                                input_us: new_input_us,
+                                pages: result.0.new_trace.pages,
+                                parse_us: result.0.new_trace.parse_us,
+                                glyphs: result.0.new_trace.glyphs,
+                                extraction_issues: result.0.new_trace.extraction_issues,
+                                unresolved_issues: result.0.new_trace.unresolved_issues,
+                                unsupported_issues: result.0.new_trace.unsupported_issues,
+                                first_issue_kind: result.0.new_trace.first_issue_kind,
+                                first_issue_description: result.0.new_trace.first_issue_description.clone(),
+                                glyph_us: result.0.new_trace.glyph_us,
+                                candidate_tokens: result.0.new_trace.candidate_tokens,
+                                conservation_incomplete: new_incomplete_conservation,
+                                tokenization_us: result.0.new_trace.tokenization_us,
+                            },
+                            furniture_lines: result.0.pair.old.furniture.len() + result.0.pair.new.furniture.len(),
+                            new_tokens: result.0.ordered_new_tokens,
+                            old_tokens: result.0.ordered_old_tokens,
+                            uncertain_pages,
+                            furniture_us,
+                            changes: d.changes.len(),
+                            delete_changes: stats.delete.changes,
+                            insert_changes: stats.insert.changes,
+                            replace_changes: stats.replace.changes,
+                            move_changes: stats.moves.changes,
+                            layout_only_changes: stats.layout_only.changes,
+                            diff_us: result.2,
+                            ambiguous_assessments: ambiguous,
+                            assessments: assessments.len(),
+                            formatting_entries: formatting.len(),
+                            assessment_us,
+                            text_bytes: human_out.len(),
+                            json: if json_path is .Some(_) { 1 } else { 0 },
+                            full_json: if full_json { 1 } else { 0 },
+                            report_us: report_timer.elapsed_ns() / 1000,
+                            exit_code,
+                            incomplete: !side_complete(old_report_side, result.0.pair.old) || !side_complete(new_report_side, result.0.pair.new),
+                        }
+                        cli_write_trace_payload(trace_path, flow_trace_json(trace_data))?
+                    }
+                    exit_code.to_u8()
+                },
+            }
+        } catch {
+            std.sys.IoError { kind, path } => {
+                write_stderr("error: ")
+                write_cannot_open(std.sys.io(kind, path))
+                2
+            },
+            e => {
+                write_stderr("error: ")
+                write_stderr(pdf_core_error_text(e))
+                write_stderr("\n")
+                2
+            },
+        }
+    }
+    if args.len() >= 2 && args[0] == "inspect" {
+        return try {
+            let backend_info = false
+            let objects = false
+            let glyphs = false
+            let svg_path: Option<str> = .None
+            let password_file: Option<str> = .None
+            let identities: Vec<(Vec<u8>, Vec<u8>)> = []
+            let document: Option<str> = .None
+            let i: u64 = 1
+            while i < args.len() {
+                let arg = args[i]
+                if arg == "--backend-info" {
+                    backend_info = true
+                } else if arg == "--objects" {
+                    objects = true
+                } else if arg == "--glyphs" {
+                    glyphs = true
+                } else if arg == "--svg" && i + 1 < args.len() {
+                    svg_path = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--password-file" && i + 1 < args.len() {
+                    password_file = .Some(args[i + 1].clone())
+                    i += 1
+                } else if arg == "--font-identity" && i + 1 < args.len() {
+                    cli_parse_font_identity(args[i + 1], mut identities)?
+                    i += 1
+                } else if arg == "--color" && i + 1 < args.len() {
+                    i += 1
+                } else if document.is_none() && !(arg.len() >= 2 && std.bytes.of_str(arg)[0] == 45 && std.bytes.of_str(arg)[1] == 45) {
+                    document = .Some(arg.clone())
+                } else {
+                    fail PdfError.InvalidConfiguration
+                }
+                i += 1
+            }
+            let path = document ?? fail PdfError.InvalidConfiguration
+            match svg_path {
+                .Some(output_path) => {
+                    if cli_paths_refer_to_same_file(output_path, path) {
+                        write_stderr("refusing SVG output ")
+                        write_stderr(output_path)
+                        write_stderr(" because it refers to the inspected PDF ")
+                        write_stderr(path)
+                        write_stderr("\n")
+                        return 2
+                    }
+                },
+                .None => {},
+            }
+            let bytes = cli_read_input(path)?
+            let password: Option<str> = match password_file {
+                .Some(password_path) => {
+                    let loaded_password: Option<str> = try {
+                        std.Option.Some(cli_read_password_file(password_path)?)
+                    } catch {
+                        std.sys.IoError { kind, path: error_path } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": ")
+                            write_cannot_open(std.sys.io(kind, error_path))
+                            return 2
+                        },
+                        std.Malformed { .. } => {
+                            write_stderr("password file ")
+                            write_stderr(password_path)
+                            write_stderr(" is not valid UTF-8\n")
+                            return 2
+                        },
+                        PdfError.InvalidConfiguration { .. } => {
+                            write_stderr("cannot read password file ")
+                            write_stderr(password_path)
+                            write_stderr(": standard input is reserved for PDF input\n")
+                            return 2
+                        },
+                        e => fail e,
+                    }
+                    loaded_password
+                },
+                .None => std.Option.None,
+            }
+            let data = std.bytes.Bytes.view_of(bytes)
+            if !objects && !glyphs && svg_path.is_none() {
+                backend_info = true
+            }
+            let svg_ok = match svg_path {
+                .Some(output_path) => {
+                    let svg_text: Option<str> = try {
+                        std.Option.Some(inspect_render_svg(data, password, identities.clone())?)
+                    } catch {
+                        e => {
+                            write_stderr("cannot inspect ")
+                            write_stderr(path)
+                            write_stderr(": ")
+                            write_stderr(pdf_core_error_text(e))
+                            write_stderr("\n")
+                            std.Option.None
+                        },
+                    }
+                    match svg_text {
+                        .Some(text) => {
+                            std.sys.Fs.write_atomic(output_path, std.bytes.of_str(text))?
+                            true
+                        },
+                        .None => false,
+                    }
+                },
+                .None => true,
+            }
+            if !svg_ok {
+                2
+            } else {
+                let rendered: Option<str> = try {
+                    std.Option.Some(inspect_render(data, password, move identities, backend_info, objects, glyphs)?)
+                } catch {
+                    e => {
+                        write_stderr("cannot inspect ")
+                        write_stderr(path)
+                        write_stderr(": ")
+                        write_stderr(pdf_core_error_text(e))
+                        write_stderr("\n")
+                        std.Option.None
+                    },
+                }
+                match rendered {
+                    .Some(text) => {
+                        write_stdout(text)?
+                        0
+                    },
+                    .None => 2,
+                }
+            }
+        } catch {
+            std.sys.IoError { kind, path: error_path } => {
+                write_cannot_open(std.sys.io(kind, error_path))
+                2
+            },
+            _ => {
+                write_stderr("error: inspect failed\n")
+                2
+            },
+        }
+    }
+    if args.len() == 4 && args[0] == "pdfflow-json" {
+        return try {
+            let old_bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let new_bytes = std.sys.Fs.read_regular_bounded(args[2], MAX_DUMP_BYTES)?
+            let result = provide { std.tasks.PoolTasks } {
+                let extracted = all {
+                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(old_bytes), .None, [], 1.0)? },
+                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(new_bytes), .None, [], 1.0)? },
+                }
+                let old_stream = extracted.0?
+                let new_stream = extracted.1?
+                let diff_result = diff(old_stream.tokens, new_stream.tokens)
+                (old_stream, new_stream, diff_result)
+            }
+            match result.2 {
+                .Err(_error) => {
+                    write_stderr("error: diff failed self-verification
+")
+                    3
+                },
+                .Ok(d) => {
+                    let empty_old: std.Set<u32> = std.Set.new()
+                    let empty_new: std.Set<u32> = std.Set.new()
+                    let assessments = assess_changes(result.0.tokens, result.1.tokens, d, empty_old, empty_new)
+                    let formatting = formatting_changes(result.0.tokens, result.1.tokens, d.spine)
+                    let report = flow_compact_json(result.0, result.1, empty_flow_side_report(), empty_flow_side_report(), d, assessments, formatting)
+                    std.sys.Fs.write_atomic(args[3], std.bytes.of_str(report))?
+                    0
+                },
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input
+")
+                1
+            },
+            e => {
+                write_stderr("error: pdf flow failed: ")
+                write_stderr(pdf_error_name(e))
+                write_stderr("
+")
+                2
+            },
+        }
+    }
+    if (args.len() == 3 || args.len() == 5) && args[0] == "pdfflow-diff" {
+        // End-to-end oracle: extract + tokenize + diff two PDFs, printing
+        // the canonical script encoding (`pdfbench flow-tsv-diff` parity
+        // driven entirely by the Blood-native pipeline).
+        return try {
+            let old_bytes = std.sys.Fs.read_regular_bounded(args[1], MAX_DUMP_BYTES)?
+            let new_bytes = std.sys.Fs.read_regular_bounded(args[2], MAX_DUMP_BYTES)?
+            let result = provide { std.tasks.PoolTasks } {
+                let extracted = all {
+                    try { flow_extract_tokens_password(std.bytes.Bytes.view_of(old_bytes), optional_password(args, 3))? },
+                    try { flow_extract_tokens_password(std.bytes.Bytes.view_of(new_bytes), optional_password(args, 4))? },
+                }
+                let old_tokens = extracted.0?
+                let new_tokens = extracted.1?
+                diff(old_tokens, new_tokens)
+            }
+            match result {
+                .Err(error) => {
+                    write_stderr("error: diff failed self-verification\n")
+                    3
+                },
+                .Ok(d) => {
+                    write_stdout(render_diff(d))?
+                    0
+                },
+            }
+        } catch {
+            std.sys.IoError { .. } => {
+                write_stderr("error: cannot read input\n")
+                1
+            },
+            e => {
+                write_stderr("error: pdf flow failed: ")
+                write_stderr(pdf_error_name(e))
+                write_stderr("\n")
+                2
+            },
+        }
+    }
+    if args.len() != 3 || args[0] != "diff" {
+        write_stderr("usage: pdfdelta-blood diff <old.tsv> <new.tsv>\n")
+        return 2
+    }
+    try {
+        let old_text = read_dump(args[1])?
+        let new_text = read_dump(args[2])?
+        let parse_start_ns = std.perf.now_ns()
+        let old_tokens = parse_tokens(old_text)?
+        let new_tokens = parse_tokens(new_text)?
+        let diff_start_ns = std.perf.now_ns()
+        let result = provide { std.tasks.PoolTasks } {
+            diff(old_tokens, new_tokens)
+        }
+        let diff_end_ns = std.perf.now_ns()
+        if result is .Err(error) {
+            fail InputError.VerifyFailed
+        }
+        if result is .Ok(d) {
+            write_stdout(render_diff(d))?
+            let parse_ns = diff_start_ns - parse_start_ns
+            let diff_ns = diff_end_ns - diff_start_ns
+            write_stderr("parse_ns\t${parse_ns}\ndiff_ns\t${diff_ns}\n")
+        }
+        0
+    } catch {
+        std.sys.IoError { .. } => {
+            write_stderr("error: cannot read input\n")
+            1
+        },
+        std.Malformed { .. } => {
+            write_stderr("error: input is not valid utf-8\n")
+            2
+        },
+        InputError.BadHeader {} | InputError.BadLine { .. } => {
+            write_stderr("error: invalid token dump\n")
+            2
+        },
+        InputError.VerifyFailed {} => {
+            write_stderr("error: diff failed self-verification\n")
+            3
+        },
+    }
+}
+
+test "parse a minimal dump" {
+    let dump = "#pdfdelta-tokens-v1\nhello\t0\t0\t0\t0\t\t\t\t\nworld\t0\t0\t1\t0\t1.5\t2.25\t3.5\t4.75\n"
+    let tokens = parse_tokens(dump) ?? []
+    assert tokens.len() == 2
+    assert tokens[0].text == "hello"
+    assert pdfdelta.token_bounds(tokens[0]) is .None
+    assert tokens[1].line_break_after
+    assert !tokens[1].page_break_after
+    if pdfdelta.token_bounds(tokens[1]) is .Some(b) {
+        assert b.x0 == 1.5
+        assert b.y1 == 4.75
+    } else {
+        assert false
+    }
+}
+
+test "reject a bad header" {
+    let outcome = try {
+        let _tokens = parse_tokens("nope\n")?
+        false
+    } catch {
+        InputError.BadHeader {} => true,
+        InputError.BadLine { .. } | InputError.VerifyFailed {} => false,
+    }
+    assert outcome
+}
+
+test "render encoding matches the harness layout" {
+    let stats = diff_stats_new(3, 3, [
+        Change.Replace { old: Span { start: 1, end: 2 }, new: Span { start: 1, end: 3 } },
+    ])
+    let d = Diff {
+        spine: [(0, 0), (2, 3)],
+        changes: [Change.Replace { old: Span { start: 1, end: 2 }, new: Span { start: 1, end: 3 } }],
+        stats,
+    }
+    let text = render_diff(d)
+    let lines = std.text.lines(text)
+    assert lines[0] == "#pdfdelta-diff-v1"
+    assert lines[1] == "change\treplace\t1\t2\t1\t3"
+    assert lines[2] == "stats\told_tokens\t3"
+    assert lines[3] == "stats\tnew_tokens\t3"
+    assert lines[4] == "stats\tequal_tokens\t2"
+    assert lines[5] == "stats\tdelete\t0\t0\t0"
+    assert lines[6] == "stats\tinsert\t0\t0\t0"
+    assert lines[7] == "stats\treplace\t1\t1\t2"
+    assert lines[8] == "stats\tmove\t0\t0\t0"
+    assert lines[9] == "stats\treading-order\t0\t0\t0"
+    assert lines[10] == "stats\tlayout-only\t0\t0\t0"
+}

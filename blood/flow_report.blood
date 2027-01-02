@@ -1,0 +1,1908 @@
+namespace pdfdelta
+
+fn json_hex4(mut out: str, c: u32) {
+    let digits = "0123456789abcdef"
+    let bytes = std.bytes.of_str(digits)
+    std.text.push_byte(mut out, bytes[(c / 4096) % 16] & 127u8)
+    std.text.push_byte(mut out, bytes[(c / 256) % 16] & 127u8)
+    std.text.push_byte(mut out, bytes[(c / 16) % 16] & 127u8)
+    std.text.push_byte(mut out, bytes[c % 16] & 127u8)
+}
+
+pub fn json_escape(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        if scalar == 34 {
+            std.text.push(mut out, "\\\"")
+        } else if scalar == 92 {
+            std.text.push(mut out, "\\\\")
+        } else if scalar == 8 {
+            std.text.push(mut out, "\\b")
+        } else if scalar == 9 {
+            std.text.push(mut out, "\\t")
+        } else if scalar == 10 {
+            std.text.push(mut out, "\\n")
+        } else if scalar == 12 {
+            std.text.push(mut out, "\\f")
+        } else if scalar == 13 {
+            std.text.push(mut out, "\\r")
+        } else if scalar < 32 {
+            std.text.push(mut out, "\\u")
+            json_hex4(mut out, scalar)
+        } else {
+            std.text.push_scalar(mut out, scalar)
+        }
+    }
+    out
+}
+
+fn json_string(text: str) -> str {
+    "\"${json_escape(text)}\""
+}
+
+fn json_u64_list(values: [u64]) -> str {
+    let out = "["
+    for i in 0..values.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, "${values[i]}")
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+fn json_reason_list(labels: [str]) -> str {
+    let out = "["
+    for i in 0..labels.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, json_string(labels[i]))
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+fn json_f64(value: f64) -> str {
+    let text = fmt_f64_display(value)
+    if (std.text.find_byte_from(text, 0) { b: u8 => b == 46 || b == 101 || b == 69 }) is .None {
+        std.text.push(mut text, ".0")
+    }
+    text
+}
+
+fn span_text_pages(stream: TokenStream, range: Span) -> (str, Vec<u64>) {
+    let text = ""
+    let pages: Vec<u64> = []
+    for i in range.start..range.end {
+        if i >= stream.tokens.len() {
+            break
+        }
+        let token = stream.tokens[i]
+        if text.len() > 0 {
+            std.text.push(mut text, " ")
+        }
+        std.text.push(mut text, token.text)
+        let page = token.page.to_u64() + 1
+        let seen = for existing in pages {
+            if existing == page {
+                break true
+            }
+        } else { false }
+        if !seen {
+            pages.push(page)
+        }
+    }
+    (text, pages)
+}
+
+fn span_json(stream: TokenStream, range: Span) -> str {
+    let data = span_text_pages(stream, range)
+    "{\"pages\":${json_u64_list(data.1)},\"text\":${json_string(data.0)},\"token_range\":{\"end\":${range.end},\"start\":${range.start}}}"
+}
+
+fn change_kind_json_name(change: Change) -> str {
+    match change {
+        .Delete { .. } => "deletion",
+        .Insert { .. } => "insertion",
+        .Replace { .. } => "replacement",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+fn nullable_span_json(stream: TokenStream, range: Span) -> str {
+    if range.is_empty() {
+        "null"
+    } else {
+        span_json(stream, range)
+    }
+}
+
+fn clone_assessment(a: ChangeAssessment) -> ChangeAssessment {
+    let ambiguity: Vec<AmbiguityReason> = []
+    for reason in a.ambiguity {
+        ambiguity.push(reason)
+    }
+    ChangeAssessment { confidence: a.confidence, ambiguity }
+}
+
+fn change_json(change: Change, assessment: Option<ChangeAssessment>, old: TokenStream, new: TokenStream) -> str {
+    let kind = json_string(change_kind_json_name(change))
+    let old_span = nullable_span_json(old, change.old_range())
+    let new_span = nullable_span_json(new, change.new_range())
+    if assessment is .Some(a) {
+        let labels: Vec<str> = []
+        for reason in a.ambiguity {
+            labels.push(ambiguity_reason_label(reason))
+        }
+        return "{\"ambiguity\":${json_reason_list(labels)},\"confidence\":${json_string(confidence_label(a.confidence))},\"kind\":${kind},\"new_span\":${new_span},\"old_span\":${old_span}}"
+    }
+    "{\"kind\":${kind},\"new_span\":${new_span},\"old_span\":${old_span}}"
+}
+
+fn formatting_json(change: FormattingChange, old: TokenStream, new: TokenStream) -> str {
+    let labels: Vec<str> = []
+    for reason in change.reasons {
+        labels.push(formatting_reason_label(reason))
+    }
+    let old_span = span_json(old, change.old)
+    let new_span = span_json(new, change.new)
+    if change.old_size is .Some(old_size) {
+        if change.new_size is .Some(new_size) {
+            return "{\"new_size\":${json_f64(new_size)},\"new_span\":${new_span},\"old_size\":${json_f64(old_size)},\"old_span\":${old_span},\"reasons\":${json_reason_list(labels)}}"
+        }
+    }
+    "{\"new_span\":${new_span},\"old_span\":${old_span},\"reasons\":${json_reason_list(labels)}}"
+}
+
+fn join_json_objects(items: [str]) -> str {
+    let out = "["
+    for i in 0..items.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, items[i])
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+pub struct FlowSideReport {
+    pub issues: Vec<ExtractionIssue>,
+    pub paint_issues: u64,
+    pub glyph_name_identity_pages: Vec<u32>,
+    pub image_identity_pages: Vec<u64>,
+    pub image_identity_rules: Vec<(u64, u8)>,
+}
+
+fn side_complete(side: FlowSideReport, stream: TokenStream) -> bool {
+    side.issues.len() == 0 && stream.conservation.used == stream.conservation.visible
+}
+
+fn side_broken(side: FlowSideReport, stream: TokenStream) -> bool {
+    stream.conservation.used != stream.conservation.visible || side.issues.len() > side.paint_issues
+}
+
+fn extraction_counts(old: FlowSideReport, new: FlowSideReport) -> (u64, u64, u64) {
+    let paint = old.paint_issues + new.paint_issues
+    let unsupported: u64 = 0
+    let unresolved_total: u64 = 0
+    for issue in old.issues {
+        if issue.kind is IssueKind.Unsupported { unsupported += 1 } else { unresolved_total += 1 }
+    }
+    for issue in new.issues {
+        if issue.kind is IssueKind.Unsupported { unsupported += 1 } else { unresolved_total += 1 }
+    }
+    let unresolved = if unresolved_total >= paint { unresolved_total - paint } else { 0 }
+    (unsupported, unresolved, paint)
+}
+
+fn extraction_issue_json(side: str, issue: ExtractionIssue) -> str {
+    let kind = if issue.kind is IssueKind.Unsupported { "unsupported" } else { "unresolved" }
+    "{\"kind\":${json_string(kind)},\"message\":${json_string(issue.description)},\"side\":${json_string(side)}}"
+}
+
+fn extraction_issues_json(old: FlowSideReport, new: FlowSideReport) -> str {
+    let items: Vec<str> = []
+    for issue in old.issues {
+        items.push(extraction_issue_json("old", issue))
+    }
+    for issue in new.issues {
+        items.push(extraction_issue_json("new", issue))
+    }
+    join_json_objects(items)
+}
+
+fn extraction_status_text(side: FlowSideReport, stream: TokenStream) -> str {
+    if side_complete(side, stream) {
+        return "complete"
+    }
+    let unsupported: u64 = 0
+    let unresolved: u64 = 0
+    for issue in side.issues {
+        if issue.kind is IssueKind.Unsupported { unsupported += 1 } else { unresolved += 1 }
+    }
+    "incomplete (${side.issues.len()} issues: ${unsupported} unsupported, ${unresolved} unresolved)"
+}
+
+fn issue_scope_page(scope: IssueScope) -> Option<u32> {
+    match scope {
+        IssueScope.Page(page) => .Some(page),
+        IssueScope.PageGlyphGap(page, _, _) => .Some(page),
+        _ => .None,
+    }
+}
+
+struct IncompleteSummary {
+    pages: Vec<(u64, bool, bool)>,
+    unscoped_unsupported: bool,
+    unscoped_unresolved: bool,
+    conservation_incomplete: bool,
+}
+
+fn incomplete_summary_of(side: FlowSideReport, stream: TokenStream) -> IncompleteSummary {
+    let pages: Vec<(u64, bool, bool)> = []
+    let unscoped_unsupported = false
+    let unscoped_unresolved = false
+    for issue in side.issues {
+        let unsupported = issue.kind is IssueKind.Unsupported
+        match issue_scope_page(issue.scope) {
+            .Some(page0) => {
+                let page = page0.to_u64() + 1
+                let found: Option<u64> = .None
+                for i in 0..pages.len() {
+                    if pages[i].0 == page {
+                        found = .Some(i)
+                        break
+                    }
+                }
+                if found is .Some(index) {
+                    let current = pages[index]
+                    pages[index] = (page, current.1 || unsupported, current.2 || !unsupported)
+                } else {
+                    pages.push((page, unsupported, !unsupported))
+                }
+            },
+            .None => {
+                if unsupported { unscoped_unsupported = true } else { unscoped_unresolved = true }
+            },
+        }
+    }
+    pages.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    IncompleteSummary {
+        pages,
+        unscoped_unsupported,
+        unscoped_unresolved,
+        conservation_incomplete: stream.conservation.used != stream.conservation.visible,
+    }
+}
+
+fn incomplete_is_empty(summary: IncompleteSummary) -> bool {
+    summary.pages.len() == 0 && !summary.unscoped_unsupported && !summary.unscoped_unresolved && !summary.conservation_incomplete
+}
+
+fn incomplete_kinds_text(unsupported: bool, unresolved: bool) -> str {
+    if unresolved && unsupported {
+        "unresolved,unsupported"
+    } else if unresolved {
+        "unresolved"
+    } else {
+        "unsupported"
+    }
+}
+
+fn write_incomplete_pages_human(mut out: str, side: str, summary: IncompleteSummary) {
+    if incomplete_is_empty(summary) {
+        return
+    }
+    let entries: Vec<str> = []
+    for entry in summary.pages {
+        entries.push("${entry.0} [${incomplete_kinds_text(entry.1, entry.2)}]")
+    }
+    if summary.unscoped_unsupported || summary.unscoped_unresolved {
+        entries.push("document-wide [${incomplete_kinds_text(summary.unscoped_unsupported, summary.unscoped_unresolved)}]")
+    }
+    if summary.conservation_incomplete {
+        entries.push("conservation [incomplete]")
+    }
+    let joined = ""
+    for i in 0..entries.len() {
+        if i > 0 { std.text.push(mut joined, ", ") }
+        std.text.push(mut joined, entries[i])
+    }
+    std.text.push(mut out, "  ${side} incomplete pages: ${joined}\n")
+}
+
+fn incomplete_touches(summary: IncompleteSummary, pages: [u64]) -> bool {
+    if !summary.unscoped_unsupported && !summary.unscoped_unresolved && !summary.conservation_incomplete {
+        for page in pages {
+            for entry in summary.pages {
+                if entry.0 == page {
+                    return true
+                }
+            }
+        }
+        false
+    } else {
+        true
+    }
+}
+
+fn span_page_numbers(stream: TokenStream, range: Span) -> Vec<u64> {
+    span_text_pages(stream, range).1
+}
+
+fn page_list_contains_u64(pages: [u64], page: u64) -> bool {
+    for existing in pages {
+        if existing == page { return true }
+    }
+    false
+}
+
+fn order_uncertain_page_list(pages: [PageOrderEvidence]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for page in pages {
+        if page.uncertain {
+            out.push(page.page.to_u64() + 1)
+        }
+    }
+    out
+}
+
+fn glyph_name_page_list(pages: [u32]) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for page in pages {
+        let value = page.to_u64() + 1
+        if !out.contains(value) {
+            out.push(value)
+        }
+    }
+    out.sort()
+    out
+}
+
+fn write_image_identity_pages_human(mut out: str, side: str, pages: [u64], rules: [(u64, u8)]) {
+    if pages.len() == 0 {
+        return
+    }
+    let encoded: u64 = 0
+    let pixels: u64 = 0
+    for rule in rules {
+        if rule.1 == 1 { encoded += 1 } else { pixels += 1 }
+    }
+    std.text.push(mut out, "  ${side} image-identity pages: ${bounded_pages_text(pages)} (encoded: ${encoded}, pixels: ${pixels})\n")
+}
+
+fn write_glyph_name_pages_human(mut out: str, side: str, pages: [u32]) {
+    let list = glyph_name_page_list(pages)
+    if list.len() == 0 {
+        return
+    }
+    std.text.push(mut out, "  ${side} glyph-name identity pages: ${bounded_pages_text(list)}\n")
+}
+
+fn flow_compact_report_body(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+) -> str {
+    let stats = diff.stats()
+    let uncertain: u64 = 0
+    for assessment in assessments {
+        if assessment.confidence == Confidence.Low {
+            uncertain += 1
+        }
+    }
+    let changes: Vec<str> = []
+    let reading_order: Vec<str> = []
+    for index in 0..diff.changes.len() {
+        let change = diff.changes[index]
+        if change.kind() == 5 {
+            continue
+        }
+        let assessment: Option<ChangeAssessment> = if index < assessments.len() { .Some(clone_assessment(assessments[index])) } else { .None }
+        let encoded = change_json(change, assessment, old, new)
+        if change.kind() == 4 {
+            reading_order.push(encoded)
+        } else {
+            changes.push(encoded)
+        }
+    }
+    let formatting_items: Vec<str> = []
+    for change in formatting {
+        formatting_items.push(formatting_json(change, old, new))
+    }
+    let content_changes = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes
+    let detected = content_changes > 0
+    let complete = side_complete(old_side, old) && side_complete(new_side, new)
+    let broken = side_broken(old_side, old) || side_broken(new_side, new)
+    let unexamined = old_side.paint_issues + new_side.paint_issues > 0
+    let status = if detected { "detected" } else if complete { "no_content_change" } else { "indeterminate" }
+    let exit_basis = if broken {
+        "broken_evidence"
+    } else if detected {
+        if unexamined { "detected_with_unexamined_evidence" } else { "complete_detected" }
+    } else if unexamined || !complete {
+        "unexamined_evidence"
+    } else {
+        "complete_unchanged"
+    }
+    let issue_counts = extraction_counts(old_side, new_side)
+    let summary = "{\"comparison_complete\":${complete},\"content_changes\":${content_changes},\"difference_status\":${json_string(status)},\"formatting_only_changes\":${formatting.len()},\"new_tokens\":${new.tokens.len()},\"old_tokens\":${old.tokens.len()},\"reading_order_changes\":${stats.reading_order.changes},\"uncertain_changes\":${uncertain},\"unexamined_paint_issues\":${issue_counts.2},\"unresolved_extraction_issues\":${issue_counts.1},\"unsupported_extraction_issues\":${issue_counts.0}}"
+    "{\"changes\":${join_json_objects(changes)},\"comparison_scope\":{\"images_compared\":false,\"supported_text\":true},\"difference_status\":${json_string(status)},\"engine\":\"flow\",\"exit_basis\":${json_string(exit_basis)},\"extraction\":{\"issues\":${extraction_issues_json(old_side, new_side)},\"new_complete\":${side_complete(new_side, new)},\"old_complete\":${side_complete(old_side, old)}},\"flow_summary\":{\"layout_only_changes\":${stats.layout_only.changes},\"layout_only_new_tokens\":${stats.layout_only.new_tokens},\"layout_only_old_tokens\":${stats.layout_only.old_tokens},\"reading_order_changes\":${stats.reading_order.changes},\"reading_order_new_tokens\":${stats.reading_order.new_tokens},\"reading_order_old_tokens\":${stats.reading_order.old_tokens}},\"formatting_only_changes\":${join_json_objects(formatting_items)},\"reading_order_changes\":${join_json_objects(reading_order)},\"schema_version\":13,\"summary\":${summary}}"
+}
+
+pub fn flow_compact_json(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+) -> str {
+    let report = flow_compact_report_body(old, new, old_side, new_side, diff, assessments, formatting)
+    "{\"artifact_format\":\"pdfdelta-native-compact\",\"artifact_version\":3,\"engine\":\"flow\",\"omitted_fields\":{\"sources\":\"compact reports omit per-glyph sources; use --full-json\"},\"report\":${report},\"source_schema_version\":13}"
+}
+
+
+
+// ---------------------------------------------------------------------------
+// Full native report source provenance
+// ---------------------------------------------------------------------------
+
+fn flow_hex_digit(nibble: u8) -> str {
+    match nibble {
+        0 => "0", 1 => "1", 2 => "2", 3 => "3", 4 => "4", 5 => "5", 6 => "6", 7 => "7",
+        8 => "8", 9 => "9", 10 => "a", 11 => "b", 12 => "c", 13 => "d", 14 => "e", _ => "f",
+    }
+}
+
+fn flow_hex_push(mut out: str, byte: u8) {
+    std.text.push(mut out, flow_hex_digit(byte >> 4))
+    std.text.push(mut out, flow_hex_digit(byte & 15))
+}
+
+fn flow_hex_bytes(bytes: [u8]) -> str {
+    let out = ""
+    for byte in bytes {
+        flow_hex_push(mut out, byte)
+    }
+    out
+}
+
+fn flow_raw_code_hex(code: RawGlyphCode) -> str {
+    let out = ""
+    for i in 0..code.len.to_u64() {
+        flow_hex_push(mut out, code.bytes[i])
+    }
+    out
+}
+
+fn flow_render_mode_label(mode: TextRenderMode) -> str {
+    match mode {
+        TextRenderMode.Fill => "fill",
+        TextRenderMode.Stroke => "stroke",
+        TextRenderMode.FillAndStroke => "fill_and_stroke",
+        TextRenderMode.Invisible => "invisible",
+        TextRenderMode.FillAndClip => "fill_and_clip",
+        TextRenderMode.StrokeAndClip => "stroke_and_clip",
+        TextRenderMode.FillStrokeAndClip => "fill_stroke_and_clip",
+        TextRenderMode.Clip => "clip",
+    }
+}
+
+fn flow_crop_status_label(status: GlyphCropStatus) -> str {
+    match status {
+        GlyphCropStatus.Inside => "inside",
+        GlyphCropStatus.PartiallyOutside => "partially_outside",
+        GlyphCropStatus.Outside => "outside",
+    }
+}
+
+fn flow_path_clip_status_label(status: GlyphPathClipStatus) -> str {
+    match status {
+        GlyphPathClipStatus.Unclipped => "unclipped",
+        GlyphPathClipStatus.Inside => "inside",
+        GlyphPathClipStatus.PartiallyOutside => "partially_outside",
+        GlyphPathClipStatus.Outside => "outside",
+    }
+}
+
+fn flow_glyph_identity_label(source: GlyphIdentitySource) -> str {
+    match source {
+        GlyphIdentitySource.Name => "name",
+        GlyphIdentitySource.Outline => "outline",
+        GlyphIdentitySource.Program => "program",
+    }
+}
+
+fn flow_source_text_json(text: DecodedText) -> str {
+    match text {
+        DecodedText.Mapped(mapped) => "{\"mapped\":${json_string(mapped)}}",
+        DecodedText.Unmapped(unmapped) => {
+            let data = unmapped.view()
+            let identity = flow_glyph_identity_label(font_hash_identity_source(data.font_hash))
+            "{\"unmapped\":{\"identity\":${json_string(identity)},\"font_hash\":${json_string(flow_hex_bytes(data.font_hash))},\"glyph_id\":${data.glyph_id}}}"
+        },
+    }
+}
+
+fn flow_source_glyph_json(glyph: Glyph) -> str {
+    "{\"kind\":\"glyph\",\"glyph_id\":${glyph.id},\"page\":${glyph.page + 1},\"text\":${flow_source_text_json(glyph.text)},\"raw_code_hex\":${json_string(flow_raw_code_hex(glyph.raw_code))},\"bbox\":{\"min\":{\"x\":${json_f64(glyph.bbox.min.x)},\"y\":${json_f64(glyph.bbox.min.y)}},\"max\":{\"x\":${json_f64(glyph.bbox.max.x)},\"y\":${json_f64(glyph.bbox.max.y)}}},\"baseline\":{\"x\":${json_f64(glyph.baseline.x)},\"y\":${json_f64(glyph.baseline.y)}},\"direction\":{\"x\":${json_f64(glyph.direction.x)},\"y\":${json_f64(glyph.direction.y)}},\"font\":{\"id\":${glyph.font_id},\"size\":${json_f64(glyph.font_size)}},\"render_order\":${glyph.render_order},\"render_mode\":${json_string(flow_render_mode_label(glyph.render_mode))},\"crop_status\":${json_string(flow_crop_status_label(glyph.crop_status))},\"path_clip_status\":${json_string(flow_path_clip_status_label(glyph.path_clip_status))},\"content_stream\":{\"object_number\":${glyph.provenance.content_stream.object_number},\"generation\":${glyph.provenance.content_stream.generation}},\"operator_index\":${glyph.provenance.operator_index}}"
+}
+
+struct FullGlyphAccounting {
+    extracted: u64,
+    visible: u64,
+    token_referenced: u64,
+    excluded: Vec<(u64, u32, str)>,
+    furniture: u64,
+    whitespace: u64,
+    invisible: u64,
+    shared: u64,
+    unreferenced: u64,
+}
+
+fn flow_full_glyph_index(document: GlyphDocument) -> Map<u64, u64> {
+    let index: Map<u64, u64> = Map.new()
+    for i in 0..document.items.len() {
+        index.insert(document.items[i].id, i)
+    }
+    index
+}
+
+fn flow_full_accounting(document: GlyphDocument, stream: TokenStream) -> FullGlyphAccounting fails { PdfError } {
+    if stream.source_glyphs.len() != stream.tokens.len() {
+        fail PdfError.InvalidConfiguration
+    }
+    let index = flow_full_glyph_index(document)
+    let counts: Map<u64, u64> = Map.new()
+    for sources in stream.source_glyphs {
+        for glyph in sources {
+            if (index.get(glyph) ?? u64.MAX) == u64.MAX {
+                fail PdfError.InvalidConfiguration
+            }
+            counts.insert(glyph, (counts.get(glyph) ?? 0) + 1)
+        }
+    }
+    let furniture_ids: std.Set<u64> = std.Set.new()
+    for line in stream.furniture {
+        for glyph in line.glyphs {
+            furniture_ids.insert(glyph)
+        }
+    }
+    let accounting = FullGlyphAccounting {
+        extracted: document.items.len(),
+        visible: 0,
+        token_referenced: 0,
+        excluded: [],
+        furniture: 0,
+        whitespace: 0,
+        invisible: 0,
+        shared: 0,
+        unreferenced: 0,
+    }
+    for glyph in document.items {
+        let visible = glyph_is_comparison_visible(glyph)
+        let count = counts.get(glyph.id) ?? 0
+        if !visible {
+            if count != 0 {
+                fail PdfError.InvalidConfiguration
+            }
+            accounting.invisible += 1
+            accounting.excluded.push((glyph.id, glyph.page, "invisible"))
+            continue
+        }
+        accounting.visible += 1
+        if count > 1 {
+            accounting.shared += 1
+            accounting.excluded.push((glyph.id, glyph.page, "shared_source"))
+        } else if count == 1 {
+            accounting.token_referenced += 1
+        } else if furniture_ids.contains(glyph.id) {
+            accounting.furniture += 1
+            accounting.excluded.push((glyph.id, glyph.page, "furniture"))
+        } else {
+            accounting.whitespace += 1
+            accounting.excluded.push((glyph.id, glyph.page, "whitespace"))
+        }
+    }
+    accounting.excluded.sort_by { left, right =>
+        if left.0 < right.0 { .Less } else if left.0 > right.0 { .Greater } else { .Equal }
+    }
+    accounting
+}
+
+fn flow_accounting_json(accounting: FullGlyphAccounting) -> str {
+    let excluded: Vec<str> = []
+    for glyph in accounting.excluded {
+        excluded.push("{\"glyph_id\":${glyph.0},\"page\":${glyph.1 + 1},\"reason\":${json_string(glyph.2)}}")
+    }
+    "{\"extracted\":${accounting.extracted},\"visible\":${accounting.visible},\"token_referenced\":${accounting.token_referenced},\"excluded\":${join_json_objects(excluded)},\"excluded_counts\":{\"furniture\":${accounting.furniture},\"whitespace\":${accounting.whitespace},\"invisible\":${accounting.invisible},\"shared\":${accounting.shared},\"unreferenced\":${accounting.unreferenced}}}"
+}
+
+fn flow_token_sources_json(document: GlyphDocument, stream: TokenStream) -> str fails { PdfError } {
+    let index = flow_full_glyph_index(document)
+    let out = "["
+    for token_index in 0..stream.tokens.len() {
+        if token_index > 0 { std.text.push(mut out, ",") }
+        let token = stream.tokens[token_index]
+        std.text.push(mut out, "{\"token\":${token_index},\"text\":${json_string(token.text)},\"page\":${token.page + 1},\"sources\":[")
+        if token_index < stream.source_glyphs.len() {
+            let sources = stream.source_glyphs[token_index]
+            for source_index in 0..sources.len() {
+                if source_index > 0 { std.text.push(mut out, ",") }
+                let glyph_index = index.get(sources[source_index]) ?? u64.MAX
+                if glyph_index == u64.MAX {
+                    fail PdfError.InvalidConfiguration
+                }
+                std.text.push(mut out, flow_source_glyph_json(document.items[glyph_index]))
+            }
+        }
+        std.text.push(mut out, "]}")
+    }
+    std.text.push(mut out, "]")
+    out
+}
+
+pub fn flow_full_json(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+    old_document: GlyphDocument,
+    new_document: GlyphDocument,
+) -> str fails { PdfError } {
+    let report = flow_compact_report_body(old, new, old_side, new_side, diff, assessments, formatting)
+    let report_core = report[0..report.len() - 1]
+    let old_accounting = flow_full_accounting(old_document, old)?
+    let new_accounting = flow_full_accounting(new_document, new)?
+    let old_sources = flow_token_sources_json(old_document, old)?
+    let new_sources = flow_token_sources_json(new_document, new)?
+    "{\"artifact_format\":\"pdfdelta-native-full\",\"artifact_version\":2,\"source_schema_version\":13,\"omitted_fields\":{},\"report\":${report_core},\"token_sources\":{\"old\":${old_sources},\"new\":${new_sources}},\"glyph_accounting\":{\"old\":${flow_accounting_json(old_accounting)},\"new\":${flow_accounting_json(new_accounting)}}}}"
+}
+
+// ---------------------------------------------------------------------------
+// `pdfdelta-flow/1` diagnostic report
+// ---------------------------------------------------------------------------
+
+fn flow_diagnostic_kind(change: Change) -> str {
+    match change {
+        .Delete { .. } => "delete",
+        .Insert { .. } => "insert",
+        .Replace { .. } => "replace",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+fn flow_spine_old_gap(spine: [(u64, u64)], start: u64) -> u64 {
+    let count: u64 = 0
+    for pair in spine {
+        if pair.0 < start {
+            count += 1
+        }
+    }
+    count
+}
+
+fn flow_spine_new_gap(spine: [(u64, u64)], start: u64) -> u64 {
+    let count: u64 = 0
+    for pair in spine {
+        if pair.1 < start {
+            count += 1
+        }
+    }
+    count
+}
+
+struct FlowDiagnosticEvidence {
+    old_incomplete: IncompleteSummary,
+    new_incomplete: IncompleteSummary,
+    old_order_uncertain: Vec<u64>,
+    new_order_uncertain: Vec<u64>,
+    old_glyph_names: Vec<u64>,
+    new_glyph_names: Vec<u64>,
+}
+
+fn flow_page_list_touch(pages: [u64], wanted: [u64]) -> bool {
+    for page in pages {
+        if page_list_contains_u64(wanted, page) {
+            return true
+        }
+    }
+    false
+}
+
+fn flow_diagnostic_change_json(
+    change: Change,
+    assessment: Option<ChangeAssessment>,
+    old: TokenStream,
+    new: TokenStream,
+    spine: [(u64, u64)],
+    evidence: FlowDiagnosticEvidence,
+) -> str {
+    let old_range = change.old_range()
+    let new_range = change.new_range()
+    let old_data = span_text_pages(old, old_range)
+    let new_data = span_text_pages(new, new_range)
+    let touches_incomplete = incomplete_touches(evidence.old_incomplete, old_data.1) || incomplete_touches(evidence.new_incomplete, new_data.1)
+    let touches_order = flow_page_list_touch(old_data.1, evidence.old_order_uncertain) || flow_page_list_touch(new_data.1, evidence.new_order_uncertain)
+    let touches_glyphs = flow_page_list_touch(old_data.1, evidence.old_glyph_names) || flow_page_list_touch(new_data.1, evidence.new_glyph_names)
+    let parts: Vec<str> = []
+    if assessment is .Some(a) {
+        let labels: Vec<str> = []
+        for reason in a.ambiguity {
+            labels.push(ambiguity_reason_label(reason))
+        }
+        parts.push("\"ambiguity\":${json_reason_list(labels)}")
+        parts.push("\"confidence\":${json_string(confidence_label(a.confidence))}")
+    }
+    parts.push("\"kind\":${json_string(flow_diagnostic_kind(change))}")
+    parts.push("\"new\":[${new_range.start},${new_range.end}]")
+    if change is .Move { .. } {
+        parts.push("\"new_gap\":${flow_spine_new_gap(spine, new_range.start)}")
+    }
+    parts.push("\"new_pages\":${json_u64_list(new_data.1)}")
+    parts.push("\"new_text\":${json_string(new_data.0)}")
+    parts.push("\"old\":[${old_range.start},${old_range.end}]")
+    if change is .Move { .. } {
+        parts.push("\"old_gap\":${flow_spine_old_gap(spine, old_range.start)}")
+    }
+    parts.push("\"old_pages\":${json_u64_list(old_data.1)}")
+    parts.push("\"old_text\":${json_string(old_data.0)}")
+    parts.push("\"touches_glyph_name_identity_page\":${touches_glyphs}")
+    parts.push("\"touches_incomplete_page\":${touches_incomplete}")
+    parts.push("\"touches_order_uncertain_page\":${touches_order}")
+    let out = "{"
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push(mut out, ",") }
+        std.text.push(mut out, parts[i])
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+fn flow_diagnostic_formatting_json(change: FormattingChange, old: TokenStream, new: TokenStream) -> str {
+    let labels: Vec<str> = []
+    for reason in change.reasons {
+        labels.push(formatting_reason_label(reason))
+    }
+    let first = if labels.len() == 0 { "font_size" } else { labels[0] }
+    let old_data = span_text_pages(old, change.old)
+    let new_data = span_text_pages(new, change.new)
+    let parts: Vec<str> = []
+    parts.push("\"new\":[${change.new.start},${change.new.end}]")
+    parts.push("\"new_pages\":${json_u64_list(new_data.1)}")
+    if change.new_size is .Some(size) {
+        parts.push("\"new_size\":${json_f64(size)}")
+    }
+    parts.push("\"new_text\":${json_string(new_data.0)}")
+    parts.push("\"old\":[${change.old.start},${change.old.end}]")
+    parts.push("\"old_pages\":${json_u64_list(old_data.1)}")
+    if change.old_size is .Some(size) {
+        parts.push("\"old_size\":${json_f64(size)}")
+    }
+    parts.push("\"old_text\":${json_string(old_data.0)}")
+    parts.push("\"reason\":${json_string(first)}")
+    parts.push("\"reasons\":${json_reason_list(labels)}")
+    let out = "{"
+    for i in 0..parts.len() {
+        if i > 0 { std.text.push(mut out, ",") }
+        std.text.push(mut out, parts[i])
+    }
+    std.text.push(mut out, "}")
+    out
+}
+
+fn flow_change_stats_json(stats: ChangeStats) -> str {
+    "{\"changes\":${stats.changes},\"new_tokens\":${stats.new_tokens},\"old_tokens\":${stats.old_tokens}}"
+}
+
+fn flow_stats_json(stats: DiffStats, formatting_only: u64) -> str {
+    let content = stats.delete.changes + stats.insert.changes + stats.replace.changes
+    let detected = content + stats.moves.changes
+    "{\"content_changes\":${content},\"delete\":${flow_change_stats_json(stats.delete)},\"detected_changes\":${detected},\"equal_tokens\":${stats.equal_tokens},\"formatting_only\":${formatting_only},\"insert\":${flow_change_stats_json(stats.insert)},\"layout_only\":${flow_change_stats_json(stats.layout_only)},\"move\":${flow_change_stats_json(stats.moves)},\"moved_changes\":${stats.moves.changes},\"new_tokens\":${stats.new_tokens},\"old_tokens\":${stats.old_tokens},\"reading_order\":${flow_change_stats_json(stats.reading_order)},\"replace\":${flow_change_stats_json(stats.replace)}}"
+}
+
+fn flow_kind_set_json(unsupported: bool, unresolved: bool) -> str {
+    let labels: Vec<str> = []
+    if unresolved { labels.push("unresolved") }
+    if unsupported { labels.push("unsupported") }
+    json_reason_list(labels)
+}
+
+fn flow_incomplete_pages_json(summary: IncompleteSummary) -> str {
+    let items: Vec<str> = []
+    for entry in summary.pages {
+        items.push("{\"kinds\":${flow_kind_set_json(entry.1, entry.2)},\"page\":${entry.0}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_scope_json(scope: IssueScope) -> str {
+    match scope {
+        IssueScope.Document => "\"Document\"",
+        IssueScope.Page(page) => "{\"Page\":${page}}",
+        IssueScope.PageGap(retained) => "{\"PageGap\":{\"retained_before\":${retained}}}",
+        IssueScope.GlyphGap(retained) => "{\"GlyphGap\":{\"retained_before\":${retained}}}",
+        IssueScope.PageGlyphGap(page, retained, paint_index) => {
+            if paint_index is .Some(paint) {
+                "{\"PageGlyphGap\":{\"page\":${page},\"paint_index\":${paint},\"retained_before\":${retained}}}"
+            } else {
+                "{\"PageGlyphGap\":{\"page\":${page},\"retained_before\":${retained}}}"
+            }
+        },
+    }
+}
+
+fn flow_issue_json(issue: ExtractionIssue) -> str {
+    let kind = if issue.kind is IssueKind.Unsupported { "Unsupported" } else { "Unresolved" }
+    "{\"description\":${json_string(issue.description)},\"kind\":${json_string(kind)},\"scope\":${flow_scope_json(issue.scope)}}"
+}
+
+fn flow_conservation_json(stream: TokenStream) -> str {
+    let pages: Vec<str> = []
+    for page in stream.conservation.pages {
+        pages.push("{\"page\":${page.page + 1},\"used\":${page.used},\"visible\":${page.visible}}")
+    }
+    let complete = stream.conservation.used == stream.conservation.visible
+    "{\"complete\":${complete},\"pages\":${join_json_objects(pages)},\"used\":${stream.conservation.used},\"visible\":${stream.conservation.visible}}"
+}
+
+fn flow_image_rules_json(rules: [(u64, u8)]) -> str {
+    let items: Vec<str> = []
+    for rule in rules {
+        let name = if rule.1 == 1 { "encoded" } else { "pixels" }
+        items.push("{\"page\":${rule.0},\"rule\":${json_string(name)}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_side_json(side: FlowSideReport, stream: TokenStream, summary: IncompleteSummary) -> str {
+    let glyph_pages = glyph_name_page_list(side.glyph_name_identity_pages)
+    let issue_items: Vec<str> = []
+    for issue in side.issues {
+        issue_items.push(flow_issue_json(issue))
+    }
+    "{\"conservation\":${flow_conservation_json(stream)},\"extraction_complete\":${side_complete(side, stream)},\"glyph_name_identity_pages\":${json_u64_list(glyph_pages)},\"image_identity_pages\":${json_u64_list(side.image_identity_pages)},\"image_identity_rules\":${flow_image_rules_json(side.image_identity_rules)},\"incomplete_conservation\":${summary.conservation_incomplete},\"incomplete_document_kinds\":${flow_kind_set_json(summary.unscoped_unsupported, summary.unscoped_unresolved)},\"incomplete_pages\":${flow_incomplete_pages_json(summary)},\"issues\":${join_json_objects(issue_items)},\"tokens\":${stream.tokens.len()}}"
+}
+
+fn flow_order_kind_name(kind: OrderKind) -> str {
+    match kind {
+        OrderKind.Layout => "layout",
+        OrderKind.Stream => "stream",
+        OrderKind.Baseline => "baseline",
+    }
+}
+
+fn flow_bands_json(bands: [BandOrder]) -> str {
+    let items: Vec<str> = []
+    for band in bands {
+        items.push("{\"bottom\":${json_f64(band.bottom)},\"order\":${json_string(flow_order_kind_name(band.order))},\"top\":${json_f64(band.top)}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_order_pages_json(pages: [PageOrderEvidence]) -> str {
+    let items: Vec<str> = []
+    for page in pages {
+        items.push("{\"agreement\":${json_f64(page.agreement)},\"bands\":${flow_bands_json(page.bands)},\"baseline_score\":${page.baseline_score},\"layout_score\":${page.layout_score},\"order\":${json_string(flow_order_kind_name(page.order))},\"order_coherence\":${json_f64(page.coherence)},\"order_uncertain\":${page.uncertain},\"page\":${page.page + 1},\"stream_score\":${page.stream_score}}")
+    }
+    join_json_objects(items)
+}
+
+fn flow_low_coherence_pages_json(pages: [PageOrderEvidence]) -> str {
+    let items: Vec<str> = []
+    for page in pages {
+        if page.coherence < ORDER_COHERENCE_MIN {
+            items.push("{\"bands\":${flow_bands_json(page.bands)},\"order_coherence\":${json_f64(page.coherence)},\"page\":${page.page + 1}}")
+        }
+    }
+    join_json_objects(items)
+}
+
+fn flow_furniture_line_json(line: FurnitureLine) -> str {
+    let pages: Vec<u64> = []
+    for page in line.pages {
+        pages.push(page.to_u64() + 1)
+    }
+    "{\"occurrences\":${line.occurrences},\"pages\":${json_u64_list(pages)},\"text\":${json_string(line.text)}}"
+}
+
+fn flow_furniture_change_json(change: FurnitureChange) -> str {
+    let old_pages: Vec<u64> = []
+    for page in change.old_pages {
+        old_pages.push(page.to_u64() + 1)
+    }
+    let new_pages: Vec<u64> = []
+    for page in change.new_pages {
+        new_pages.push(page.to_u64() + 1)
+    }
+    let kind = if change.kind is FurnitureKind.Added { "added" } else { "removed" }
+    "{\"kind\":${json_string(kind)},\"new_pages\":${json_u64_list(new_pages)},\"old_pages\":${json_u64_list(old_pages)},\"text\":${json_string(change.text)}}"
+}
+
+fn flow_geometry_json(stream: TokenStream) -> str {
+    let items: Vec<str> = []
+    for token in stream.tokens {
+        let bounds = match token_bounds(token) {
+            .Some(rect) => "[${json_f64(rect.x0)},${json_f64(rect.y0)},${json_f64(rect.x1)},${json_f64(rect.y1)}]",
+            .None => "null",
+        }
+        items.push("{\"block\":${token.block},\"bounds\":${bounds},\"line_break_after\":${token.line_break_after},\"page\":${token.page + 1},\"text\":${json_string(token.text)},\"uncertain\":${token.uncertain}}")
+    }
+    join_json_objects(items)
+}
+
+pub fn flow_diagnostic_json(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    old_order: [PageOrderEvidence],
+    new_order: [PageOrderEvidence],
+    d: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+    include_geometry: bool,
+) -> str {
+    let stats = d.stats()
+    let old_incomplete = incomplete_summary_of(old_side, old)
+    let new_incomplete = incomplete_summary_of(new_side, new)
+    let evidence = FlowDiagnosticEvidence {
+        old_incomplete,
+        new_incomplete,
+        old_order_uncertain: order_uncertain_page_list(old_order),
+        new_order_uncertain: order_uncertain_page_list(new_order),
+        old_glyph_names: glyph_name_page_list(old_side.glyph_name_identity_pages),
+        new_glyph_names: glyph_name_page_list(new_side.glyph_name_identity_pages),
+    }
+    let change_items: Vec<str> = []
+    for index in 0..d.changes.len() {
+        let assessment: Option<ChangeAssessment> = if index < assessments.len() { .Some(clone_assessment(assessments[index])) } else { .None }
+        change_items.push(flow_diagnostic_change_json(d.changes[index], assessment, old, new, d.spine, evidence))
+    }
+    let formatting_items: Vec<str> = []
+    for change in formatting {
+        formatting_items.push(flow_diagnostic_formatting_json(change, old, new))
+    }
+    let old_furniture: Vec<str> = []
+    for line in old.furniture {
+        old_furniture.push(flow_furniture_line_json(line))
+    }
+    let new_furniture: Vec<str> = []
+    for line in new.furniture {
+        new_furniture.push(flow_furniture_line_json(line))
+    }
+    let furniture_change_items: Vec<str> = []
+    for change in furniture_changes(old, new) {
+        furniture_change_items.push(flow_furniture_change_json(change))
+    }
+    let content_changes = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes
+    let detected = content_changes > 0
+    let complete = side_complete(old_side, old) && side_complete(new_side, new)
+    let broken = side_broken(old_side, old) || side_broken(new_side, new)
+    let unexamined = old_side.paint_issues + new_side.paint_issues > 0
+    let status = if detected { "detected" } else if complete { "no_content_change" } else { "indeterminate" }
+    let exit_basis = if broken {
+        "broken_evidence"
+    } else if detected {
+        if unexamined { "detected_with_unexamined_evidence" } else { "complete_detected" }
+    } else if unexamined || !complete {
+        "unexamined_evidence"
+    } else {
+        "complete_unchanged"
+    }
+    let geometry = ""
+    if include_geometry {
+        std.text.push(mut geometry, ",\"new_geometry\":${flow_geometry_json(new)}")
+    }
+    let old_geometry = ""
+    if include_geometry {
+        std.text.push(mut old_geometry, ",\"old_geometry\":${flow_geometry_json(old)}")
+    }
+    "{\"changes\":${join_json_objects(change_items)},\"difference_status\":${json_string(status)},\"exit_basis\":${json_string(exit_basis)},\"formatting_only\":${join_json_objects(formatting_items)},\"furniture\":{\"changes\":${join_json_objects(furniture_change_items)},\"new\":${join_json_objects(new_furniture)},\"old\":${join_json_objects(old_furniture)}},\"new\":${flow_side_json(new_side, new, evidence.new_incomplete)}${geometry},\"old\":${flow_side_json(old_side, old, evidence.old_incomplete)}${old_geometry},\"order\":{\"agreement_min\":${json_f64(ORDER_AGREEMENT_MIN)},\"coherence_min\":${json_f64(ORDER_COHERENCE_MIN)},\"new\":${flow_order_pages_json(new_order)},\"new_low_coherence_pages\":${flow_low_coherence_pages_json(new_order)},\"old\":${flow_order_pages_json(old_order)},\"old_low_coherence_pages\":${flow_low_coherence_pages_json(old_order)}},\"schema\":\"pdfdelta-flow/1\",\"stats\":${flow_stats_json(stats, formatting.len())}}"
+}
+
+
+
+pub struct FlowTraceSideData {
+    pub input_bytes: u64 = 0,
+    pub input_us: u64 = 0,
+    pub pages: u64 = 0,
+    pub parse_us: u64 = 0,
+    pub glyphs: u64 = 0,
+    pub extraction_issues: u64 = 0,
+    pub unresolved_issues: u64 = 0,
+    pub unsupported_issues: u64 = 0,
+    pub first_issue_kind: u8 = 0,
+    pub first_issue_description: str = "",
+    pub glyph_us: u64 = 0,
+    pub candidate_tokens: u64 = 0,
+    pub conservation_incomplete: u64 = 0,
+    pub tokenization_us: u64 = 0,
+}
+
+pub struct FlowTraceData {
+    pub old_path: str,
+    pub new_path: str,
+    pub limit_scale: f64,
+    pub old: FlowTraceSideData,
+    pub new: FlowTraceSideData,
+    pub furniture_lines: u64,
+    pub new_tokens: u64,
+    pub old_tokens: u64,
+    pub uncertain_pages: u64,
+    pub furniture_us: u64,
+    pub changes: u64,
+    pub delete_changes: u64,
+    pub insert_changes: u64,
+    pub replace_changes: u64,
+    pub move_changes: u64,
+    pub layout_only_changes: u64,
+    pub diff_us: u64,
+    pub ambiguous_assessments: u64,
+    pub assessments: u64,
+    pub formatting_entries: u64,
+    pub assessment_us: u64,
+    pub text_bytes: u64,
+    pub json: u64,
+    pub full_json: u64,
+    pub report_us: u64,
+    pub exit_code: u64,
+    pub incomplete: bool,
+}
+
+fn flow_trace_scaled_seconds(seconds: u64, scale: f64) -> u64 {
+    let scaled = seconds.to_f64() * scale
+    if scaled >= 18446744073709551615.0 {
+        18446744073709551615
+    } else if scaled <= 0.0 {
+        0
+    } else {
+        scaled.to_u64()
+    }
+}
+
+fn flow_trace_metrics(entries: [(str, u64)]) -> str {
+    let out = "      \"metrics\": {\n"
+    for i in 0..entries.len() {
+        std.text.push(mut out, "        ")
+        std.text.push(mut out, json_string(entries[i].0))
+        std.text.push(mut out, ": ")
+        std.text.push(mut out, "${entries[i].1}")
+        if i + 1 < entries.len() {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, "\n")
+    }
+    std.text.push(mut out, "      },\n")
+    out
+}
+
+fn flow_trace_completed_phase(name: str, side: str, entries: [(str, u64)], duration_us: u64) -> str {
+    let out = "    {\n"
+    std.text.push(mut out, "      \"name\": ")
+    std.text.push(mut out, json_string(name))
+    if side.len() > 0 {
+        std.text.push(mut out, ",\n      \"side\": ")
+        std.text.push(mut out, json_string(side))
+    }
+    std.text.push(mut out, ",\n      \"status\": \"completed\",\n")
+    std.text.push(mut out, flow_trace_metrics(entries))
+    std.text.push(mut out, "      \"duration_us\": ${duration_us}\n    }")
+    out
+}
+
+
+fn flow_trace_glyph_phase(side: str, data: FlowTraceSideData) -> str {
+    let entries: [(str, u64)] = [("glyphs", data.glyphs), ("issues", data.extraction_issues), ("unresolved_issues", data.unresolved_issues), ("unsupported_issues", data.unsupported_issues)]
+    if data.extraction_issues == 0 {
+        return flow_trace_completed_phase("glyph_extraction", side, entries, data.glyph_us)
+    }
+    let kind = if data.first_issue_kind == 1 { "unsupported" } else { "unresolved" }
+    let out = "    {\n"
+    std.text.push(mut out, "      \"name\": \"glyph_extraction\",\n")
+    std.text.push(mut out, "      \"side\": ")
+    std.text.push(mut out, json_string(side))
+    std.text.push(mut out, ",\n      \"status\": \"incomplete\",\n")
+    std.text.push(mut out, flow_trace_metrics(entries))
+    std.text.push(mut out, "      \"duration_us\": ${data.glyph_us},\n")
+    std.text.push(mut out, "      \"error\": {\n")
+    std.text.push(mut out, "        \"kind\": \"${kind}\",\n")
+    std.text.push(mut out, "        \"message\": ${json_string(data.first_issue_description)}\n")
+    std.text.push(mut out, "      }\n")
+    std.text.push(mut out, "    }")
+    out
+}
+
+fn flow_trace_side_phases(side: str, data: FlowTraceSideData) -> str {
+    let phases: Vec<str> = [
+        flow_trace_completed_phase("input_reading", side, [("input_bytes", data.input_bytes)], data.input_us),
+        flow_trace_completed_phase("parse", side, [("pages", data.pages)], data.parse_us),
+        flow_trace_glyph_phase(side, data),
+        flow_trace_completed_phase("tokenization_normalization", side, [("conservation_incomplete", data.conservation_incomplete), ("issues", data.extraction_issues), ("tokens", data.candidate_tokens)], data.tokenization_us),
+    ]
+    let out = phases[0].clone()
+    for i in 1..phases.len() {
+        std.text.push(mut out, ",\n")
+        std.text.push(mut out, phases[i])
+    }
+    out
+}
+
+fn flow_trace_channel_skipped() -> str {
+    "    {\n      \"name\": \"channel_comparison\",\n      \"status\": \"skipped\",\n      \"skip_reason\": \"text_only\"\n    }"
+}
+
+
+fn flow_trace_envelope(old_path: str, new_path: str, limit_scale: f64, status: str, exit_code: u64, phase_text: str) -> str {
+    let page_cpu = flow_trace_scaled_seconds(10, limit_scale)
+    let document_cpu = flow_trace_scaled_seconds(120, limit_scale)
+    let document_cpu_micros = if document_cpu > 18446744073709 { 18446744073709551615 } else { document_cpu * 1000000 }
+    let page_wall = flow_trace_scaled_seconds(120, limit_scale)
+    let document_wall = flow_trace_scaled_seconds(600, limit_scale)
+    let image_cpu = flow_trace_scaled_seconds(60, limit_scale)
+    let image_wall = flow_trace_scaled_seconds(300, limit_scale)
+    let out = "{\n"
+    std.text.push(mut out, "  \"trace_schema\": \"pdfdelta-flow-trace/1\",\n")
+    std.text.push(mut out, "  \"trace_schema_version\": 1,\n")
+    std.text.push(mut out, "  \"engine\": \"flow\",\n")
+    std.text.push(mut out, "  \"command\": {\n")
+    std.text.push(mut out, "    \"kind\": \"compare\",\n")
+    std.text.push(mut out, "    \"old_path\": ${json_string(old_path)},\n")
+    std.text.push(mut out, "    \"new_path\": ${json_string(new_path)}\n")
+    std.text.push(mut out, "  },\n")
+    std.text.push(mut out, "  \"result\": {\n")
+    std.text.push(mut out, "    \"status\": \"${status}\",\n")
+    std.text.push(mut out, "    \"exit_code\": ${exit_code}\n")
+    std.text.push(mut out, "  },\n")
+    std.text.push(mut out, "  \"nondeterministic_fields\": [\n    \"duration_us\",\n    \"render_documents\",\n    \"image_worker_calls\"\n  ],\n")
+    std.text.push(mut out, "  \"resource_limits\": {\n")
+    std.text.push(mut out, "    \"limit_scale\": ${json_f64(limit_scale)},\n")
+    std.text.push(mut out, "    \"render_page_cpu_seconds\": ${page_cpu},\n")
+    std.text.push(mut out, "    \"render_document_cpu_micros\": ${document_cpu_micros},\n")
+    std.text.push(mut out, "    \"render_page_wall_seconds\": ${page_wall},\n")
+    std.text.push(mut out, "    \"render_document_wall_seconds\": ${document_wall},\n")
+    std.text.push(mut out, "    \"image_cpu_seconds\": ${image_cpu},\n")
+    std.text.push(mut out, "    \"image_wall_seconds\": ${image_wall}\n")
+    std.text.push(mut out, "  },\n")
+    std.text.push(mut out, "  \"phases\": [\n")
+    std.text.push(mut out, phase_text)
+    std.text.push(mut out, "\n  ]\n}\n")
+    out
+}
+
+fn flow_trace_failed_phase(name: str, side: str, message: str) -> str {
+    let out = "    {\n"
+    std.text.push(mut out, "      \"name\": ")
+    std.text.push(mut out, json_string(name))
+    if side.len() > 0 {
+        std.text.push(mut out, ",\n      \"side\": ")
+        std.text.push(mut out, json_string(side))
+    }
+    std.text.push(mut out, ",\n      \"status\": \"failed\",\n")
+    std.text.push(mut out, "      \"error\": {\n")
+    std.text.push(mut out, "        \"kind\": \"backend\",\n")
+    std.text.push(mut out, "        \"message\": ${json_string(message)}\n")
+    std.text.push(mut out, "      }\n")
+    std.text.push(mut out, "    }")
+    out
+}
+
+fn flow_trace_skipped_phase(name: str, side: str, reason: str) -> str {
+    let out = "    {\n"
+    std.text.push(mut out, "      \"name\": ")
+    std.text.push(mut out, json_string(name))
+    if side.len() > 0 {
+        std.text.push(mut out, ",\n      \"side\": ")
+        std.text.push(mut out, json_string(side))
+    }
+    std.text.push(mut out, ",\n      \"status\": \"skipped\",\n")
+    std.text.push(mut out, "      \"skip_reason\": ")
+    std.text.push(mut out, json_string(reason))
+    std.text.push(mut out, "\n    }")
+    out
+}
+
+pub fn flow_trace_input_failure_json(old_path: str, new_path: str, limit_scale: f64, failed_side: str, message: str, old_completed: bool, old_input_bytes: u64, old_input_us: u64) -> str {
+    let phase_text = ""
+    if failed_side == "old" {
+        std.text.push(mut phase_text, flow_trace_failed_phase("input_reading", "old", message))
+    } else {
+        if old_completed {
+            std.text.push(mut phase_text, flow_trace_completed_phase("input_reading", "old", [("input_bytes", old_input_bytes)], old_input_us))
+            std.text.push(mut phase_text, ",\n")
+        }
+        std.text.push(mut phase_text, flow_trace_failed_phase("input_reading", "new", message))
+    }
+    let expected: [(str, str)] = [
+        ("input_reading", "old"),
+        ("input_reading", "new"),
+        ("parse", "old"),
+        ("parse", "new"),
+        ("glyph_extraction", "old"),
+        ("glyph_extraction", "new"),
+        ("tokenization_normalization", "old"),
+        ("tokenization_normalization", "new"),
+        ("furniture_order", ""),
+        ("diff", ""),
+        ("assessment_formatting", ""),
+        ("channel_comparison", ""),
+        ("report", ""),
+    ]
+    let start: u64 = if failed_side == "old" { 1 } else { 2 }
+    for i in start..expected.len() {
+        let reason = if expected[i].0 == "channel_comparison" { "text_only" } else { "prior_phase_did_not_complete" }
+        std.text.push(mut phase_text, ",\n")
+        std.text.push(mut phase_text, flow_trace_skipped_phase(expected[i].0, expected[i].1, reason))
+    }
+    flow_trace_envelope(old_path, new_path, limit_scale, "failed", 2, phase_text)
+}
+
+pub fn flow_trace_json(data: FlowTraceData) -> str {
+    let old_phases = flow_trace_side_phases("old", data.old)
+    let new_phases = flow_trace_side_phases("new", data.new)
+    let phase_text = old_phases
+    std.text.push(mut phase_text, ",\n")
+    std.text.push(mut phase_text, new_phases)
+    let middle: Vec<str> = [
+        flow_trace_completed_phase("furniture_order", "", [("furniture_lines", data.furniture_lines), ("new_tokens", data.new_tokens), ("old_tokens", data.old_tokens), ("uncertain_pages", data.uncertain_pages)], data.furniture_us),
+        flow_trace_completed_phase("diff", "", [("changes", data.changes), ("delete_changes", data.delete_changes), ("insert_changes", data.insert_changes), ("layout_only_changes", data.layout_only_changes), ("move_changes", data.move_changes), ("replace_changes", data.replace_changes)], data.diff_us),
+        flow_trace_completed_phase("assessment_formatting", "", [("ambiguous_assessments", data.ambiguous_assessments), ("assessments", data.assessments), ("formatting_entries", data.formatting_entries)], data.assessment_us),
+        flow_trace_completed_phase("report", "", [("full_json", data.full_json), ("json", data.json), ("text_bytes", data.text_bytes)], data.report_us),
+        flow_trace_channel_skipped(),
+    ]
+    for phase in middle {
+        std.text.push(mut phase_text, ",\n")
+        std.text.push(mut phase_text, phase)
+    }
+
+    let status = if data.incomplete { "incomplete" } else if data.exit_code == 2 { "failed" } else { "completed" }
+    flow_trace_envelope(data.old_path, data.new_path, data.limit_scale, status, data.exit_code, phase_text)
+}
+
+fn flow_trim_start_bytes(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let byte = text.byte(start)
+        if byte != 9 && byte != 10 && byte != 11 && byte != 12 && byte != 13 && byte != 32 {
+            break
+        }
+        start += 1
+    }
+    text[start..text.len()].clone()
+}
+
+fn flow_text_contains(text: str, needle: str) -> bool {
+    try {
+        let _position = std.text.find(text, needle)?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+}
+
+fn flow_numbered_line(text: str) -> bool {
+    let dot: u64 = 0
+    while dot < text.len() && text.byte(dot) != 46 {
+        dot += 1
+    }
+    if dot == 0 || dot >= text.len() - 1 {
+        return false
+    }
+    for i in 0..dot {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return false
+        }
+    }
+    true
+}
+
+fn flow_report_line_color(line: str) -> str {
+    let content = flow_trim_start_bytes(line)
+    if content.len() == 0 {
+        return ""
+    }
+    if content.starts_with("flow summary") || content.starts_with("text engine: flow") || content.starts_with("Document comparison:") || content.starts_with("Text channel (flow):") || content.starts_with("comparison scope:") {
+        return "\u{1b}[1m"
+    }
+    if content.starts_with("difference detected") || flow_text_contains(content, "incomplete") || flow_text_contains(content, "unresolved") || content.starts_with("! extraction issue") {
+        return "\u{1b}[33m"
+    }
+    if content.starts_with("delete:") || content.starts_with("old:") || content.starts_with("- ") || flow_text_contains(content, "removed") {
+        return "\u{1b}[31m"
+    }
+    if content.starts_with("insert:") || content.starts_with("new:") || content.starts_with("+ ") || flow_text_contains(content, "inserted") {
+        return "\u{1b}[32m"
+    }
+    if content.starts_with("replace:") || content.starts_with("move:") {
+        return "\u{1b}[35m"
+    }
+    if flow_numbered_line(content) {
+        return "\u{1b}[1m"
+    }
+    ""
+}
+
+pub fn flow_paint_report(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    while start < text.len() {
+        let end = start
+        while end < text.len() && text.byte(end) != 10 {
+            end += 1
+        }
+        let body = text[start..end].clone()
+        let color = flow_report_line_color(body)
+        if color.len() > 0 {
+            std.text.push(mut out, color)
+            std.text.push(mut out, body)
+            std.text.push(mut out, "\u{1b}[0m")
+        } else {
+            std.text.push(mut out, body)
+        }
+        if end < text.len() {
+            std.text.push(mut out, "\n")
+        }
+        start = end + 1
+    }
+    out
+}
+
+test "flow report painter matches line classes" {
+    let painted = flow_paint_report("text engine: flow (1 detected changes, 0 formatting-only)\ndelete: old\ninsert: new\nmove: x\nplain\n")
+    assert painted == "\u{1b}[1mtext engine: flow (1 detected changes, 0 formatting-only)\u{1b}[0m\n\u{1b}[31mdelete: old\u{1b}[0m\n\u{1b}[32minsert: new\u{1b}[0m\n\u{1b}[35mmove: x\u{1b}[0m\nplain\n"
+}
+
+fn human_escape(text: str) -> str {
+    let out = ""
+    for c in std.text.chars(text) {
+        let scalar: u32 = c
+        if scalar < 32 || (scalar >= 127 && scalar <= 159) || (scalar >= 8234 && scalar <= 8238) || (scalar >= 8294 && scalar <= 8297) {
+            std.text.push(mut out, "\\u{")
+            inspect_hex_u64(mut out, scalar.to_u64())
+            std.text.push(mut out, "}")
+        } else {
+            std.text.push_scalar(mut out, scalar)
+        }
+    }
+    out
+}
+
+fn describe_change_stats(stats: ChangeStats) -> str {
+    "${stats.changes} changes, ${stats.old_tokens} old tokens, ${stats.new_tokens} new tokens"
+}
+
+fn human_change_kind(change: Change) -> str {
+    match change {
+        .Delete { .. } => "delete",
+        .Insert { .. } => "insert",
+        .Replace { .. } => "replace",
+        .Move { .. } => "move",
+        .ReadingOrder { .. } => "reading-order",
+        .LayoutOnly { .. } => "layout-only",
+    }
+}
+
+fn describe_pages_human(stream: TokenStream, range: Span) -> str {
+    let pages: Vec<u64> = []
+    for i in range.start..range.end {
+        if i >= stream.tokens.len() {
+            break
+        }
+        let page = stream.tokens[i].page.to_u64() + 1
+        let seen = for existing in pages {
+            if existing == page {
+                break true
+            }
+        } else { false }
+        if !seen {
+            pages.push(page)
+        }
+    }
+    if pages.len() == 0 {
+        return "none"
+    }
+    let out = ""
+    for i in 0..pages.len() {
+        if i > 0 {
+            std.text.push(mut out, ",")
+        }
+        std.text.push(mut out, "${pages[i]}")
+    }
+    out
+}
+
+fn append_human_tokens(mut out: str, tokens: [Token], start: u64, end: u64) {
+    let first = true
+    for i in start..end {
+        if i >= tokens.len() {
+            break
+        }
+        if !first {
+            std.text.push(mut out, " ")
+        }
+        first = false
+        std.text.push(mut out, human_escape(tokens[i].text))
+    }
+}
+
+fn elided_human_tokens(tokens: [Token], start: u64, end: u64) -> str {
+    let count = if end > start { end - start } else { 0 }
+    let out = ""
+    if count > 80 {
+        append_human_tokens(mut out, tokens, start, start + 40)
+        std.text.push(mut out, " … ")
+        append_human_tokens(mut out, tokens, end - 40, end)
+    } else {
+        append_human_tokens(mut out, tokens, start, end)
+    }
+    out
+}
+
+fn context_line_human(stream: TokenStream, range: Span) -> str {
+    let total = stream.tokens.len()
+    let start = std.num.min(range.start, total)
+    let end = std.num.max(start, std.num.min(range.end, total))
+    let before_start = if start > 8 { start - 8 } else { 0 }
+    let after_end = std.num.min(end + 8, total)
+    let line = ""
+    append_human_tokens(mut line, stream.tokens, before_start, start)
+    if line.len() > 0 {
+        std.text.push(mut line, " ")
+    }
+    std.text.push(mut line, "[")
+    std.text.push(mut line, elided_human_tokens(stream.tokens, start, end))
+    std.text.push(mut line, "]")
+    let after = ""
+    append_human_tokens(mut after, stream.tokens, end, after_end)
+    if after.len() > 0 {
+        std.text.push(mut line, " ")
+        std.text.push(mut line, after)
+    }
+    line
+}
+
+fn assessment_marker_human(assessment: Option<ChangeAssessment>) -> str {
+    if assessment is .None {
+        return ""
+    }
+    let a = assessment ?? ChangeAssessment { confidence: Confidence.High, ambiguity: [] }
+    if a.ambiguity.len() == 0 {
+        return ""
+    }
+    let reasons = ""
+    for i in 0..a.ambiguity.len() {
+        if i > 0 {
+            std.text.push(mut reasons, ", ")
+        }
+        std.text.push(mut reasons, ambiguity_reason_label(a.ambiguity[i]))
+    }
+    " [confidence: ${confidence_label(a.confidence)}; ambiguity: ${reasons}]"
+}
+
+fn fixed2(value: f64) -> str {
+    let scaled = value * 100.0
+    let rounded = if scaled >= 0.0 { (scaled + 0.5).to_i64() } else { (scaled - 0.5).to_i64() }
+    let sign = if rounded < 0 { "-" } else { "" }
+    let magnitude = if rounded < 0 { 0 - rounded } else { rounded }
+    let fraction = magnitude % 100
+    if fraction < 10 {
+        "${sign}${magnitude / 100}.0${fraction}"
+    } else {
+        "${sign}${magnitude / 100}.${fraction}"
+    }
+}
+
+fn human_page_count(stream: TokenStream) -> u64 {
+    let count: u64 = 0
+    for token in stream.tokens {
+        count = std.num.max(count, token.page.to_u64() + 1)
+    }
+    count
+}
+
+fn write_order_summary_human(mut out: str, side: str, pages: [PageOrderEvidence]) {
+    if pages.len() > 0 {
+        let stream_count: u64 = 0
+        let baseline_count: u64 = 0
+        let uncertain_count: u64 = 0
+        for page in pages {
+            if page.order is OrderKind.Stream {
+                stream_count += 1
+            } else if page.order is OrderKind.Baseline {
+                baseline_count += 1
+            }
+            if page.uncertain {
+                uncertain_count += 1
+            }
+        }
+        std.text.push(mut out, "  ${side} order: ${pages.len()} pages, ${stream_count} stream, ${baseline_count} baseline, ${uncertain_count} uncertain\n")
+        if uncertain_count > 0 {
+            let list = ""
+            let listed: u64 = 0
+            for page in pages {
+                if page.uncertain {
+                    if listed > 0 {
+                        std.text.push(mut list, ", ")
+                    }
+                    std.text.push(mut list, "${page.page + 1}")
+                    listed += 1
+                }
+            }
+            std.text.push(mut out, "  ${side} order-uncertain pages: ${list}\n")
+        }
+        let stacked = ""
+        let stacked_count: u64 = 0
+        for page in pages {
+            if page.bands.len() > 0 {
+                if stacked_count > 0 {
+                    std.text.push(mut stacked, ", ")
+                }
+                std.text.push(mut stacked, "${page.page + 1} (")
+                for band_index in 0..page.bands.len() {
+                    if band_index > 0 {
+                        std.text.push(mut stacked, "+")
+                    }
+                    let band = page.bands[band_index]
+                    if band.order is OrderKind.Layout {
+                        std.text.push(mut stacked, "layout")
+                    } else if band.order is OrderKind.Stream {
+                        std.text.push(mut stacked, "stream")
+                    } else {
+                        std.text.push(mut stacked, "baseline")
+                    }
+                }
+                std.text.push(mut stacked, ")")
+                stacked_count += 1
+            }
+        }
+        if stacked_count > 0 {
+            std.text.push(mut out, "  ${side} stacked-band pages: ${stacked}\n")
+        }
+        let low = ""
+        let low_count: u64 = 0
+        for page in pages {
+            if page.coherence < ORDER_COHERENCE_MIN {
+                if low_count > 0 {
+                    std.text.push(mut low, ", ")
+                }
+                std.text.push(mut low, "${page.page + 1} (${fixed2(page.coherence)})")
+                low_count += 1
+            }
+        }
+        if low_count > 0 {
+            std.text.push(mut out, "  ${side} low-coherence pages (<0.50): ${low}\n")
+        }
+    }
+}
+
+fn write_human_changes(
+    mut out: str,
+    diff: Diff,
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    old_order: [PageOrderEvidence],
+    new_order: [PageOrderEvidence],
+    assessments: [ChangeAssessment],
+) {
+    let old_incomplete = incomplete_summary_of(old_side, old)
+    let new_incomplete = incomplete_summary_of(new_side, new)
+    let old_order_uncertain = order_uncertain_page_list(old_order)
+    let new_order_uncertain = order_uncertain_page_list(new_order)
+    let old_glyph_names = glyph_name_page_list(old_side.glyph_name_identity_pages)
+    let new_glyph_names = glyph_name_page_list(new_side.glyph_name_identity_pages)
+    let listed: u64 = 0
+    for index in 0..diff.changes.len() {
+        let change = diff.changes[index]
+        if change.kind() == 4 || change.kind() == 5 {
+            continue
+        }
+        listed += 1
+        let old_range = change.old_range()
+        let new_range = change.new_range()
+        let old_pages = span_page_numbers(old, old_range)
+        let new_pages = span_page_numbers(new, new_range)
+        let touches_incomplete = incomplete_touches(old_incomplete, old_pages) || incomplete_touches(new_incomplete, new_pages)
+        let touches_order = for page in old_pages {
+            if page_list_contains_u64(old_order_uncertain, page) { break true }
+        } else {
+            for page in new_pages {
+                if page_list_contains_u64(new_order_uncertain, page) { break true }
+            } else { false }
+        }
+        let touches_glyph_names = for page in old_pages {
+            if page_list_contains_u64(old_glyph_names, page) { break true }
+        } else {
+            for page in new_pages {
+                if page_list_contains_u64(new_glyph_names, page) { break true }
+            } else { false }
+        }
+        let suffix = ""
+        if touches_incomplete {
+            std.text.push(mut suffix, "incomplete pages")
+        }
+        if touches_order {
+            if suffix.len() > 0 { std.text.push(mut suffix, ", ") }
+            std.text.push(mut suffix, "order-uncertain pages")
+        }
+        if touches_glyph_names {
+            if suffix.len() > 0 { std.text.push(mut suffix, ", ") }
+            std.text.push(mut suffix, "glyph-name identity pages")
+        }
+        if suffix.len() > 0 {
+            suffix = " (${suffix})"
+        }
+        let assessment: Option<ChangeAssessment> = if index < assessments.len() { .Some(clone_assessment(assessments[index])) } else { .None }
+        std.text.push(mut out, "\n${listed}. ${human_change_kind(change)} old ${describe_pages_human(old, old_range)} -> new ${describe_pages_human(new, new_range)}${suffix}${assessment_marker_human(assessment)}\n")
+        std.text.push(mut out, "   old: ${context_line_human(old, old_range)}\n")
+        std.text.push(mut out, "   new: ${context_line_human(new, new_range)}\n")
+    }
+}
+
+fn write_reading_order_human(mut out: str, diff: Diff, old: TokenStream, new: TokenStream) {
+    let total: u64 = 0
+    for change in diff.changes {
+        if change.kind() == 4 {
+            total += 1
+        }
+    }
+    if total == 0 {
+        return
+    }
+    std.text.push(mut out, "\nreading-order changes (text unchanged): ${total}\n")
+    let listed: u64 = 0
+    for change in diff.changes {
+        if change.kind() != 4 || listed >= 20 {
+            continue
+        }
+        listed += 1
+        let old_range = change.old_range()
+        let new_range = change.new_range()
+        std.text.push(mut out, "  ${listed}. reading-order, pages old ${describe_pages_human(old, old_range)} -> new ${describe_pages_human(new, new_range)}\n")
+        std.text.push(mut out, "     old: ${context_line_human(old, old_range)}\n")
+        std.text.push(mut out, "     new: ${context_line_human(new, new_range)}\n")
+    }
+    if total > 20 {
+        std.text.push(mut out, "  ... ${total - 20} more reading-order entries in the JSON report\n")
+    }
+}
+
+fn write_furniture_human(mut out: str, old: TokenStream, new: TokenStream) {
+    if old.furniture.len() == 0 && new.furniture.len() == 0 {
+        return
+    }
+    let changes = furniture_changes(old, new)
+    std.text.push(mut out, "\nfurniture:\n")
+    if changes.len() == 0 {
+        std.text.push(mut out, "  unchanged masked lines\n")
+        return
+    }
+    for change in changes {
+        let kind = match change.kind {
+            FurnitureKind.Added => "added",
+            FurnitureKind.Removed => "removed",
+        }
+        let page_count = if change.old_pages.len() > 0 { change.old_pages.len() } else { change.new_pages.len() }
+        std.text.push(mut out, "  ${kind}: \"${human_escape(change.text)}\" on ${page_count} pages\n")
+    }
+}
+
+fn write_human_formatting(mut out: str, formatting: [FormattingChange], old: TokenStream, new: TokenStream) {
+    if formatting.len() == 0 {
+        return
+    }
+    std.text.push(mut out, "\nformatting-only: ${formatting.len()}\n")
+    let limit = std.num.min(formatting.len(), 20)
+    for index in 0..limit {
+        let change = formatting[index]
+        let reasons = ""
+        for i in 0..change.reasons.len() {
+            if i > 0 {
+                std.text.push(mut reasons, ", ")
+            }
+            std.text.push(mut reasons, formatting_reason_label(change.reasons[i]))
+        }
+        let sizes = ""
+        if change.old_size is .Some(old_size) {
+            if change.new_size is .Some(new_size) {
+                sizes = ", font_size old ${fixed2(old_size)} -> new ${fixed2(new_size)}"
+            }
+        }
+        std.text.push(mut out, "  ${index + 1}. ${reasons}${sizes}, pages old ${describe_pages_human(old, change.old)} -> new ${describe_pages_human(new, change.new)}\n")
+        std.text.push(mut out, "     old: [${elided_human_tokens(old.tokens, change.old.start, change.old.end)}]\n")
+        std.text.push(mut out, "     new: [${elided_human_tokens(new.tokens, change.new.start, change.new.end)}]\n")
+    }
+    if formatting.len() > 20 {
+        std.text.push(mut out, "  ... ${formatting.len() - 20} more formatting-only entries in the JSON report\n")
+    }
+}
+
+pub fn flow_human_report(
+    old: TokenStream,
+    new: TokenStream,
+    old_side: FlowSideReport,
+    new_side: FlowSideReport,
+    old_pages: [PageOrderEvidence],
+    new_pages: [PageOrderEvidence],
+    diff: Diff,
+    assessments: [ChangeAssessment],
+    formatting: [FormattingChange],
+) -> str {
+    let stats = diff.stats()
+    let content_changes = stats.delete.changes + stats.insert.changes + stats.replace.changes
+    let detected = content_changes + stats.moves.changes
+    let out = "text engine: flow (${detected} detected changes, ${formatting.len()} formatting-only)\n"
+    std.text.push(mut out, "flow summary\n")
+    std.text.push(mut out, "  old: ${stats.old_tokens} tokens\n")
+    std.text.push(mut out, "  new: ${stats.new_tokens} tokens\n")
+    std.text.push(mut out, "  equal: ${stats.equal_tokens} tokens\n")
+    std.text.push(mut out, "  delete: ${describe_change_stats(stats.delete)}\n")
+    std.text.push(mut out, "  insert: ${describe_change_stats(stats.insert)}\n")
+    std.text.push(mut out, "  replace: ${describe_change_stats(stats.replace)}\n")
+    std.text.push(mut out, "  move: ${describe_change_stats(stats.moves)}\n")
+    std.text.push(mut out, "  reading-order: ${describe_change_stats(stats.reading_order)}\n")
+    std.text.push(mut out, "  layout-only: ${describe_change_stats(stats.layout_only)}\n")
+    std.text.push(mut out, "  content changes: ${content_changes}\n")
+    std.text.push(mut out, "  moved changes: ${stats.moves.changes}\n")
+    std.text.push(mut out, "  detected changes: ${detected}\n")
+    std.text.push(mut out, "  changes: ${diff.changes.len()}\n")
+    std.text.push(mut out, "  old extraction: ${extraction_status_text(old_side, old)}\n")
+    std.text.push(mut out, "  new extraction: ${extraction_status_text(new_side, new)}\n")
+    write_incomplete_pages_human(mut out, "old", incomplete_summary_of(old_side, old))
+    write_incomplete_pages_human(mut out, "new", incomplete_summary_of(new_side, new))
+    write_order_summary_human(mut out, "old", old_pages)
+    write_order_summary_human(mut out, "new", new_pages)
+    write_image_identity_pages_human(mut out, "old", old_side.image_identity_pages, old_side.image_identity_rules)
+    write_image_identity_pages_human(mut out, "new", new_side.image_identity_pages, new_side.image_identity_rules)
+    write_glyph_name_pages_human(mut out, "old", old_side.glyph_name_identity_pages)
+    write_glyph_name_pages_human(mut out, "new", new_side.glyph_name_identity_pages)
+    std.text.push(mut out, "  old glyph conservation: ${old.conservation.used}/${old.conservation.visible}\n")
+    std.text.push(mut out, "  new glyph conservation: ${new.conservation.used}/${new.conservation.visible}\n")
+    std.text.push(mut out, "  furniture: ${old.furniture.len()} old, ${new.furniture.len()} new masked lines\n")
+    write_human_changes(mut out, diff, old, new, old_side, new_side, old_pages, new_pages, assessments)
+    write_reading_order_human(mut out, diff, old, new)
+    write_human_formatting(mut out, formatting, old, new)
+    write_furniture_human(mut out, old, new)
+    let broken = side_broken(old_side, old) || side_broken(new_side, new)
+    let unexamined = old_side.paint_issues + new_side.paint_issues > 0
+    if detected > 0 && !broken && unexamined {
+        std.text.push(mut out, "\ndifference detected, but some evidence was not examined (non-text paint or visual evidence)\n")
+    }
+    out
+}
+
+const MAX_PAINT_PAGES_IN_REASON: u64 = 12
+
+fn paint_equal(old: [NonTextPaint], new: [NonTextPaint]) -> bool {
+    for paint in old {
+        if paint.identity is .None {
+            return false
+        }
+    }
+    for paint in new {
+        if paint.identity is .None {
+            return false
+        }
+    }
+    let counts: std.Map<str, i64> = std.Map.new()
+    for paint in old {
+        let identity = paint.identity ?? ""
+        let existing = counts.lookup(identity) ?? 0
+        let _ = counts.insert(identity.clone(), existing + 1)
+    }
+    for paint in new {
+        let identity = paint.identity ?? ""
+        let existing = counts.lookup(identity) ?? 0
+        let _ = counts.insert(identity.clone(), existing - 1)
+    }
+    for entry in counts.entries() {
+        if entry.1 != 0 {
+            return false
+        }
+    }
+    true
+}
+
+fn paint_count_identity(mut counts: std.Map<str, u64>, identity: str) {
+    let existing = counts.lookup(identity) ?? 0
+    let _ = counts.insert(identity.clone(), existing + 1)
+}
+
+struct PaintSideSummary {
+    unmatched_items: u64,
+    pages: Vec<u64>,
+    truncated_pages: u64,
+}
+
+fn paint_side_summary(paints: [NonTextPaint], other: [NonTextPaint]) -> PaintSideSummary {
+    let own_counts: std.Map<str, u64> = std.Map.new()
+    let other_counts: std.Map<str, u64> = std.Map.new()
+    for paint in paints {
+        if paint.identity is .Some(identity) {
+            paint_count_identity(mut own_counts, identity)
+        }
+    }
+    for paint in other {
+        if paint.identity is .Some(identity) {
+            paint_count_identity(mut other_counts, identity)
+        }
+    }
+    let unmatched_items: u64 = 0
+    for entry in own_counts.entries() {
+        let other_count = other_counts.lookup(entry.0) ?? 0
+        if entry.1 > other_count {
+            unmatched_items += entry.1 - other_count
+        }
+    }
+    let pages: Vec<u64> = []
+    for paint in paints {
+        let include = if paint.identity is .Some(identity) {
+            let own_count = own_counts.lookup(identity) ?? 0
+            let other_count = other_counts.lookup(identity) ?? 0
+            own_count > other_count
+        } else {
+            unmatched_items += 1
+            true
+        }
+        if include {
+            let page = paint.page.to_u64() + 1
+            if !pages.contains(page) {
+                pages.push(page)
+            }
+        }
+    }
+    pages.sort()
+    let truncated = if pages.len() > MAX_PAINT_PAGES_IN_REASON { pages.len() - MAX_PAINT_PAGES_IN_REASON } else { 0 }
+    pages.truncate(std.num.min(pages.len(), MAX_PAINT_PAGES_IN_REASON))
+    PaintSideSummary { unmatched_items, pages, truncated_pages: truncated }
+}
+
+fn bounded_pages_text(pages: [u64]) -> str {
+    let out = ""
+    for i in 0..pages.len() {
+        if i > 0 {
+            std.text.push(mut out, ", ")
+        }
+        std.text.push(mut out, "${pages[i]}")
+    }
+    out
+}
+
+fn paint_issue_description(side: str, summary: PaintSideSummary) -> str {
+    let pages = if summary.pages.len() == 0 { "pages unavailable" } else { "pages ${bounded_pages_text(summary.pages)}" }
+    let truncated = if summary.truncated_pages > 0 { " (+${summary.truncated_pages} more pages)" } else { "" }
+    "non-text paint differs; text drawn as paths or images was not examined (${side} side: ${summary.unmatched_items} unmatched paint items; ${pages}${truncated})"
+}
+
+pub fn paint_comparison_issues(old: [NonTextPaint], new: [NonTextPaint]) -> (Vec<ExtractionIssue>, Vec<ExtractionIssue>) {
+    if paint_equal(old, new) {
+        return ([], [])
+    }
+    let old_summary = paint_side_summary(old, new)
+    let new_summary = paint_side_summary(new, old)
+    (
+        [ExtractionIssue { kind: IssueKind.Unresolved, scope: IssueScope.Document, description: paint_issue_description("old", old_summary) }],
+        [ExtractionIssue { kind: IssueKind.Unresolved, scope: IssueScope.Document, description: paint_issue_description("new", new_summary) }],
+    )
+}

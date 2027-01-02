@@ -1,0 +1,1035 @@
+/// Content-stream tokenizer: a faithful port of pdfdelta-core
+/// `pdf/content/syntax.rs` and `pdf/content/matrix.rs`, including fragment
+/// carryover between concatenated page content streams, inline-image
+/// skipping with SHA-256 digests, and every operand budget rule.
+namespace pdfdelta
+
+pub enum Operand {
+    Number(f64),
+    Name(Vec<u8>),
+    PdfString(Vec<u8>),
+    Array(Vec<Operand>),
+    Dictionary(Vec<(Vec<u8>, Operand)>),
+    Boolean(bool),
+    Null,
+}
+
+pub struct InlineImageData {
+    entries: Vec<(Vec<u8>, Operand)>,
+    data: Vec<u8>,
+}
+
+pub struct OperatorBytes {
+    bytes: [u8; 4],
+    len: u8,
+    overflow: std.Option<Box<Vec<u8>>>,
+}
+
+pub fn operator_bytes_new(bytes: [u8]) -> OperatorBytes {
+    let inline: [u8; 4] = [0, 0, 0, 0]
+    let copy_len = if bytes.len() < 4 { bytes.len() } else { 4 }
+    for index in 0..copy_len {
+        inline[index] = bytes[index]
+    }
+    if bytes.len() <= 4 {
+        return OperatorBytes { bytes: inline, len: bytes.len().to_u8(), overflow: .None }
+    }
+    OperatorBytes { bytes: inline, len: 255, overflow: .Some(Box.new(bytes.to_vec())) }
+}
+
+pub fn operator_bytes_text(text: str) -> OperatorBytes {
+    operator_bytes_new(std.bytes.of_str(text))
+}
+
+pub fn operator_bytes_empty() -> OperatorBytes {
+    OperatorBytes { bytes: [0, 0, 0, 0], len: 0, overflow: .None }
+}
+
+pub fn operator_len(operator: OperatorBytes) -> u64 {
+    if operator.len != 255 {
+        return operator.len.to_u64()
+    }
+    match operator.overflow {
+        .Some(bytes) => bytes.view().len(),
+        .None => 0,
+    }
+}
+
+pub fn operator_byte(operator: OperatorBytes, index: u64) -> u8 {
+    if operator.len != 255 {
+        return operator.bytes[index]
+    }
+    let .Some(bytes) = operator.overflow else { return 0 }
+    bytes.view()[index]
+}
+
+pub fn operator_eq_bytes(operator: OperatorBytes, bytes: [u8]) -> bool {
+    if bytes.len() <= 4 {
+        if operator.len != bytes.len().to_u8() {
+            return false
+        }
+        for index in 0..bytes.len() {
+            if operator.bytes[index] != bytes[index] {
+                return false
+            }
+        }
+        return true
+    }
+    if operator_len(operator) != bytes.len() {
+        return false
+    }
+    for index in 0..bytes.len() {
+        if operator_byte(operator, index) != bytes[index] {
+            return false
+        }
+    }
+    true
+}
+
+pub fn operator_to_vec(operator: OperatorBytes) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(operator_len(operator))
+    for index in 0..operator_len(operator) {
+        out.push(operator_byte(operator, index))
+    }
+    out
+}
+
+pub struct Operation {
+    operands: Vec<Operand>,
+    operator: OperatorBytes,
+    index: u32,
+    inline_image_digest: std.Option<Box<Vec<u8>>>,
+    inline_image: std.Option<Box<InlineImageData>>,
+}
+
+/// Content limits mirrored from `ContentLimits::default()` /
+/// `ExtractionLimits::default()` wiring.
+@derive(Copy)
+pub struct ContentLimits {
+    max_operators: u64,
+    max_operand_stack: u64,
+    max_array_elements: u64,
+    max_operand_nodes: u64,
+    max_nesting_depth: u64,
+    max_string_bytes: u64,
+}
+
+pub fn content_limits_default() -> ContentLimits {
+    ContentLimits {
+        max_operators: 1000000,
+        max_operand_stack: 1024,
+        max_array_elements: 65536,
+        max_operand_nodes: 1000000,
+        max_nesting_depth: 64,
+        max_string_bytes: 16777216,
+    }
+}
+
+/// Shared decrementing budget (Rc<Cell<usize>> in Rust; a mutable struct
+/// here threaded by `mut`).
+@derive(Copy)
+struct Budget {
+    limit: u64,
+    remaining: u64,
+}
+
+fn budget_reserve(mut b: Budget) fails { PdfError } {
+    if b.remaining == 0 {
+        fail PdfError.LimitContentNodes
+    }
+    b.remaining -= 1
+}
+
+/// Fragment parser state carried across content streams of one page.
+pub struct ContentParser {
+    limits: ContentLimits,
+    pending_operands: Vec<Operand>,
+    operand_pool: Vec<Vec<Operand>>,
+    pending_fragment: Vec<u8>,
+    operator_budget: Budget,
+    operand_budget: Budget,
+    max_inline_image_pixels: u64,
+    operator_count: u64,
+}
+
+pub fn content_parser_new(move limits: ContentLimits, max_operators: u64, max_operand_nodes: u64) -> ContentParser {
+    ContentParser {
+        limits,
+        pending_operands: [],
+        operand_pool: [],
+        pending_fragment: [],
+        operator_budget: Budget { limit: max_operators, remaining: max_operators },
+        operand_budget: Budget { limit: max_operand_nodes, remaining: max_operand_nodes },
+        max_inline_image_pixels: 0,
+        operator_count: 0,
+    }
+}
+
+fn operand_vector_pool_pop(mut pool: Vec<Vec<Operand>>) -> Vec<Operand> {
+    let out: Vec<Operand> = []
+    if pool.len() > 0 {
+        out = pool.pop() ?? []
+    }
+    out
+}
+
+fn operand_vector_pool_push(mut pool: Vec<Vec<Operand>>, move operands: Vec<Operand>) {
+    if pool.len() >= 16384 || operands.cap() > 128 {
+        return
+    }
+    operands.clear()
+    pool.push(move operands)
+}
+
+fn content_parser_operand_vector(mut cp: ContentParser) -> Vec<Operand> {
+    operand_vector_pool_pop(mut cp.operand_pool)
+}
+
+pub fn content_parser_recycle_operand_vector(mut cp: ContentParser, move operands: Vec<Operand>) {
+    operand_vector_pool_push(mut cp.operand_pool, move operands)
+}
+
+pub fn content_parser_take_operand_pool(mut cp: ContentParser) -> Vec<Vec<Operand>> {
+    std.mem.replace(mut cp.operand_pool, [])
+}
+
+pub fn content_parser_set_operand_pool(mut cp: ContentParser, move pool: Vec<Vec<Operand>>) {
+    cp.operand_pool = move pool
+}
+
+@derive(Copy)
+struct Lexer {
+    input: [u8],
+    position: u64,
+    incomplete_dictionary: bool,
+}
+
+fn lx_peek(lx: Lexer) -> std.Option<u8> {
+    if lx.position < lx.input.len() {
+        .Some(lx.input[lx.position])
+    } else {
+        .None
+    }
+}
+
+fn lx_take(mut lx: Lexer) -> std.Option<u8> {
+    let b = lx_peek(lx) ?? return .None
+    lx.position += 1
+    .Some(b)
+}
+
+fn is_ws(b: u8) -> bool {
+    b == 0 || b == 9 || b == 10 || b == 12 || b == 13 || b == 32
+}
+
+fn is_delim(b: u8) -> bool {
+    b == 40 || b == 41 || b == 60 || b == 62 || b == 91 || b == 93 || b == 123 || b == 125 || b == 47 || b == 37
+}
+
+fn hex_val2(b: u8) -> std.Option<u8> {
+    if b >= 48 && b <= 57 {
+        .Some(b - 48)
+    } else if b >= 97 && b <= 102 {
+        .Some(b - 87)
+    } else if b >= 65 && b <= 70 {
+        .Some(b - 55)
+    } else {
+        .None
+    }
+}
+
+fn lx_skip_space_and_comments(mut lx: Lexer) {
+    loop {
+        while lx_peek(lx).is_some() && is_ws(lx_peek(lx) ?? 0) {
+            lx.position += 1
+        }
+        if lx_peek(lx) != .Some(37) {
+            return
+        }
+        loop {
+            match lx_take(mut lx) {
+                .Some(13) => break,
+                .Some(10) => break,
+                .Some(_) => {},
+                .None => break,
+            }
+        }
+    }
+}
+
+fn starts_operand(b: u8) -> bool {
+    b == 47 || b == 40 || b == 60 || b == 91
+        || (b >= 48 && b <= 57)
+        || b == 43 || b == 45 || b == 46
+}
+
+fn is_number_token(token: [u8]) -> bool {
+    let start: u64 = if token.len() > 0 && (token[0] == 43 || token[0] == 45) { 1 } else { 0 }
+    let dot_seen = false
+    let digit_seen = false
+    for i in start..token.len() {
+        let b = token[i]
+        if b >= 48 && b <= 57 {
+            digit_seen = true
+        } else if b == 46 && !dot_seen {
+            dot_seen = true
+        } else {
+            return false
+        }
+    }
+    digit_seen
+}
+
+fn looks_numeric(token: [u8]) -> bool {
+    if token.len() == 0 {
+        return false
+    }
+    let b = token[0]
+    (b >= 48 && b <= 57) || b == 43 || b == 45 || b == 46
+}
+
+fn scan_regular_token(mut lx: Lexer) -> (u64, u64) fails { PdfError } {
+    let start = lx.position
+    loop {
+        match lx_peek(lx) {
+            .Some(b) => {
+                if is_ws(b) || is_delim(b) {
+                    break
+                }
+                lx.position += 1
+            },
+            .None => break,
+        }
+    }
+    if start == lx.position {
+        fail content_unresolved(lx.position, "expected a regular token")
+    }
+    (start, lx.position)
+}
+
+fn read_regular_token(mut lx: Lexer) -> Vec<u8> fails { PdfError } {
+    let (start, end) = scan_regular_token(mut lx)?
+    std.slice.to_vec(lx.input[start..end])
+}
+
+fn read_regular_token_view(mut lx: Lexer) -> [u8] fails { PdfError } {
+    let (start, end) = scan_regular_token(mut lx)?
+    lx.input[start..end]
+}
+
+fn keyword_operand(token: [u8]) -> std.Option<Operand> {
+    if std.slice.eq(token, [116, 114, 117, 101]) {
+        return .Some(Operand.Boolean(true))
+    }
+    if std.slice.eq(token, [102, 97, 108, 115, 101]) {
+        return .Some(Operand.Boolean(false))
+    }
+    if std.slice.eq(token, [110, 117, 108, 108]) {
+        return .Some(Operand.Null)
+    }
+    if is_number_token(token) {
+        let v: std.Option<f64> = try { .Some(std.num.parse_f64_bytes(token)?) } catch { _ => .None }
+        match v {
+            .Some(n) => {
+                if std.f64.is_finite(n) {
+                    return .Some(Operand.Number(n))
+                }
+                return .None
+            },
+            .None => return .None,
+        }
+    }
+    .None
+}
+
+fn parse_name_op(mut lx: Lexer) -> Vec<u8> fails { PdfError } {
+    lx.position += 1
+    let name: Vec<u8> = []
+    loop {
+        match lx_peek(lx) {
+            .Some(b) => {
+                if is_ws(b) || is_delim(b) {
+                    break
+                }
+                lx.position += 1
+                if b == 35 {
+                    let hi = lx_take(mut lx) ?? fail PdfError.UnresolvedContent
+                    let h = hex_val2(hi) ?? fail PdfError.UnresolvedContent
+                    let lo = lx_take(mut lx) ?? fail PdfError.UnresolvedContent
+                    let l = hex_val2(lo) ?? fail PdfError.UnresolvedContent
+                    name.push(h * 16 + l)
+                } else {
+                    name.push(b)
+                }
+            },
+            .None => break,
+        }
+    }
+    name
+}
+
+fn check_depth(limits: ContentLimits, depth: u64) fails { PdfError } {
+    if depth > limits.max_nesting_depth {
+        fail PdfError.LimitContentNodes
+    }
+}
+
+fn push_string_byte(limits: ContentLimits, mut value: Vec<u8>, byte: u8) fails { PdfError } {
+    if value.len() >= limits.max_string_bytes {
+        fail PdfError.LimitContentNodes
+    }
+    value.push(byte)
+}
+
+
+fn content_unresolved(position: u64, move message: str) -> PdfError {
+    pdf_error_message(1, "${message} at content byte ${position}")
+}
+
+fn parse_string_escape(limits: ContentLimits, mut lx: Lexer, mut value: Vec<u8>) fails { PdfError } {
+    let escaped = lx_take(mut lx) ?? fail content_unresolved(lx.position, "unterminated literal string escape")
+    if escaped == 110 {
+        push_string_byte(limits, mut value, 10)?
+    } else if escaped == 114 {
+        push_string_byte(limits, mut value, 13)?
+    } else if escaped == 116 {
+        push_string_byte(limits, mut value, 9)?
+    } else if escaped == 98 {
+        push_string_byte(limits, mut value, 8)?
+    } else if escaped == 102 {
+        push_string_byte(limits, mut value, 12)?
+    } else if escaped == 10 {
+    } else if escaped == 13 {
+        if lx_peek(lx) == .Some(10) {
+            lx.position += 1
+        }
+    } else if escaped >= 48 && escaped <= 55 {
+        let octal: u64 = (escaped - 48).to_u64()
+        for _i in 0..2 {
+            match lx_peek(lx) {
+                .Some(next) => {
+                    if next >= 48 && next <= 55 {
+                        lx.position += 1
+                        octal = octal * 8 + (next - 48).to_u64()
+                    } else {
+                        break
+                    }
+                },
+                .None => break,
+            }
+        }
+        push_string_byte(limits, mut value, (octal % 256).to_u8())?
+    } else {
+        push_string_byte(limits, mut value, escaped)?
+    }
+}
+
+fn parse_lit_string_op(limits: ContentLimits, mut lx: Lexer, base_depth: u64) -> Vec<u8> fails { PdfError } {
+    lx.position += 1
+    let value: Vec<u8> = Vec.with_capacity(4)
+    let parentheses: u64 = 1
+    loop {
+        match lx_take(mut lx) {
+            .Some(40) => {
+                parentheses += 1
+                check_depth(limits, base_depth - 1 + parentheses)?
+                push_string_byte(limits, mut value, 40)?
+            },
+            .Some(41) => {
+                parentheses -= 1
+                if parentheses == 0 {
+                    return value
+                }
+                push_string_byte(limits, mut value, 41)?
+            },
+            .Some(92) => parse_string_escape(limits, mut lx, mut value)?,
+            .Some(b) => push_string_byte(limits, mut value, b)?,
+            .None => fail content_unresolved(lx.position, "unterminated literal string"),
+        }
+    }
+}
+
+fn parse_hex_string_op(limits: ContentLimits, mut lx: Lexer) -> Vec<u8> fails { PdfError } {
+    lx.position += 1
+    let value: Vec<u8> = Vec.with_capacity(4)
+    let high_nibble: std.Option<u8> = .None
+    loop {
+        let byte = lx_take(mut lx) ?? fail content_unresolved(lx.position, "unterminated hexadecimal string")
+        if byte == 62 {
+            match high_nibble {
+                .Some(h) => push_string_byte(limits, mut value, h * 16)?,
+                .None => {},
+            }
+            return value
+        }
+        if is_ws(byte) {
+            continue
+        }
+        let digit = hex_val2(byte) ?? fail pdf_error_message(1, "invalid hexadecimal string")
+        match high_nibble {
+            .Some(h) => {
+                high_nibble = .None
+                push_string_byte(limits, mut value, h * 16 + digit)?
+            },
+            .None => high_nibble = .Some(digit),
+        }
+    }
+}
+
+fn parse_operand(
+    limits: ContentLimits,
+    mut lx: Lexer,
+    depth: u64,
+    mut operand_budget: Budget,
+    mut vector_pool: Vec<Vec<Operand>>,
+) -> Operand fails { PdfError } {
+    budget_reserve(mut operand_budget)?
+    match lx_peek(lx) {
+        .Some(47) => {
+            let n = parse_name_op(mut lx)?
+            Operand.Name(n)
+        },
+        .Some(40) => {
+            check_depth(limits, depth + 1)?
+            let s = parse_lit_string_op(limits, mut lx, depth + 1)?
+            Operand.PdfString(s)
+        },
+        .Some(60) => {
+            if lx.position + 1 < lx.input.len() && lx.input[lx.position + 1] == 60 {
+                parse_dictionary(limits, mut lx, depth, mut operand_budget, mut vector_pool)?
+            } else {
+                check_depth(limits, depth + 1)?
+                let s = parse_hex_string_op(limits, mut lx)?
+                Operand.PdfString(s)
+            }
+        },
+        .Some(91) => parse_array(limits, mut lx, depth, mut operand_budget, mut vector_pool)?,
+        .Some(_) => {
+            let token = read_regular_token_view(mut lx)?
+            match keyword_operand(token) {
+                .Some(op) => op,
+                .None => fail content_unresolved(lx.position, "operator is not allowed inside an array"),
+            }
+        },
+        .None => fail content_unresolved(lx.position, "expected an operand"),
+    }
+}
+
+fn parse_array(
+    limits: ContentLimits,
+    mut lx: Lexer,
+    depth: u64,
+    mut operand_budget: Budget,
+    mut vector_pool: Vec<Vec<Operand>>,
+) -> Operand fails { PdfError } {
+    check_depth(limits, depth + 1)?
+    lx.position += 1
+    let values = operand_vector_pool_pop(mut vector_pool)
+    loop {
+        lx_skip_space_and_comments(mut lx)
+        match lx_peek(lx) {
+            .Some(93) => {
+                lx.position += 1
+                return Operand.Array(values)
+            },
+            .Some(_) => {
+                let value = parse_operand(limits, mut lx, depth + 1, mut operand_budget, mut vector_pool)?
+                if values.len() >= limits.max_array_elements {
+                    fail PdfError.LimitContentNodes
+                }
+                values.push(value)
+            },
+            .None => fail content_unresolved(lx.position, "unterminated array"),
+        }
+    }
+}
+
+fn parse_dictionary(
+    limits: ContentLimits,
+    mut lx: Lexer,
+    depth: u64,
+    mut operand_budget: Budget,
+    mut vector_pool: Vec<Vec<Operand>>,
+) -> Operand fails { PdfError } {
+    check_depth(limits, depth + 1)?
+    lx.position += 2
+    let entries: Vec<(Vec<u8>, Operand)> = []
+    loop {
+        lx_skip_space_and_comments(mut lx)
+        if lx.position + 1 < lx.input.len()
+            && lx.input[lx.position] == 62 && lx.input[lx.position + 1] == 62 {
+            lx.position += 2
+            return Operand.Dictionary(entries)
+        }
+        if lx_peek(lx).is_none() {
+            lx.incomplete_dictionary = true
+            fail content_unresolved(lx.position, "unterminated dictionary")
+        }
+        if lx_peek(lx) != .Some(47) {
+            fail content_unresolved(lx.position, "dictionary key must be a name")
+        }
+        let key = parse_name_op(mut lx)?
+        lx_skip_space_and_comments(mut lx)
+        if lx.position + 1 < lx.input.len()
+            && lx.input[lx.position] == 62 && lx.input[lx.position + 1] == 62 {
+            fail content_unresolved(lx.position, "dictionary key is missing a value")
+        }
+        if lx_peek(lx).is_none() {
+            lx.incomplete_dictionary = true
+        }
+        let value = parse_operand(limits, mut lx, depth + 1, mut operand_budget, mut vector_pool)?
+        if entries.len() >= limits.max_operand_stack {
+            fail PdfError.LimitContentNodes
+        }
+        entries.push((key, value))
+    }
+}
+
+/// Skips an inline image, returning the SHA-256 digest of the dictionary
+/// plus data region and the declared pixel count when both dimensions were
+/// integral.
+fn skip_inline_image(limits: ContentLimits, mut lx: Lexer, mut operand_budget: Budget, mut vector_pool: Vec<Vec<Operand>>) -> (Vec<u8>, std.Option<u64>, InlineImageData) fails { PdfError } {
+    let start = lx.position
+    let key: std.Option<Vec<u8>> = .None
+    let entries: Vec<(Vec<u8>, Operand)> = []
+    let width: std.Option<u64> = .None
+    let height: std.Option<u64> = .None
+    loop {
+        lx_skip_space_and_comments(mut lx)
+        let byte = lx_peek(lx) ?? fail PdfError.UnresolvedContent
+        if byte == 47 {
+            let name = parse_name_op(mut lx)?
+            if key.clone() is .Some(existing) {
+                let value = Operand.Name(name.clone())
+                entries.push((existing.clone(), value.clone()))
+                key = .None
+                match value {
+                    Operand.Number(number) => {
+                        if std.f64.is_finite(number) && number >= 0.0 && number <= 4294967295.0
+                            && std.f64.fract(number) == 0.0 {
+                            let n = number.to_u64()
+                            if std.slice.eq(existing, [87]) || std.slice.eq(existing, [87, 105, 100, 116, 104]) {
+                                width = .Some(n)
+                            } else if std.slice.eq(existing, [72]) || std.slice.eq(existing, [72, 101, 105, 103, 104, 116]) {
+                                height = .Some(n)
+                            }
+                        }
+                    },
+                    _ => {},
+                }
+            } else {
+                key = .Some(name)
+            }
+        } else if starts_operand(byte) {
+            let value = parse_operand(limits, mut lx, 0, mut operand_budget, mut vector_pool)?
+            match key.clone() {
+                .Some(name) => {
+                    entries.push((name.clone(), value.clone()))
+                    key = .None
+                    match value {
+                        Operand.Number(number) => {
+                            if std.f64.is_finite(number) && number >= 0.0 && number <= 4294967295.0
+                                && std.f64.fract(number) == 0.0 {
+                                let n = number.to_u64()
+                                if std.slice.eq(name, [87]) || std.slice.eq(name, [87, 105, 100, 116, 104]) {
+                                    width = .Some(n)
+                                } else if std.slice.eq(name, [72]) || std.slice.eq(name, [72, 101, 105, 103, 104, 116]) {
+                                    height = .Some(n)
+                                }
+                            }
+                        },
+                        _ => {},
+                    }
+                },
+                .None => {},
+            }
+        } else if byte == 93 || byte == 41 || byte == 62 {
+            fail PdfError.UnresolvedContent
+        } else {
+            let token = read_regular_token_view(mut lx)?
+            if std.slice.eq(token, [73, 68]) {
+                break
+            }
+        }
+    }
+    let pixels: std.Option<u64> = match width {
+        .Some(w) => match height {
+            .Some(h) => .Some(w * h),
+            .None => .None,
+        },
+        .None => .None,
+    }
+    match lx_take(mut lx) {
+        .Some(13) => {
+            if lx_peek(lx) == .Some(10) {
+                lx.position += 1
+            }
+        },
+        .Some(b) => {
+            if !is_ws(b) {
+                fail PdfError.UnresolvedContent
+            }
+        },
+        .None => fail PdfError.UnresolvedContent,
+    }
+    let data_start = lx.position
+    while lx.position + 1 < lx.input.len() {
+        if lx.input[lx.position] == 69 && lx.input[lx.position + 1] == 73
+            && lx.position > 0 && is_ws(lx.input[lx.position - 1]) {
+            let after_ei = lx.position + 2
+            let terminator_ok = if after_ei < lx.input.len() {
+                let b = lx.input[after_ei]
+                is_ws(b) || is_delim(b)
+            } else {
+                true
+            }
+            if terminator_ok {
+                let h = std.crypto.Sha256.new()
+                std.crypto.Sha256.update(mut h, lx.input[start..lx.position])
+                let digest = std.crypto.Sha256.finish(mut h)
+                let data_end = lx.position
+                lx.position += 2
+                return (std.slice.to_vec(digest), pixels, InlineImageData { entries, data: std.slice.to_vec(lx.input[data_start..data_end]) })
+            }
+        }
+        lx.position += 1
+    }
+    fail PdfError.UnresolvedContent
+}
+
+pub struct ParsedFragment {
+    incomplete_operand_start: std.Option<u64>,
+    max_inline_image_pixels: u64,
+}
+
+/// Parses one content-stream fragment, appending operations to the parser's
+/// pending operands. Mirrors `ContentParser::parse_fragment`.
+pub fn parse_fragment(mut cp: ContentParser, input: [u8]) -> Vec<Operation> fails { PdfError } {
+    let operations: Vec<Operation> = []
+    parse_fragment_into(mut cp, input, mut operations)?
+    operations
+}
+
+pub fn parse_fragment_into(mut cp: ContentParser, input: [u8], mut operations: Vec<Operation>) fails { PdfError } {
+    operations.clear()
+    cp.operator_count = 0
+    let retrying = !cp.pending_fragment.is_empty()
+    let buffered: Vec<u8> = if retrying {
+        let b = std.mem.take(mut cp.pending_fragment)
+        b.push(10)
+        for x in input {
+            b.push(x)
+        }
+        b
+    } else {
+        []
+    }
+    let effective: [u8] = if retrying { std.Vec.view_of(buffered) } else { input }
+    let lx = Lexer { input: effective, position: 0, incomplete_dictionary: false }
+    let parsed = parse_fragment_inner(mut cp, mut lx, mut operations)?
+    cp.max_inline_image_pixels = std.num.max(cp.max_inline_image_pixels, parsed.max_inline_image_pixels)
+    match parsed.incomplete_operand_start {
+        .Some(start) => {
+            if retrying {
+                fail pdf_error_message(1, "dictionary value remains incomplete in the next content stream")
+            }
+            for i in start..effective.len() {
+                cp.pending_fragment.push(effective[i])
+            }
+        },
+        .None => {},
+    }
+}
+
+fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer, mut operations: Vec<Operation>) -> ParsedFragment fails { PdfError } {
+    let max_inline_image_pixels: u64 = 0
+    loop {
+        lx_skip_space_and_comments(mut lx)
+        let byte = lx_peek(lx) ?? break
+        if starts_operand(byte) {
+            let checkpoint_pos = lx.position
+            let checkpoint_remaining = cp.operand_budget.remaining
+            let checkpoint_operands = cp.pending_operands.len()
+            let parsed: std.Option<Operand> = try {
+                .Some(parse_operand(cp.limits, mut lx, 0, mut cp.operand_budget, mut cp.operand_pool)?)
+            } catch {
+                PdfError.UnresolvedContent {} => {
+                    if lx.incomplete_dictionary {
+                        cp.operand_budget.remaining = checkpoint_remaining
+                        while cp.pending_operands.len() > checkpoint_operands {
+                            let _p = cp.pending_operands.pop() ?? Operand.Null
+                        }
+                        return ParsedFragment {
+                            incomplete_operand_start: .Some(checkpoint_pos),
+                            max_inline_image_pixels,
+                        }
+                    }
+                    fail PdfError.UnresolvedContent
+                },
+                PdfError.Message { kind, len, bytes } => {
+                    if kind == 1 && lx.incomplete_dictionary {
+                        cp.operand_budget.remaining = checkpoint_remaining
+                        while cp.pending_operands.len() > checkpoint_operands {
+                            let _p = cp.pending_operands.pop() ?? Operand.Null
+                        }
+                        return ParsedFragment {
+                            incomplete_operand_start: .Some(checkpoint_pos),
+                            max_inline_image_pixels,
+                        }
+                    }
+                    fail PdfError.Message { kind: kind, len: len, bytes: bytes }
+                },
+                e => fail e,
+            }
+            match parsed {
+                .Some(operand) => {
+                    if cp.pending_operands.len() >= cp.limits.max_operand_stack {
+                        fail PdfError.LimitContentNodes
+                    }
+                    cp.pending_operands.push(operand)
+                },
+                .None => fail PdfError.UnresolvedContent,
+            }
+            continue
+        }
+        if byte == 93 || byte == 41 || byte == 62 {
+            fail content_unresolved(lx.position, "unexpected closing delimiter")
+        }
+        let token = read_regular_token_view(mut lx)?
+        match keyword_operand(token) {
+            .Some(operand) => {
+                budget_reserve(mut cp.operand_budget)?
+                if cp.pending_operands.len() >= cp.limits.max_operand_stack {
+                    fail PdfError.LimitContentNodes
+                }
+                cp.pending_operands.push(operand)
+            },
+            .None => {
+                if looks_numeric(token) {
+                    fail content_unresolved(lx.position, "invalid numeric operand")
+                }
+                budget_reserve(mut cp.operator_budget)?
+                if cp.operator_count > 4294967295 {
+                    fail PdfError.LimitContentNodes
+                }
+                let index = cp.operator_count.to_u32()
+                cp.operator_count += 1
+                if std.slice.eq(token, [66, 73]) {
+                    let pending = std.mem.replace(mut cp.pending_operands, [])
+                    content_parser_recycle_operand_vector(mut cp, move pending)
+                    let operator_token = operator_bytes_new(token)
+                    let (digest, pixels, inline_image) = skip_inline_image(cp.limits, mut lx, mut cp.operand_budget, mut cp.operand_pool)?
+                    match pixels {
+                        .Some(p) => max_inline_image_pixels = std.num.max(max_inline_image_pixels, p),
+                        .None => {},
+                    }
+                    operations.push(Operation {
+                        operands: [],
+                        operator: operator_token,
+                        index,
+                        inline_image_digest: .Some(Box.new(digest)),
+                        inline_image: .Some(Box.new(inline_image)),
+                    })
+                    continue
+                }
+                let replacement = content_parser_operand_vector(mut cp)
+                operations.push(Operation {
+                    operands: std.mem.replace(mut cp.pending_operands, move replacement),
+                    operator: operator_bytes_new(token),
+                    index,
+                    inline_image_digest: .None,
+                    inline_image: .None,
+                })
+            },
+        }
+    }
+    ParsedFragment {
+        incomplete_operand_start: .None,
+        max_inline_image_pixels,
+    }
+}
+
+/// `ContentParser::finish`: no dangling fragment, no dangling operands.
+pub fn content_finish(cp: ContentParser) fails { PdfError } {
+    if !cp.pending_fragment.is_empty() {
+        fail pdf_error_message(1, "content stream sequence ends with an incomplete dictionary value")
+    }
+    if !cp.pending_operands.is_empty() {
+        fail pdf_error_message(1, "content stream sequence ends with operands but no operator")
+    }
+}
+
+/// Largest inline-image pixel count observed; malformed input still yields
+/// the lower bound seen before the error.
+pub fn scan_inline_image_pixels(input: [u8]) -> u64 {
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let _ops = try { parse_fragment(mut cp, input)? } catch { _ => [] }
+    cp.max_inline_image_pixels
+}
+
+/// Transformation matrix with PDF concatenation order and finiteness rules.
+@derive(Copy)
+pub struct Matrix {
+    a: f64,
+    b: f64,
+    c: f64,
+    d: f64,
+    e: f64,
+    f: f64,
+}
+
+pub fn matrix_identity() -> Matrix {
+    Matrix { a: 1.0, b: 0.0, c: 0.0, d: 1.0, e: 0.0, f: 0.0 }
+}
+
+pub fn matrix_new(a: f64, b: f64, c: f64, d: f64, e: f64, f: f64) -> Matrix fails { PdfError } {
+    let m = Matrix { a, b, c, d, e, f }
+    if matrix_is_finite(m) {
+        m
+    } else {
+        fail PdfError.UnresolvedContent
+    }
+}
+
+pub fn matrix_is_finite(m: Matrix) -> bool {
+    std.f64.is_finite(m.a) && std.f64.is_finite(m.b) && std.f64.is_finite(m.c)
+        && std.f64.is_finite(m.d) && std.f64.is_finite(m.e) && std.f64.is_finite(m.f)
+}
+
+/// Concatenates a PDF matrix operand with the current matrix.
+pub fn matrix_concatenate(m: Matrix, operand: Matrix) -> Matrix fails { PdfError } {
+    return matrix_new(
+        m.a * operand.a + m.c * operand.b,
+        m.b * operand.a + m.d * operand.b,
+        m.a * operand.c + m.c * operand.d,
+        m.b * operand.c + m.d * operand.d,
+        m.a * operand.e + m.c * operand.f + m.e,
+        m.b * operand.e + m.d * operand.f + m.f,
+    )?
+}
+
+pub fn matrix_transform_point(m: Matrix, x: f64, y: f64) -> (f64, f64) fails { PdfError } {
+    finite_pair(m.a * x + m.c * y + m.e, m.b * x + m.d * y + m.f)?
+}
+
+pub fn matrix_transform_vector(m: Matrix, x: f64, y: f64) -> (f64, f64) fails { PdfError } {
+    finite_pair(m.a * x + m.c * y, m.b * x + m.d * y)?
+}
+
+fn finite_pair(x: f64, y: f64) -> (f64, f64) fails { PdfError } {
+    if std.f64.is_finite(x) && std.f64.is_finite(y) {
+        (x, y)
+    } else {
+        fail PdfError.UnresolvedContent
+    }
+}
+
+test "continues an incomplete dictionary across fragments" {
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let first = parse_fragment(mut cp, std.bytes.of_str("/Span << /ActualText "))?
+    assert first.is_empty()
+    let second = parse_fragment(mut cp, std.bytes.of_str("(x) >> BDC"))?
+    content_finish(cp)?
+    assert second.len() == 1
+    assert operator_eq_bytes(second[0].operator, [66, 68, 67])
+}
+
+test "rejects an incomplete dictionary repeated in the next fragment" {
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let first = parse_fragment(mut cp, std.bytes.of_str("/Span << /ActualText "))?
+    assert first.is_empty()
+    let res = try { parse_fragment(mut cp, std.bytes.of_str(" "))? }
+    match res {
+        .Err(PdfError.Message { kind, len, bytes }) => {
+            assert kind == 1
+            assert pdf_error_message_text(len, bytes) == "dictionary value remains incomplete in the next content stream"
+        },
+        _ => assert false,
+    }
+}
+
+test "reports an unfinished cross fragment dictionary at sequence end" {
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let first = parse_fragment(mut cp, std.bytes.of_str("/Span << /ActualText "))?
+    assert first.is_empty()
+    let res = try { content_finish(cp)? }
+    match res {
+        .Err(PdfError.Message { kind, len, bytes }) => {
+            assert kind == 1
+            assert pdf_error_message_text(len, bytes) == "content stream sequence ends with an incomplete dictionary value"
+        },
+        _ => assert false,
+    }
+}
+
+test "parses operands comments and escapes" {
+    let input = std.bytes.of_str("% heading\n12 -.5 /A#20Name (a\\(b\\)\\n\\101) <48656c6c6f2> [true null /N] Tj")
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let ops = parse_fragment(mut cp, input)?
+    content_finish(cp)?
+    assert ops.len() == 1
+    assert operator_eq_bytes(ops[0].operator, [84, 106])
+    assert ops[0].operands.len() == 6
+}
+
+test "concatenates matrices in pdf order" {
+    let scale = matrix_new(2.0, 0.0, 0.0, 3.0, 0.0, 0.0)?
+    let translated = matrix_concatenate(scale, matrix_new(1.0, 0.0, 0.0, 1.0, 5.0, 7.0)?)?
+    let (x, y) = matrix_transform_point(translated, 1.0, 1.0)?
+    assert x == 12.0
+    assert y == 24.0
+}
+
+test "octal escapes truncate to one byte" {
+    let input = std.bytes.of_str("(\\777) Tj")
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let ops = parse_fragment(mut cp, input)?
+    assert ops.len() == 1
+    match ops[0].operands[0] {
+        Operand.PdfString(s) => {
+            assert s.len() == 1
+            assert s[0] == 255
+        },
+        _ => assert false,
+    }
+}
+
+test "captures inline image entries and terminal-excluding data" {
+    let input: Vec<u8> = []
+    input.push(66)
+    input.push(73)
+    for b in std.bytes.of_str(" /W 1 /H 1 /CS /RGB /BPC 8 ID\n") {
+        input.push(b)
+    }
+    input.push(1)
+    input.push(2)
+    input.push(3)
+    input.push(10)
+    for b in std.bytes.of_str("EI Q") {
+        input.push(b)
+    }
+    let cp = content_parser_new(content_limits_default(), 1000000, 1000000)
+    let ops = parse_fragment(mut cp, input)?
+    content_finish(cp)?
+    assert ops.len() == 2
+    let inline = ops[0].inline_image ?? assert false
+    assert inline.view().entries.len() == 4
+    assert inline.view().data.len() == 4
+    assert inline.view().data[0] == 1
+    assert inline.view().data[3] == 10
+}
+
+
+
+
+test "operator indices reset for each content stream fragment" {
+    let parser = content_parser_new(content_limits_default(), 1000, 1000)
+    let first = parse_fragment(mut parser, std.bytes.of_str("BT ET"))?
+    let second = parse_fragment(mut parser, std.bytes.of_str("q Q"))?
+    assert first.len() == 2
+    assert first[0].index == 0
+    assert first[1].index == 1
+    assert second.len() == 2
+    assert second[0].index == 0
+    assert second[1].index == 1
+}

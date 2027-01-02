@@ -1,0 +1,374 @@
+/// Canonical object-level oracle dump: serializes every materialized object,
+/// the trailer, and max_id byte-for-byte identically to the Rust harness
+/// (`pdfbench flow-obj-dump`).
+namespace pdfdelta
+
+const HEX_DIGITS: [u8; 16] = [48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 97, 98, 99, 100, 101, 102]
+
+pub const OBJECTS_HEADER: str = "#pdfdelta-objects-v1"
+
+fn push_hex(mut out: str, bytes: [u8]) {
+    for b in bytes {
+        std.text.push_byte(mut out, HEX_DIGITS[(b / 16).to_u64()] & 127u8)
+        std.text.push_byte(mut out, HEX_DIGITS[(b % 16).to_u64()] & 127u8)
+    }
+}
+
+
+
+fn push_hex_raw(mut out: str, code: RawGlyphCode) {
+    for i in 0..code.len.to_u64() {
+        let b = code.bytes[i]
+        std.text.push_byte(mut out, HEX_DIGITS[(b / 16).to_u64()] & 127u8)
+        std.text.push_byte(mut out, HEX_DIGITS[(b % 16).to_u64()] & 127u8)
+    }
+}
+
+fn push_hex_str(mut out: str, text: str) {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        std.text.push_byte(mut out, HEX_DIGITS[(b / 16).to_u64()] & 127u8)
+        std.text.push_byte(mut out, HEX_DIGITS[(b % 16).to_u64()] & 127u8)
+    }
+}
+
+fn push_hex_u64(mut out: str, v: u64, width: u64) {
+    let i: u64 = 0
+    while i < width {
+        let shift = (width - 1 - i) * 4
+        std.text.push_byte(mut out, HEX_DIGITS[(v >> shift.to_u32()) & 15] & 127u8)
+        i += 1
+    }
+}
+
+fn sha256_hex(bytes: [u8]) -> str {
+    let h = std.crypto.Sha256.new()
+    std.crypto.Sha256.update(mut h, bytes)
+    let digest = std.crypto.Sha256.finish(mut h)
+    let out = ""
+    push_hex(mut out, digest)
+    out
+}
+
+/// Canonical serialization shared byte-for-byte with the Rust oracle.
+fn serialize(obj: PdfObj, depth: u64) -> str {
+    if depth > 16 {
+        return "deep"
+    }
+    match obj {
+        PdfObj.Null => "null",
+        PdfObj.Boolean(v) => if v { "true" } else { "false" },
+        PdfObj.Integer(v) => "i${v}",
+        PdfObj.Real(v) => {
+            let out = "f"
+            push_hex_u64(mut out, std.f64.to_bits(v), 16)
+            out
+        },
+        PdfObj.Name(bytes) => {
+            let out = "n"
+            push_hex(mut out, bytes)
+            out
+        },
+        PdfObj.String(bytes) => {
+            let out = "s"
+            push_hex(mut out, bytes)
+            out
+        },
+        PdfObj.Reference(num, gen) => "r${num}g${gen}",
+        PdfObj.Array(items) => {
+            let out = "["
+            for i in 0..items.len() {
+                if i > 0 {
+                    out.push(",")
+                }
+                out.push(serialize(items[i].clone(), depth + 1))
+            }
+            out.push("]")
+            out
+        },
+        PdfObj.Dictionary(dict) => serialize_dict(dict, depth),
+        PdfObj.Stream(stream_box) => {
+            let stream = stream_box.view()
+            let out = "t"
+            out.push(serialize_dict(stream.dict, depth + 1))
+            out.push("raw${stream.content.len()}:")
+            out.push(sha256_hex(stream.content))
+            let decoded: std.Option<Vec<u8>> = try {
+                .Some(decode_validated_stream_bytes(stream.dict, stream.content, MAX_DECODED_STREAM_BYTES)?)
+            } catch {
+                _ => .None,
+            }
+            match decoded {
+                .Some(d) => {
+                    out.push("dec${d.len()}:")
+                    out.push(sha256_hex(d))
+                },
+                .None => out.push("decERR"),
+            }
+            out
+        },
+    }
+}
+
+fn serialize_dict(dict: PdfDictPairs, depth: u64) -> str {
+    let out = "{"
+    for i in 0..dict.pairs.len() {
+        if i > 0 {
+            out.push(",")
+        }
+        push_hex(mut out, dict.pairs[i].0)
+        out.push("=")
+        out.push(serialize(dict.pairs[i].1.clone(), depth + 1))
+    }
+    out.push("}")
+    out
+}
+
+/// Writes the canonical object dump of one loaded document.
+pub fn dump_objects(doc: LoadedPdf) -> str {
+    let out = "${OBJECTS_HEADER}\n"
+    out.push("max_id\t${doc.max_id}\n")
+    out.push("trailer\t")
+    out.push(serialize_dict(doc.trailer, 0))
+    out.push("\n")
+    let keys = std.Map.keys(doc.objects)
+    std.slice.sort_u64(mut keys)
+    for key in keys {
+        let obj = doc.objects.get_view(key) ?? continue
+        let num = key / 65536
+        let gen = key % 65536
+        out.push("obj\t${num}\t${gen}\t")
+        out.push(serialize(obj, 0))
+        out.push("\n")
+    }
+    out
+}
+
+/// First line of a glyph dump; mirrors the Rust oracle `GLYPHS_HEADER`.
+const GLYPHS_HEADER: str = "#pdfdelta-glyphs-v1"
+
+/// Canonical glyph/vector-line inventory of one extracted document,
+/// byte-identical to the Rust `pdfbench flow-glyph-dump` oracle.
+pub fn dump_glyphs(document: GlyphDocument) -> str {
+    let out = std.text.with_capacity(document.items.len() * 112 + document.vector_lines.len() * 120 + 32)
+    std.text.push(mut out, GLYPHS_HEADER)
+    std.text.push(mut out, "\n")
+    for glyph in document.items {
+        std.text.push(mut out, glyph_dump_line(glyph))
+    }
+    for line in document.vector_lines {
+        std.text.push(mut out, vector_line_dump_line(line))
+    }
+    out
+}
+
+
+
+
+fn glyph_dump_line(glyph: Glyph) -> str {
+    let line = std.text.with_capacity(192)
+    std.text.push(mut line, "glyph\t")
+    std.text.push_u64(mut line, glyph.id)
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, glyph.page.to_u64())
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, glyph.font_id.to_u64())
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.font_size)
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, render_mode_ord(glyph.render_mode).to_u64())
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, crop_status_ord(glyph.crop_status).to_u64())
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, path_clip_status_ord(glyph.path_clip_status).to_u64())
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.bbox.min.x)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.bbox.min.y)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.bbox.max.x)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.bbox.max.y)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.baseline.x)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.baseline.y)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.direction.x)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, glyph.direction.y)
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, glyph.render_order.to_u64())
+    std.text.push(mut line, "\t")
+    push_hex_raw(mut line, glyph.raw_code)
+    std.text.push(mut line, "\t")
+    match glyph.text {
+        DecodedText.Mapped(text) => {
+            std.text.push(mut line, "M")
+            push_hex_str(mut line, text)
+        },
+        DecodedText.Unmapped(unmapped) => {
+            let value = unmapped.view()
+            std.text.push(mut line, "U")
+            push_hex(mut line, value.font_hash)
+            std.text.push(mut line, "-")
+            std.text.push_u64(mut line, value.glyph_id.to_u64())
+        },
+    }
+    std.text.push(mut line, "\n")
+    line
+}
+
+fn vector_line_dump_line(vector_line: VectorLine) -> str {
+    let line = std.text.with_capacity(128)
+    std.text.push(mut line, "vline\t")
+    std.text.push_u64(mut line, vector_line.page.to_u64())
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, vector_line.from.x)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, vector_line.from.y)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, vector_line.to.x)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, vector_line.to.y)
+    std.text.push(mut line, "\t")
+    push_f64_display(mut line, vector_line.width)
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, vector_line.render_order.to_u64())
+    std.text.push(mut line, "\n")
+    line
+}
+
+fn token_dump_line(token: pdfdelta.Token) -> str {
+    let line = std.text.with_capacity(token.text.len() + 80)
+    std.text.push(mut line, token.text)
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, token.page.to_u64())
+    std.text.push(mut line, "\t")
+    std.text.push_u64(mut line, token.block)
+    std.text.push(mut line, "\t")
+    std.text.push(mut line, if token.line_break_after { "1" } else { "0" })
+    std.text.push(mut line, "\t")
+    std.text.push(mut line, if token.page_break_after { "1" } else { "0" })
+    match pdfdelta.token_bounds(token) {
+        .Some(bounds) => {
+            std.text.push(mut line, "\t")
+            push_f64_display(mut line, bounds.x0)
+            std.text.push(mut line, "\t")
+            push_f64_display(mut line, bounds.y0)
+            std.text.push(mut line, "\t")
+            push_f64_display(mut line, bounds.x1)
+            std.text.push(mut line, "\t")
+            push_f64_display(mut line, bounds.y1)
+        },
+        .None => std.text.push(mut line, "\t\t\t\t"),
+    }
+    std.text.push(mut line, "\n")
+    line
+}
+
+fn stdout_write_str(mut writer: std.io.StdoutWriter, text: str) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    writer.write_str(text)?
+    true
+}
+
+fn stdout_finish(move writer: std.io.StdoutWriter) -> bool needs { std.sys.Stdio } fails { std.sys.IoError } {
+    writer.finish()?
+    true
+}
+
+pub fn write_glyphs_stdout(document: GlyphDocument, mut writer: std.io.StdoutWriter) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !stdout_write_str(mut writer, GLYPHS_HEADER)? || !stdout_write_str(mut writer, "\n")? {
+        return
+    }
+    let chunk_len: u64 = 1024
+    let start: u64 = 0
+    while start < document.items.len() {
+        let end = std.num.min(start + chunk_len, document.items.len())
+        let indices: Vec<u64> = []
+        for i in start..end {
+            indices.push(i)
+        }
+        let rows = std.tasks.par_map(indices.view_of()) { i: u64 => glyph_dump_line(document.items[i]) }
+        for row in rows {
+            if !stdout_write_str(mut writer, row)? {
+                return
+            }
+        }
+        start = end
+    }
+    for vector_line in document.vector_lines {
+        if !stdout_write_str(mut writer, vector_line_dump_line(vector_line))? {
+            return
+        }
+    }
+
+}
+
+/// First line of a token dump; mirrors the Rust oracle `TOKENS_HEADER`.
+const TOKENS_HEADER: str = "#pdfdelta-tokens-v1"
+
+/// Canonical token stream of one extracted document, byte-identical to the
+/// Rust `pdfbench flow-tsv-dump` oracle.
+priv fn dump_tokens(stream: TokenStream) -> str {
+    let text_bytes: u64 = 0
+    for token in stream.tokens {
+        text_bytes += token.text.len()
+    }
+    let out = std.text.with_capacity(text_bytes + stream.tokens.len() * 72 + 32)
+    std.text.push(mut out, TOKENS_HEADER)
+    std.text.push(mut out, "\n")
+    for token in stream.tokens {
+        std.text.push(mut out, token_dump_line(token))
+    }
+    out
+}
+
+pub fn write_tokens_stdout(stream: TokenStream, mut writer: std.io.StdoutWriter) needs { std.sys.Stdio, std.tasks.Tasks } fails { std.sys.IoError } {
+    if !stdout_write_str(mut writer, TOKENS_HEADER)? || !stdout_write_str(mut writer, "\n")? {
+        return
+    }
+    let chunk_len: u64 = 2048
+    let start: u64 = 0
+    while start < stream.tokens.len() {
+        let end = std.num.min(start + chunk_len, stream.tokens.len())
+        let indices: Vec<u64> = []
+        for i in start..end {
+            indices.push(i)
+        }
+        let rows = std.tasks.par_map(indices.view_of()) { i: u64 => token_dump_line(stream.tokens[i]) }
+        for row in rows {
+            if !stdout_write_str(mut writer, row)? {
+                return
+            }
+        }
+        start = end
+    }
+
+}
+
+test "dump object serialization is canonical and depth capped" {
+    let obj = PdfObj.Array([PdfObj.Integer(1), PdfObj.Boolean(true), PdfObj.Null])
+    assert serialize(obj, 0) == "[i1,true,null]"
+    let nested = PdfObj.Array([PdfObj.Array([PdfObj.Integer(2)])])
+    assert serialize(nested, 16) == "[deep]"
+}
+
+test "dump tokens golden output" {
+    let token = Token {
+        text: "abc",
+        page: 2,
+        evidence: .None,
+        block: 7,
+        uncertain: false,
+        line_break_after: true,
+        page_break_after: false,
+    }
+    let stream = TokenStream {
+        tokens: [token],
+        source_glyphs: [[1, 2]],
+        furniture: [],
+        conservation: Conservation { used: 2, visible: 2 },
+    }
+    assert dump_tokens(stream) == "#pdfdelta-tokens-v1\nabc\t2\t7\t1\t0\t\t\t\t\n"
+}

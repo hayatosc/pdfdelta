@@ -1,5 +1,7 @@
 [tools]
 arbitre = "3.2.0"
+blood = "0.0.30"
+clang = "23.1.7"
 hk = "2.19.0"
 jq = "1.8.2"
 rust = "1.98.0"
@@ -14,7 +16,31 @@ run = [
   "cargo test --workspace --locked --all-features --lib",
   "RUSTDOCFLAGS=\"-D warnings\" cargo doc --workspace --no-deps --all-features --document-private-items --locked",
   "cargo run -p pdfdelta-bench --locked -- verify",
+  "cargo build -p pdfdelta-bench --locked",
+  "cargo build -p pdfdelta-cli --locked",
+  "cd blood && blood check",
+  "cd blood && blood test",
+  "cd blood && blood build",
+  "blood/check-oracle.sh",
+  "python3 blood/check-mutation.py",
+  "python3 blood/check-flow-report.py",
 ]
+
+[tasks.test-blood-mutation]
+description = "Run the Rust/Blood differential mutation oracle"
+run = "python3 blood/check-mutation.py"
+
+[tasks.test-blood-flow-report]
+description = "Run the Rust/Blood flow report parity oracle"
+run = "python3 blood/check-flow-report.py"
+
+[tasks.test-blood-realworld]
+description = "Run the Rust/Blood real-world corpus parity oracle"
+run = "python3 blood/check-realworld.py"
+
+[tasks.test-blood-source-mutation]
+description = "Run targeted Blood source mutation testing"
+run = "python3 blood/check-source-mutation.py"
 
 [tasks.fmt]
 description = "Check Rust formatting"

@@ -1,0 +1,713 @@
+//! ParsedPdf facade over the Blood object/xref loader, mirroring
+//! `crates/pdfdelta-core/src/pdf/backend/lopdf.rs`. Rust `Error::Backend`
+//! outcomes map to `PdfError.UnresolvedContent`; the lopdf load itself is
+//! replicated by pdfload.blood (`load_document`).
+namespace pdfdelta
+
+@derive(Copy)
+pub struct PdfVersionInfo {
+    pub major: u8,
+    pub minor: u8,
+}
+
+/// kind: true = Unresolved, false = Unsupported.
+/// page_tree_gap: Some(retained_before) for PageTreeGap locations.
+pub struct PdfIssue {
+    pub unresolved: bool,
+    pub page_tree_gap: Option<u64>,
+    pub description: str,
+}
+
+pub struct ParsedPdfDoc {
+    pub objects: std.Map<u64, PdfObj>,
+    pub trailer: PdfDictPairs,
+    pub version: PdfVersionInfo,
+    pub pages: Vec<ObjectRef>,
+    pub page_parents: std.Map<u64, i64>,
+    pub issues: Vec<PdfIssue>,
+    pub limits: ParseLimits,
+    pub resource_cache: std.Map<u64, PdfObj>,
+}
+
+fn bk_obj_key(num: u32, gen: u16) -> u64 {
+    num.to_u64() * 65536 + gen.to_u64()
+}
+
+fn bk_key_num(key: u64) -> u32 {
+    (key / 65536).to_u32()
+}
+
+fn bk_key_gen(key: u64) -> u16 {
+    (key % 65536).to_u16()
+}
+
+fn issue_new(unresolved: bool, page_tree_gap: Option<u64>, move description: str) -> PdfIssue fails { PdfError } {
+    if description.len() == 0 {
+        fail PdfError.InvalidConfiguration
+    }
+    PdfIssue { unresolved: unresolved, page_tree_gap: page_tree_gap, description: description }
+}
+
+/// `required_reference` on a PdfDictPairs trailer/dictionary.
+fn required_reference(d: PdfDictPairs, key: [u8]) -> (u32, u16) fails { PdfError } {
+    match dict_get(d, key) {
+        .Some(PdfObj.Reference(num, gen)) => (num, gen),
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn optional_reference(d: PdfDictPairs, key: [u8]) -> Option<(u32, u16)> fails { PdfError } {
+    match dict_get(d, key) {
+        .None => .None,
+        .Some(PdfObj.Reference(num, gen)) => .Some((num, gen)),
+        .Some(_) => fail PdfError.UnresolvedContent,
+    }
+}
+
+/// Resolves a reference chain over the object store (lopdf objects map),
+/// mirroring `resolve_document_object`/`resolve_object_with_id`.
+fn resolve_chain(store: std.Map<u64, PdfObj>, start: u32, start_gen: u16, max_depth: u64) -> (u32, u16, PdfObj) fails { PdfError } {
+    let cur_num = start
+    let cur_gen = start_gen
+    let seen: Vec<u64> = []
+    let i: u64 = 0
+    while i <= max_depth {
+        let key = bk_obj_key(cur_num, cur_gen)
+        if seen.contains(key) {
+            fail PdfError.ResolveObjectReferenceCycle { object_number: cur_num, generation: cur_gen }
+        }
+        seen.push(key)
+        let obj = store.get(key) ?? fail PdfError.ResolveObjectNotFound { object_number: cur_num, generation: cur_gen }
+        match obj {
+            PdfObj.Reference(num, gen) => {
+                cur_num = num
+                cur_gen = gen
+                i = i + 1
+            },
+            _ => return (cur_num, cur_gen, obj),
+        }
+    }
+    fail PdfError.LimitReferenceDepth
+}
+
+fn resolve_chain_view(store: std.Map<u64, PdfObj>, start: u32, start_gen: u16, max_depth: u64) -> view PdfObj from { store } fails { PdfError } {
+    let cur_num = start
+    let cur_gen = start_gen
+    let seen: Vec<u64> = []
+    let i: u64 = 0
+    while i <= max_depth {
+        let key = bk_obj_key(cur_num, cur_gen)
+        if seen.contains(key) {
+            fail PdfError.ResolveObjectReferenceCycle { object_number: cur_num, generation: cur_gen }
+        }
+        seen.push(key)
+        let obj = store.get_view(key) ?? fail PdfError.ResolveObjectNotFound { object_number: cur_num, generation: cur_gen }
+        match obj {
+            PdfObj.Reference(num, gen) => {
+                cur_num = num
+                cur_gen = gen
+                i = i + 1
+            },
+            _ => return obj,
+        }
+    }
+    fail PdfError.LimitReferenceDepth
+}
+
+/// `convert_object` at the given depth (lopdf.rs), converting the object graph
+/// into the facade `PdfObject` form. Here the facade form IS `PdfObj`; streams
+/// keep their dictionaries. Depth accounting: arrays and dictionaries charge
+/// one level per nesting step.
+fn convert_object(move obj: PdfObj, depth: u64, max_depth: u64) -> PdfObj fails { PdfError } {
+    match move obj {
+        PdfObj.Array(values) => {
+            let next = child_depth(depth, max_depth)?
+            let out: Vec<PdfObj> = Vec.with_capacity(values.len())
+            for v in move values {
+                out.push(convert_object(move v, next, max_depth)?)
+            }
+            PdfObj.Array(out)
+        },
+        PdfObj.Dictionary(d) => PdfObj.Dictionary(convert_dictionary(d, depth, max_depth)?),
+        PdfObj.Stream(stream_box) => {
+            let stream = Box.into_inner(move stream_box)
+            pdf_stream_obj(convert_dictionary(stream.dict, depth, max_depth)?, stream.content, stream.start)
+        },
+        other => other,
+    }
+}
+
+fn convert_dictionary(move d: PdfDictPairs, depth: u64, max_depth: u64) -> PdfDictPairs fails { PdfError } {
+    let out = PdfDictPairs { pairs: Vec.with_capacity(d.pairs.len()) }
+    for pair in move d.pairs {
+        let (k, v) = move pair
+        let next = child_depth(depth, max_depth)?
+        dict_set(mut out, k, convert_object(move v, next, max_depth)?)
+    }
+    out
+}
+
+fn validate_object_depth(obj: PdfObj, depth: u64, max_depth: u64) fails { PdfError } {
+    match obj {
+        PdfObj.Array(values) => {
+            let next = child_depth(depth, max_depth)?
+            for value in values {
+                validate_object_depth(value, next, max_depth)?
+            }
+        },
+        PdfObj.Dictionary(d) => validate_dictionary_depth(d, depth, max_depth)?,
+        PdfObj.Stream(stream_box) => validate_dictionary_depth(stream_box.view().dict, depth, max_depth)?,
+        _ => {},
+    }
+}
+
+fn validate_dictionary_depth(d: PdfDictPairs, depth: u64, max_depth: u64) fails { PdfError } {
+    for pair in d.pairs {
+        let next = child_depth(depth, max_depth)?
+        validate_object_depth(pair.1, next, max_depth)?
+    }
+}
+
+fn child_depth(depth: u64, max_depth: u64) -> u64 fails { PdfError } {
+    let next = if depth >= 18446744073709551615 { 18446744073709551615 } else { depth + 1 }
+    if next > max_depth {
+        fail PdfError.LimitNestingDepth
+    }
+    next
+}
+
+/// `resolve`: full chain resolution + object conversion at depth 0.
+pub fn backend_resolve(pdf: ParsedPdfDoc, reference: ObjectRef) -> PdfObj fails { PdfError } {
+    let (_, _, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
+    validate_object_depth(obj, 0, pdf.limits.max_recursion_depth)?
+    obj
+}
+
+/// `terminal_reference`: final object id of the chain.
+pub fn backend_terminal_reference(pdf: ParsedPdfDoc, reference: ObjectRef) -> ObjectRef fails { PdfError } {
+    let (num, gen, _) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
+    ObjectRef { object_number: num, generation: gen }
+}
+
+/// `resolve_with_terminal`.
+pub fn backend_resolve_with_terminal(pdf: ParsedPdfDoc, reference: ObjectRef) -> (ObjectRef, PdfObj) fails { PdfError } {
+    let (num, gen, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
+    validate_object_depth(obj, 0, pdf.limits.max_recursion_depth)?
+    (ObjectRef { object_number: num, generation: gen }, obj)
+}
+
+/// `raw_stream`.
+pub fn backend_raw_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPairs, Vec<u8>) fails { PdfError } {
+    let (_, _, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
+    match obj {
+        PdfObj.Stream(stream_box) => {
+            let stream = Box.into_inner(move stream_box)
+            validate_dictionary_depth(stream.dict, 0, pdf.limits.max_recursion_depth)?
+            (stream.dict, stream.content)
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+/// `decoded_stream`: strict flate validation then decode with limit.
+pub fn backend_decoded_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPairs, Vec<u8>) fails { PdfError } {
+    let obj = resolve_chain_view(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
+    match obj {
+        PdfObj.Stream(stream_box) => {
+            let stream = stream_box.view()
+            let bytes = decode_validated_stream_bytes(stream.dict, stream.content, pdf.limits.max_decoded_stream_bytes) catch {
+                PdfError.FlateStageEmpty { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 0 },
+                PdfError.FlateStageBadHeader { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 1 },
+                PdfError.FlateStageTruncated { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 2 },
+                PdfError.FlateStageMalformed { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 3 },
+                e => fail e,
+            }
+            validate_dictionary_depth(stream.dict, 0, pdf.limits.max_recursion_depth)?
+            (stream.dict.clone(), bytes)
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+fn parse_version_component(bytes: [u8]) -> u8 fails { PdfError } {
+    if bytes.len() == 0 {
+        fail PdfError.UnresolvedContent
+    }
+    let v: u64 = 0
+    for b in bytes {
+        if b < 48 || b > 57 {
+            fail PdfError.UnresolvedContent
+        }
+        v = v * 10 + (b - 48).to_u64()
+        if v > 255 {
+            fail PdfError.UnresolvedContent
+        }
+    }
+    v.to_u8()
+}
+
+/// `parse_version` over "%PDF-M.m" digits already split at the dot.
+fn parse_version_text(major_bytes: [u8], minor_bytes: [u8]) -> PdfVersionInfo fails { PdfError } {
+    PdfVersionInfo { major: parse_version_component(major_bytes)?, minor: parse_version_component(minor_bytes)? }
+}
+
+fn version_cmp_gt(a: PdfVersionInfo, b: PdfVersionInfo) -> bool {
+    (a.major.to_u64() * 256 + a.minor.to_u64()) > (b.major.to_u64() * 256 + b.minor.to_u64())
+}
+
+
+fn pdf_object_type_name(object: PdfObj) -> str {
+    match object {
+        PdfObj.Null => "Null",
+        PdfObj.Boolean(_) => "Boolean",
+        PdfObj.Integer(_) => "Integer",
+        PdfObj.Real(_) => "Real",
+        PdfObj.Name(_) => "Name",
+        PdfObj.String(_) => "String",
+        PdfObj.Array(_) => "Array",
+        PdfObj.Dictionary(_) => "Dictionary",
+        PdfObj.Stream(_) => "Stream",
+        PdfObj.Reference(_, _) => "Reference",
+    }
+}
+
+fn resolve_catalog_dictionary(pdf: ParsedPdfDoc) -> PdfDictPairs fails { PdfError } {
+    let (root_num, root_gen) = required_reference(pdf.trailer, [82, 111, 111, 116])?
+    let result = try { resolve_chain(pdf.objects, root_num, root_gen, pdf.limits.max_recursion_depth)? }
+    match result {
+        .Err(PdfError.ResolveObjectNotFound { object_number, generation }) => fail PdfError.BackendContextObjectNotFound { context: 0, object_number: object_number, generation: generation },
+        .Err(e) => fail e,
+        .Ok((_, _, obj)) => {
+            let found = pdf_object_type_name(obj)
+            match move obj {
+                PdfObj.Dictionary(d) => d,
+                _ => fail pdf_error_message(2, "reading catalog: object has wrong type; expected type Dictionary but found type ${found}"),
+            }
+        },
+    }
+}
+
+/// `effective_version`: catalog /Version overrides the header when newer.
+fn effective_version(pdf: ParsedPdfDoc, header: PdfVersionInfo) -> PdfVersionInfo fails { PdfError } {
+    let catalog = resolve_catalog_dictionary(pdf)?
+    match PdfObj.Dictionary(catalog) {
+        PdfObj.Dictionary(catalog) => {
+            match dict_get(catalog, [86, 101, 114, 115, 105, 111, 110]) {
+                .None => header,
+                .Some(v) => {
+                    match v {
+                        PdfObj.Name(name) => {
+                            let idx: Option<u64> = .None
+                            for i in 0..name.len() {
+                                if name[i] == 46 {
+                                    idx = .Some(i)
+                                }
+                            }
+                            match idx {
+                                .None => fail PdfError.UnresolvedContent,
+                                .Some(i) => {
+                                    let catalog_version = parse_version_text(name[0..i], name[i + 1..name.len()])?
+                                    if version_cmp_gt(catalog_version, header) {
+                                        catalog_version
+                                    } else {
+                                        header
+                                    }
+                                },
+                            }
+                        },
+                        _ => fail PdfError.UnresolvedContent,
+                    }
+                },
+            }
+        },
+        _ => fail PdfError.UnresolvedContent,
+    }
+}
+
+@derive(Copy)
+struct PendingEntry {
+    reference: u64,
+    expected_parent: i64,
+    depth: u64,
+    malformed: bool,
+    malformed_parent: u64,
+}
+
+/// `collect_pages`: iterative depth-first page-tree walk in reverse-kid push
+/// order so pages come out in document order.
+fn collect_pages(pdf: ParsedPdfDoc) -> (Vec<ObjectRef>, std.Map<u64, i64>, Vec<PdfIssue>) fails { PdfError } {
+    let catalog = resolve_catalog_dictionary(pdf)?
+    if dict_get(catalog, [80, 97, 103, 101, 115]).is_none() {
+        fail pdf_error_message(2, "reading catalog Pages: missing required dictionary key \"Pages\"")
+    }
+    let (pages_root_num, pages_root_gen) = required_reference(catalog, [80, 97, 103, 101, 115])?
+    let pages_root_key = bk_obj_key(pages_root_num, pages_root_gen)
+
+    let pending: Vec<PendingEntry> = [PendingEntry { reference: pages_root_key, expected_parent: -1, depth: 0, malformed: false, malformed_parent: 0 }]
+    let seen: Vec<u64> = []
+    let pages: Vec<ObjectRef> = []
+    let parents: std.Map<u64, i64> = std.Map.new()
+    let issues: Vec<PdfIssue> = []
+    let declared_root_count: Option<u64> = .None
+    let max_nodes = std.num.min(pdf.limits.max_objects, saturating_add_u64(pdf.limits.max_pages * pdf.limits.max_recursion_depth, 1))
+    let scheduled_nodes: u64 = 1
+
+    while pending.len() > 0 {
+        let entry = pending.pop() ?? fail PdfError.Syntax
+        if entry.malformed {
+            issues.push(issue_new(true, .Some(pages.len()), "walking page tree: skipping non-reference child of object ${bk_key_num(entry.malformed_parent)} ${bk_key_gen(entry.malformed_parent)}")?)
+            continue
+        }
+        let reference = entry.reference
+        if entry.depth > pdf.limits.max_recursion_depth {
+            fail PdfError.LimitPageTreeDepth
+        }
+        if seen.contains(reference) {
+            issues.push(issue_new(true, .Some(pages.len()), "walking page tree: repeated object ${bk_key_num(reference)} ${bk_key_gen(reference)}")?)
+            continue
+        }
+        seen.push(reference)
+        let resolution_reported = false
+        let resolved: Option<PdfObj> = try {
+            let (_, _, obj) = resolve_chain(pdf.objects, bk_key_num(reference), bk_key_gen(reference), pdf.limits.max_recursion_depth)?
+            .Some(obj)
+        } catch {
+            PdfError.ResolveObjectNotFound { object_number, generation } => {
+                issues.push(issue_new(true, .Some(pages.len()), "walking page tree: skipping object ${bk_key_num(reference)} ${bk_key_gen(reference)}: branch could not be resolved (backend error: walking page tree: object ${object_number} ${generation} not found)")?)
+                resolution_reported = true
+                .None
+            },
+            PdfError.ResolveObjectReferenceCycle { object_number, generation } => {
+                issues.push(issue_new(true, .Some(pages.len()), "walking page tree: skipping object ${bk_key_num(reference)} ${bk_key_gen(reference)}: branch could not be resolved (backend error: walking page tree: reference cycle at object ${object_number} ${generation})")?)
+                resolution_reported = true
+                .None
+            },
+            PdfError.ReferenceCycle { .. } => .None,
+            PdfError.ObjectNotFound { .. } => .None,
+            e => fail e,
+        }
+        let resolved_obj = match resolved {
+            .None => {
+                if !resolution_reported {
+                    issues.push(issue_new(true, .Some(pages.len()), "walking page tree: branch could not be resolved")?)
+                }
+                continue
+            },
+            .Some(o) => o,
+        }
+        let dictionary = match resolved_obj {
+            PdfObj.Dictionary(d) => d,
+            _ => {
+                issues.push(issue_new(true, .Some(pages.len()), "walking page tree: skipping object ${bk_key_num(reference)} ${bk_key_gen(reference)}: node is not a dictionary")?)
+                continue
+            },
+        }
+        let declared_parent = try {
+            optional_reference(dictionary, [80, 97, 114, 101, 110, 116])?
+        } catch {
+            PdfError.UnresolvedContent { .. } => {
+                issues.push(issue_new(true, .Some(pages.len()), "walking page tree: unreadable Parent")?)
+                let sentinel: Option<(u32, u16)> = .Some((4294967295, 65535))
+                sentinel
+            },
+            e => fail e,
+        }
+        let declared_key: i64 = match declared_parent {
+            .None => -1,
+            .Some((num, gen)) => {
+                if num == 4294967295 && gen == 65535 {
+                    -2
+                } else {
+                    bk_obj_key(num, gen).to_i64()
+                }
+            },
+        }
+        if declared_key != entry.expected_parent {
+            issues.push(issue_new(true, .Some(pages.len()), "walking page tree: object ${bk_key_num(reference)} ${bk_key_gen(reference)} has an inconsistent Parent")?)
+            continue
+        }
+        let _r = parents.insert(reference, entry.expected_parent)
+        let node_type: Option<Vec<u8>> = match dict_get(dictionary, [84, 121, 112, 101]) {
+            .Some(PdfObj.Name(n)) => .Some(n.clone()),
+            _ => .None,
+        }
+        match node_type {
+            .None => {
+                issues.push(issue_new(true, .Some(pages.len()), "walking page tree: skipping object ${bk_key_num(reference)} ${bk_key_gen(reference)}: node has no readable /Type")?)
+            },
+            .Some(n) => {
+                if n == [80, 97, 103, 101] {
+                    if pages.len() == pdf.limits.max_pages {
+                        fail PdfError.LimitPages
+                    }
+                    pages.push(ObjectRef { object_number: bk_key_num(reference), generation: bk_key_gen(reference) })
+                } else if n == [80, 97, 103, 101, 115] {
+                    let declared_count: Option<u64> = match dict_get(dictionary, [67, 111, 117, 110, 116]) {
+                        .Some(PdfObj.Integer(c)) if c >= 0 => {
+                            let cu = c.to_u64()
+                            if cu > pdf.limits.max_pages {
+                                fail PdfError.LimitPages
+                            }
+                            .Some(cu)
+                        },
+                        .Some(PdfObj.Integer(_)) => {
+                            issues.push(issue_new(true, .None, "reading page tree Count: value is negative")?)
+                            .None
+                        },
+                        .Some(_) => {
+                            issues.push(issue_new(true, .None, "reading page tree Count is not an integer")?)
+                            .None
+                        },
+                        .None => {
+                            issues.push(issue_new(true, .None, "backend error: reading page tree Count: missing required dictionary key \"Count\"")?)
+                            .None
+                        },
+                    }
+                    if reference == pages_root_key {
+                        declared_root_count = declared_count
+                    }
+                    let kids = match dict_get(dictionary, [75, 105, 100, 115]) {
+                        .Some(PdfObj.Array(k)) => k,
+                        _ => {
+                            issues.push(issue_new(true, .Some(pages.len()), "reading page tree Kids")?)
+                            continue
+                        },
+                    }
+                    if kids.len() > max_nodes - std.num.min(scheduled_nodes, max_nodes) {
+                        fail PdfError.LimitPageTreeNodes
+                    }
+                    let child_depth = saturating_add_u64(entry.depth, 1)
+                    if kids.len() > 0 && child_depth > pdf.limits.max_recursion_depth {
+                        fail PdfError.LimitPageTreeDepth
+                    }
+                    scheduled_nodes = scheduled_nodes + kids.len()
+                    let ki = kids.len()
+                    while ki > 0 {
+                        ki = ki - 1
+                        match kids[ki] {
+                            PdfObj.Reference(num, gen) => {
+                                pending.push(PendingEntry { reference: bk_obj_key(num, gen), expected_parent: reference.to_i64(), depth: child_depth, malformed: false, malformed_parent: 0 })
+                            },
+                            _ => {
+                                pending.push(PendingEntry { reference: 0, expected_parent: 0, depth: child_depth, malformed: true, malformed_parent: reference })
+                            },
+                        }
+                    }
+                } else {
+                    let node_type_name = std.text.from_utf8_lossy(n)
+                    issues.push(issue_new(true, .Some(pages.len()), "walking page tree: skipping object ${bk_key_num(reference)} ${bk_key_gen(reference)} with unexpected node type /${node_type_name}")?)
+                }
+            },
+        }
+    }
+
+    let has_skipped_branch_gaps = false
+    for issue in issues {
+        if issue.page_tree_gap.is_some() {
+            has_skipped_branch_gaps = true
+        }
+    }
+    match declared_root_count {
+        .Some(declared) => {
+            if declared < pages.len() || (declared > pages.len() && !has_skipped_branch_gaps) {
+                issues.push(issue_new(true, .None, "walking page tree: root count mismatch")?)
+            }
+        },
+        .None => {},
+    }
+    (pages, parents, issues)
+}
+
+fn saturating_add_u64(a: u64, b: u64) -> u64 {
+    if a >= 18446744073709551615 - std.num.min(b, 18446744073709551615) {
+        return 18446744073709551615
+    }
+    a + b
+}
+
+/// `page_snapshot_with_inheritance`.
+pub fn backend_page_snapshot(mut pdf: ParsedPdfDoc, page: ObjectRef) -> (PdfDictPairs, Option<PdfObj>) fails { PdfError } {
+    let page_key = bk_obj_key(page.object_number, page.generation)
+    let in_tree = false
+    for p in pdf.pages {
+        if p.object_number == page.object_number && p.generation == page.generation {
+            in_tree = true
+        }
+    }
+    if !in_tree {
+        fail PdfError.ObjectNotFound
+    }
+    let (_, _, page_obj) = resolve_chain(pdf.objects, page.object_number, page.generation, pdf.limits.max_recursion_depth)?
+    let page_dictionary = match page_obj {
+        PdfObj.Dictionary(d) => d,
+        _ => fail PdfError.UnresolvedContent,
+    }
+    let converted = dict_new()
+    for pair in page_dictionary.pairs {
+        if pair.0 != [82, 101, 115, 111, 117, 114, 99, 101, 115] {
+            validate_object_depth(pair.1, 1, pdf.limits.max_recursion_depth)?
+            dict_set(mut converted, pair.0.clone(), pair.1.clone())
+        }
+    }
+    let resources: Option<PdfObj> = .None
+    match dict_get(page_dictionary, [82, 101, 115, 111, 117, 114, 99, 101, 115]) {
+        .Some(resource) => {
+            resources = .Some(cached_resource(mut pdf, page_key, resource)?)
+        },
+        .None => {},
+    }
+    let parent: i64 = pdf.page_parents.get(page_key) ?? fail PdfError.ObjectNotFound
+
+    let i: u64 = 0
+    while i < pdf.limits.max_recursion_depth {
+        if parent < 0 {
+            return (converted, resources)
+        }
+        let parent_key = parent.to_u64()
+        let (_, _, parent_obj) = resolve_chain(pdf.objects, bk_key_num(parent_key), bk_key_gen(parent_key), pdf.limits.max_recursion_depth)?
+        let parent_dictionary = match parent_obj {
+            PdfObj.Dictionary(d) => d,
+            _ => fail PdfError.UnresolvedContent,
+        }
+        if resources.is_none() {
+            match dict_get(parent_dictionary, [82, 101, 115, 111, 117, 114, 99, 101, 115]) {
+                .Some(resource) => {
+                    resources = .Some(cached_resource(mut pdf, parent_key, resource)?)
+                },
+                .None => {},
+            }
+        }
+        let inheritable: Vec<Vec<u8>> = [[77u8, 101, 100, 105, 97, 66, 111, 120], [67u8, 114, 111, 112, 66, 111, 120], [82u8, 111, 116, 97, 116, 101]]
+        for key in inheritable {
+            if !dict_has_key(converted, key) {
+                match dict_get(parent_dictionary, key) {
+                    .Some(value) => {
+                        validate_object_depth(value, 1, pdf.limits.max_recursion_depth)?
+                        dict_set(mut converted, std.slice.to_vec(key), value.clone())
+                    },
+                    .None => {},
+                }
+            }
+        }
+        parent = pdf.page_parents.get(parent_key) ?? fail PdfError.ObjectNotFound
+        i = i + 1
+    }
+    fail PdfError.LimitNestingDepth
+}
+
+fn cached_resource(mut pdf: ParsedPdfDoc, owner: u64, move resource: PdfObj) -> PdfObj fails { PdfError } {
+    let cached_hit: PdfObj = try {
+        pdf.resource_cache.get(owner)?
+    } catch {
+        std.NotFound { .. } => {
+            validate_object_depth(resource, 1, pdf.limits.max_recursion_depth)?
+            let _r = pdf.resource_cache.insert(owner, resource.clone())
+            return resource
+        },
+    }
+    cached_hit
+}
+
+fn strict_header_version(raw: [u8]) -> PdfVersionInfo fails { PdfError } {
+    let dot: Option<u64> = .None
+    for i in 0..raw.len() {
+        if raw[i] == 46 {
+            dot = .Some(i)
+            break
+        }
+    }
+    let i = dot ?? fail PdfError.UnresolvedContent
+    parse_version_text(raw[0..i], raw[i + 1..raw.len()])?
+}
+
+pub fn backend_load(data: [u8], move limits: ParseLimits) -> ParsedPdfDoc fails { PdfError } {
+    backend_load_with_password(data, move limits, .None)?
+}
+
+pub fn backend_load_with_password(data: [u8], move limits: ParseLimits, password: Option<str>) -> ParsedPdfDoc fails { PdfError } {
+    let doc = load_document_with_limits_password(data, limits, password)?
+    backend_build(move doc, move limits)?
+}
+
+/// Full backend construction: version + page tree for an already loaded document.
+pub fn backend_build(move doc: LoadedPdf, move limits: ParseLimits) -> ParsedPdfDoc fails { PdfError } {
+    if limits.max_input_bytes == 0 || limits.max_objects == 0 || limits.max_recursion_depth == 0 || limits.max_decoded_stream_bytes == 0 || limits.max_total_object_stream_bytes == 0 || limits.max_pages == 0 {
+        fail PdfError.InvalidConfiguration
+    }
+    // pdfdelta ObjectBudget: strict object-stream validation and object
+    // count accounting, mirroring lopdf's load-filter ordering (budget
+    // errors surface before the reference-table count check).
+    {
+        strict_validate_loaded(doc, limits)?
+    }
+    if xref_len(doc.xref) > limits.max_objects {
+        fail PdfError.LimitObjects
+    }
+    if doc.objects.len() > limits.max_objects {
+        fail PdfError.LimitObjects
+    }
+    match dict_get(doc.trailer, [69, 110, 99, 114, 121, 112, 116]) {
+        .Some(PdfObj.Dictionary(_)) => fail PdfError.UnsupportedEncryption,
+        .Some(PdfObj.Reference(num, gen)) => {
+            if doc.objects.contains(obj_key(num, gen)) {
+                fail PdfError.UnsupportedEncryption
+            }
+        },
+        _ => {},
+    }
+    let header = strict_header_version(doc.version_raw)?
+    let store: std.Map<u64, PdfObj> = doc.objects
+    let trailer = doc.trailer
+    let partial = ParsedPdfDoc {
+        objects: store,
+        trailer: trailer,
+        version: header,
+        pages: [],
+        page_parents: std.Map.new(),
+        issues: [],
+        limits: limits,
+        resource_cache: std.Map.new(),
+    }
+    let version = effective_version(partial, header)?
+    let (pages, parents, issues) = collect_pages(partial)?
+    ParsedPdfDoc {
+        objects: partial.objects,
+        trailer: partial.trailer,
+        version: version,
+        pages: pages,
+        page_parents: parents,
+        issues: issues,
+        limits: partial.limits,
+        resource_cache: partial.resource_cache,
+    }
+}
+
+test "convert_object depth accounting" {
+    let arr = PdfObj.Array([PdfObj.Array([PdfObj.Integer(1)])])
+    let out = convert_object(arr, 0, 3) ?? PdfObj.Null
+    match out {
+        PdfObj.Array(_) => {},
+        _ => fail PdfError.Syntax,
+    }
+    let deep = PdfObj.Array([PdfObj.Array([PdfObj.Array([PdfObj.Array([PdfObj.Integer(1)])])])])
+    let failed = try {
+        let _o = convert_object(deep, 0, 3)?
+        false
+    } catch {
+        PdfError.LimitNestingDepth { .. } => true,
+        e => fail e,
+    }
+    std.test.assert_msg(failed, "deep nesting rejected")
+}
+
+test "strict header version requires dotted digits" {
+    let valid = strict_header_version([49, 46, 55]) ?? PdfVersionInfo { major: 0, minor: 0 }
+    assert valid.major == 1 && valid.minor == 7
+    assert try {
+        let _ = strict_header_version([49])?
+        false
+    } catch {
+        PdfError.UnresolvedContent { .. } => true,
+        e => fail e,
+    }
+}

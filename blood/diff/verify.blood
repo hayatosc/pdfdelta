@@ -1,0 +1,349 @@
+/// Independent replay verification of token-stream edit scripts, ported from
+/// `crates/pdfdelta-diff/src/verify.rs`.
+///
+/// Verification only needs token texts and the script. It proves, in one
+/// linear pass plus one linear scan per side, that replaying the script on
+/// the old sequence produces exactly the new sequence.
+namespace pdfdelta
+
+/// Why a script failed replay. Only the kind matters to the diff engine,
+/// which treats any error as a bug in its own pipeline.
+@derive(Copy)
+pub enum VerifyError {
+    /// A change covers indices outside the token sequences.
+    RangeOutOfBounds
+    /// A change starts before the end of the previous old range.
+    OldOutOfOrder
+    /// An old token is covered by more than one change.
+    OldCoveredTwice
+    /// A new token is covered by more than one change.
+    NewCoveredTwice
+    /// The uncovered old and new token counts differ.
+    UncoveredLengthMismatch
+    /// Paired uncovered tokens are not equal.
+    ContentMismatch
+    /// A move's old and new runs are not identical.
+    MoveMismatch
+    /// A reading-order change's old and new runs are not identical.
+    ReadingOrderMismatch
+    /// A layout-only change is not layout-only.
+    LayoutOnlyMismatch
+    /// An in-place change does not stand at the same place among the equal
+    /// tokens of both sides.
+    NewOutOfPlace
+}
+
+fn verify_impl(old: [Token], new: [Token], script: [Change], override_index: u64, replacement: Change, use_override: bool) -> Result<(), VerifyError> {
+    let old_covered: Vec<bool> = Vec.filled(old.len(), false)
+    let new_covered: Vec<bool> = Vec.filled(new.len(), false)
+    let previous_old_end: u64 = 0
+    let in_place: Vec<(Span, Span)> = []
+    for change_index in 0..script.len() {
+        let change = if use_override && change_index == override_index { replacement } else { script[change_index] }
+        let old_range = change.old_range()
+        let new_range = change.new_range()
+        if old_range.start > old_range.end
+            || old_range.end > old.len()
+            || new_range.start > new_range.end
+            || new_range.end > new.len()
+        {
+            return .Err(VerifyError.RangeOutOfBounds)
+        }
+        if !old_range.is_empty() {
+            if old_range.start < previous_old_end {
+                return .Err(VerifyError.OldOutOfOrder)
+            }
+            previous_old_end = old_range.end
+        }
+        mark(mut old_covered, old_range, true)?
+        mark(mut new_covered, new_range, false)?
+        if change.kind() == 2 || change.kind() == 5 {
+            in_place.push((old_range, new_range))
+        }
+        match change {
+            .Move { old: old_side, new: new_side } => {
+                if old_side.len() != new_side.len()
+                    || !texts_equal(
+                        old[old_side.start..old_side.end],
+                        new[new_side.start..new_side.end],
+                    )
+                {
+                    return .Err(VerifyError.MoveMismatch)
+                }
+            }
+            .ReadingOrder { old: old_side, new: new_side } => {
+                if !texts_equal(
+                    old[old_side.start..old_side.end],
+                    new[new_side.start..new_side.end],
+                ) {
+                    return .Err(VerifyError.ReadingOrderMismatch)
+                }
+            }
+            .LayoutOnly { old: old_side, new: new_side } => {
+                if !layout_only_equal(
+                    old[old_side.start..old_side.end],
+                    new[new_side.start..new_side.end],
+                ) {
+                    return .Err(VerifyError.LayoutOnlyMismatch)
+                }
+            }
+            _ => {}
+        }
+    }
+    let old_remaining = uncovered(old_covered)
+    let new_remaining = uncovered(new_covered)
+    if old_remaining.len() != new_remaining.len() {
+        return .Err(VerifyError.UncoveredLengthMismatch)
+    }
+    for i in 0..old_remaining.len() {
+        if old[old_remaining[i]].text != new[new_remaining[i]].text {
+            return .Err(VerifyError.ContentMismatch)
+        }
+    }
+    // In script (old) order, each in-place change must follow the same
+    // number of equal tokens on both sides and must not start on the new
+    // side before the previous one ends.
+    let previous_new_end: u64 = 0
+    for pair in in_place {
+        let old_range = pair.0
+        let new_range = pair.1
+        let equal_before_old = count_below(old_remaining, old_range.start)
+        let equal_before_new = count_below(new_remaining, new_range.start)
+        if equal_before_old != equal_before_new || new_range.start < previous_new_end {
+            return .Err(VerifyError.NewOutOfPlace)
+        }
+        previous_new_end = new_range.end
+    }
+    .Ok(())
+}
+
+/// Replays `script` against both token sequences.
+pub fn verify(old: [Token], new: [Token], script: [Change]) -> Result<(), VerifyError> {
+    verify_impl(old, new, script, 0, Change.Delete { old: Span { start: 0, end: 0 } }, false)
+}
+
+/// Replays `script` as though one entry were replaced, without copying it.
+pub fn verify_replacing_change(old: [Token], new: [Token], script: [Change], change_index: u64, replacement: Change) -> Result<(), VerifyError> {
+    verify_impl(old, new, script, change_index, replacement, true)
+}
+
+fn mark(mut covered: Vec<bool>, range: Span, is_old: bool) -> Result<(), VerifyError> {
+    for i in range.start..range.end {
+        if covered[i] {
+            return .Err(if is_old {
+                VerifyError.OldCoveredTwice
+            } else {
+                VerifyError.NewCoveredTwice
+            })
+        }
+        covered[i] = true
+    }
+    .Ok(())
+}
+
+fn uncovered(covered: [bool]) -> Vec<u64> {
+    let count: u64 = 0
+    for value in covered {
+        if !value {
+            count += 1
+        }
+    }
+    let out: Vec<u64> = Vec.with_capacity(count)
+    for i in 0..covered.len() {
+        if !covered[i] {
+            out.push(i)
+        }
+    }
+    out
+}
+
+fn texts_equal(old: [Token], new: [Token]) -> bool {
+    if old.len() != new.len() {
+        return false
+    }
+    for i in 0..old.len() {
+        if old[i].text != new[i].text {
+            return false
+        }
+    }
+    true
+}
+
+/// Count of sorted indices below `start`; the input is ascending.
+fn count_below(indices: [u64], start: u64) -> u64 {
+    let lo: u64 = 0
+    let hi: u64 = indices.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        if indices[mid] < start {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    lo
+}
+
+test "verify accepts an empty script for equal streams" {
+    let old: Vec<Token> = [tok("a"), tok("b")]
+    let script: Vec<Change> = []
+    assert verify(old, old, script).is_ok()
+}
+
+test "verify accepts a simple replacement" {
+    let old: Vec<Token> = [tok("a"), tok("b")]
+    let new: Vec<Token> = [tok("a"), tok("c")]
+    let script: Vec<Change> = [Change.Replace {
+        old: Span { start: 1, end: 2 },
+        new: Span { start: 1, end: 2 },
+    }]
+    assert verify(old, new, script).is_ok()
+}
+
+test "verify rejects an overlapping coverage" {
+    let old: Vec<Token> = [tok("a"), tok("b")]
+    let new: Vec<Token> = [tok("a"), tok("b")]
+    let script: Vec<Change> = [
+        Change.Delete { old: Span { start: 0, end: 2 } },
+        Change.Delete { old: Span { start: 1, end: 2 } },
+    ]
+    assert verify(old, new, script).is_err()
+}
+
+test "verify rejects a bogus move" {
+    let old: Vec<Token> = [tok("a"), tok("b"), tok("c")]
+    let new: Vec<Token> = [tok("a"), tok("x"), tok("c")]
+    let script: Vec<Change> = [Change.Move {
+        old: Span { start: 0, end: 1 },
+        new: Span { start: 1, end: 2 },
+    }]
+    assert verify(old, new, script).is_err()
+}
+
+priv fn prop_diff_token(id: u64, index: u64) -> Token {
+    let text = match id {
+        0 => "a",
+        1 => "b",
+        2 => "c",
+        _ => "d",
+    }
+    Token {
+        text,
+        page: 0,
+        evidence: .None,
+        block: index / 4,
+        uncertain: false,
+        line_break_after: index % 4 == 3,
+        page_break_after: false,
+    }
+}
+
+priv fn prop_diff_stream(mut t: std.Tape) -> Vec<Token> {
+    let len = t.pick(9)
+    let out: Vec<Token> = []
+    for i in 0..len {
+        out.push(prop_diff_token(t.pick(4), i))
+    }
+    out
+}
+
+test "verify diff replay holds on generated token streams" {
+    provide { std.tasks.Tasks.Deterministic } {
+        verify.property(
+            name: "pdf_diff_generated_replays",
+            seed: 0x6469_6666_0002u64,
+            trials: 96u64,
+            shrink_replays: 96u64,
+        ) { mut t =>
+            let old = prop_diff_stream(mut t)
+            let new = prop_diff_stream(mut t)
+            diff(old, new).is_ok()
+        }
+    }
+}
+
+
+@derive(Eq, Hash, Copy)
+pub enum ScriptMaskAct {
+    ToggleOld { index: u8 },
+    ToggleNew { index: u8 },
+}
+
+@derive(Copy)
+pub struct ScriptMaskModel {}
+
+priv fn script_mask_popcount(x: u64) -> u64 {
+    let n: u64 = 0
+    for i in 0..3 {
+        if x & (1u64 << i.to_u32()) != 0 {
+            n += 1
+        }
+    }
+    n
+}
+
+priv fn script_mask_changes(state: u64) -> Vec<Change> {
+    let changes: Vec<Change> = []
+    let old_mask = state & 7u64
+    let new_mask = (state >> 3) & 7u64
+    for i in 0..3 {
+        if old_mask & (1u64 << i.to_u32()) != 0 {
+            changes.push(Change.Delete { old: Span { start: i, end: i + 1 } })
+        }
+    }
+    for i in 0..3 {
+        if new_mask & (1u64 << i.to_u32()) != 0 {
+            changes.push(Change.Insert { new: Span { start: i, end: i + 1 } })
+        }
+    }
+    changes
+}
+
+priv fn script_mask_tokens() -> Vec<Token> {
+    [tok("x"), tok("x"), tok("x")]
+}
+
+impl verify.Model<u64, ScriptMaskAct> for ScriptMaskModel {
+    fn init(_m: Self, mut out: Vec<u64>) {
+        out.push(0)
+    }
+
+    fn actions(_m: Self, _s: u64, mut out: Vec<ScriptMaskAct>) {
+        for i in 0..3u8 {
+            out.push(ScriptMaskAct.ToggleOld { index: i })
+            out.push(ScriptMaskAct.ToggleNew { index: i })
+        }
+    }
+
+    fn step(_m: Self, s: u64, a: ScriptMaskAct) -> Option<u64> {
+        match a {
+            ScriptMaskAct.ToggleOld { index } => .Some(s ^ (1u64 << index.to_u32())),
+            ScriptMaskAct.ToggleNew { index } => .Some(s ^ (1u64 << (index + 3).to_u32())),
+        }
+    }
+
+    fn check(_m: Self, s: u64, mut broken: Vec<verify.FailureId>) {
+        let old = script_mask_tokens()
+        let new = script_mask_tokens()
+        let changes = script_mask_changes(s)
+        let accepted = verify(old, new, changes).is_ok()
+        let expected = script_mask_popcount(s & 7u64) == script_mask_popcount((s >> 3) & 7u64)
+        if accepted != expected {
+            broken.push(verify.FailureId.invariant("replay", verify.FailureKind.Custom("script mask mismatch")))
+        }
+    }
+}
+
+impl verify.Named<ScriptMaskAct> for ScriptMaskModel {
+    fn action_name(_m: Self, a: ScriptMaskAct) -> str {
+        match a {
+            ScriptMaskAct.ToggleOld { index } => "old${index}",
+            ScriptMaskAct.ToggleNew { index } => "new${index}",
+        }
+    }
+}
+
+test "formal verification proves replay coverage invariant over all masks" {
+    let explored = verify.spec<ScriptMaskModel, u64, ScriptMaskAct>(ScriptMaskModel {}).try_explore(.{ name: "script-mask-replay" })
+    explored.verdict.assert_proved()
+}
