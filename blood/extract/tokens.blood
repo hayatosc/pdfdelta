@@ -145,29 +145,37 @@ priv fn block_options_default() -> BlockOptions {
 /// Normalize mirror of `pdfdelta.TextSource`.
 priv fn text_source_atoms_len(source: pdfdelta.TextSource) -> u64 {
     match source.atoms {
-        pdfdelta.TextSourceAtoms.Single(_) => 1,
-        pdfdelta.TextSourceAtoms.Many(atoms) => atoms.len(),
+        pdfdelta.TextSourceAtoms.Empty => 0,
+        pdfdelta.TextSourceAtoms.SingleGlyph(_) | pdfdelta.TextSourceAtoms.SingleOther(_) => 1,
+        pdfdelta.TextSourceAtoms.ManyOneGlyph(_) | pdfdelta.TextSourceAtoms.ManyOneOther(_) => 1,
+        pdfdelta.TextSourceAtoms.Many(atoms) => atoms.view().len(),
     }
 }
 
 priv fn text_source_atom_at(source: pdfdelta.TextSource, index: u64) -> Option<pdfdelta.TextSourceAtom> {
     match source.atoms {
-        pdfdelta.TextSourceAtoms.Single(atom) => if index == 0 { .Some(atom) } else { .None },
-        pdfdelta.TextSourceAtoms.Many(atoms) => if index < atoms.len() { .Some(atoms[index]) } else { .None },
+        pdfdelta.TextSourceAtoms.Empty => .None,
+        pdfdelta.TextSourceAtoms.SingleGlyph(glyph) => if index == 0 { .Some(pdfdelta.TextSourceAtom.Glyph(glyph)) } else { .None },
+        pdfdelta.TextSourceAtoms.SingleOther(atom) => if index == 0 { .Some(atom.view().to_owned()) } else { .None },
+        pdfdelta.TextSourceAtoms.ManyOneGlyph(glyph) => if index == 0 { .Some(pdfdelta.TextSourceAtom.Glyph(glyph)) } else { .None },
+        pdfdelta.TextSourceAtoms.ManyOneOther(atom) => if index == 0 { .Some(atom.view().to_owned()) } else { .None },
+        pdfdelta.TextSourceAtoms.Many(atoms) => if index < atoms.view().len() { .Some(atoms.view()[index]) } else { .None },
     }
 }
 
 priv fn text_source_from_vec(move atoms: Vec<pdfdelta.TextSourceAtom>) -> pdfdelta.TextSource {
     if atoms.len() == 1 {
-        pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(atoms[0]) }
+        pdfdelta.text_source_single(atoms[0])
+    } else if atoms.len() == 0 {
+        pdfdelta.text_source_empty()
     } else {
-        pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many(atoms) }
+        pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many(Box.new(atoms)) }
     }
 }
 
 /// `pdfdelta.TextSource::default()`: empty atoms.
 priv fn text_source_empty() -> pdfdelta.TextSource {
-    pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many([]) }
+    pdfdelta.text_source_empty()
 }
 
 /// Normalize mirror of `pdfdelta.FontSizeSignature`: sorted, deduplicated IEEE-754 bit
@@ -299,13 +307,19 @@ priv fn clone_text_source_atom(a: pdfdelta.TextSourceAtom) -> pdfdelta.TextSourc
 
 priv fn clone_text_source(s: pdfdelta.TextSource) -> pdfdelta.TextSource {
     match s.atoms {
-        pdfdelta.TextSourceAtoms.Single(atom) => pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(clone_text_source_atom(atom)) },
+        pdfdelta.TextSourceAtoms.Empty => pdfdelta.text_source_empty(),
+        pdfdelta.TextSourceAtoms.SingleGlyph(_) | pdfdelta.TextSourceAtoms.SingleOther(_) => {
+            let atom = pdfdelta.text_source_first(s) ?? pdfdelta.TextSourceAtom.Glyph(0)
+            pdfdelta.text_source_single(clone_text_source_atom(atom))
+        },
+        pdfdelta.TextSourceAtoms.ManyOneGlyph(glyph) => pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.ManyOneGlyph(glyph) },
+        pdfdelta.TextSourceAtoms.ManyOneOther(atom) => pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.ManyOneOther(Box.new(clone_text_source_atom(atom.view().to_owned()))) },
         pdfdelta.TextSourceAtoms.Many(list) => {
             let atoms: Vec<pdfdelta.TextSourceAtom> = []
-            for atom in list {
+            for atom in list.view() {
                 atoms.push(clone_text_source_atom(atom))
             }
-            pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many(atoms) }
+            pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Many(Box.new(atoms)) }
         },
     }
 }
@@ -2835,7 +2849,7 @@ priv fn simple_mapped_text(text: str, glyphs: u64) -> pdfdelta.MappedText {
     for i in 0..glyphs {
         entries.push(pdfdelta.SourceMapEntry {
             output_range: pdfdelta.ScalarRange { start: i, end: i + 1 },
-            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(i + 1)) },
+            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.SingleGlyph(i + 1) },
         })
     }
     pdfdelta.MappedText { text: text.clone(), source_map: entries, unmapped: [] }
@@ -2987,7 +3001,7 @@ test "unmapped tokens keep identity text and glyph bounds" {
         scalar_index: 1,
         font_hash: hash,
         glyph_id: 7,
-        source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(2)) },
+        source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.SingleGlyph(2) },
     }]
     let block = simple_block("a", 1, [0])
     block.text.canonical = canonical
@@ -3082,7 +3096,7 @@ test "stream from layout marks page breaks between blocks" {
     for i in 0..3 {
         entries.push(pdfdelta.SourceMapEntry {
             output_range: pdfdelta.ScalarRange { start: i, end: i + 1 },
-            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(i + 7)) },
+            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.SingleGlyph(i + 7) },
         })
     }
     second.text.canonical.source_map = entries
@@ -3549,7 +3563,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<pdfdelta.ComparableBlo
                     x += 6.0
                     source_map.push(pdfdelta.SourceMapEntry {
                         output_range: pdfdelta.ScalarRange { start: scalar_count, end: scalar_count + 1 },
-                        source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(id)) },
+                        source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.SingleGlyph(id) },
                     })
                     text.push(" ")
                     scalar_count += 1
@@ -3578,7 +3592,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<pdfdelta.ComparableBlo
                             scalar_index: scalar_count,
                             font_hash: hash,
                             glyph_id,
-                            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(id)) },
+                            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.SingleGlyph(id) },
                         })
                         token_count += 1
                     } else {
@@ -3597,7 +3611,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<pdfdelta.ComparableBlo
                         x += 6.0
                         source_map.push(pdfdelta.SourceMapEntry {
                             output_range: pdfdelta.ScalarRange { start: scalar_count, end: scalar_count + 1 },
-                            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.Single(pdfdelta.TextSourceAtom.Glyph(id)) },
+                            source: pdfdelta.TextSource { atoms: pdfdelta.TextSourceAtoms.SingleGlyph(id) },
                         })
                         text.push(c)
                         scalar_count += 1

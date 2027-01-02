@@ -3446,13 +3446,17 @@ pub enum TextSourceAtom {
     LineBreak(u64, u64),
 }
 
-// TextSourceAtoms mirrors the Rust SmallVec-shaped enum EXACTLY: its derived
-// PartialEq is variant-sensitive (Single(a) never equals Many([a])), and that
-// structural difference is observable through merge_source_map equality.
+// TextSourceAtoms preserves the Rust Single/Many structural distinction in a
+// compact tagged representation: Empty is Many([]), and ManyOne* is Many([x]).
+// That distinction is observable through merge_source_map equality.
 @derive(std.Eq, std.Hash)
 pub enum TextSourceAtoms {
-    Single(TextSourceAtom),
-    Many(Vec<TextSourceAtom>),
+    Empty,
+    SingleGlyph(u64),
+    SingleOther(Box<TextSourceAtom>),
+    ManyOneGlyph(u64),
+    ManyOneOther(Box<TextSourceAtom>),
+    Many(Box<Vec<TextSourceAtom>>),
 }
 
 @derive(std.Eq)
@@ -3460,66 +3464,85 @@ pub struct TextSource {
     pub atoms: TextSourceAtoms,
 }
 
+fn text_source_single_atoms(atom: TextSourceAtom) -> TextSourceAtoms {
+    match atom {
+        TextSourceAtom.Glyph(glyph) => TextSourceAtoms.SingleGlyph(glyph),
+        other => TextSourceAtoms.SingleOther(Box.new(other)),
+    }
+}
+
+fn text_source_many_one_atoms(atom: TextSourceAtom) -> TextSourceAtoms {
+    match atom {
+        TextSourceAtom.Glyph(glyph) => TextSourceAtoms.ManyOneGlyph(glyph),
+        other => TextSourceAtoms.ManyOneOther(Box.new(other)),
+    }
+}
+
 // atoms in order, cloned out as a plain Vec for iteration
 pub fn text_source_atom_vec(source: TextSource) -> Vec<TextSourceAtom> {
     match source.atoms {
-        TextSourceAtoms.Single(atom) => [atom],
-        TextSourceAtoms.Many(atoms) => atoms.clone(),
+        TextSourceAtoms.Empty => [],
+        TextSourceAtoms.SingleGlyph(glyph) => [TextSourceAtom.Glyph(glyph)],
+        TextSourceAtoms.SingleOther(atom) => [atom.view().to_owned()],
+        TextSourceAtoms.ManyOneGlyph(glyph) => [TextSourceAtom.Glyph(glyph)],
+        TextSourceAtoms.ManyOneOther(atom) => [atom.view().to_owned()],
+        TextSourceAtoms.Many(atoms) => atoms.view().to_owned(),
     }
 }
 
 priv fn text_source_atoms_len(source: TextSource) -> u64 {
     match source.atoms {
-        TextSourceAtoms.Single(_) => 1,
-        TextSourceAtoms.Many(atoms) => atoms.len(),
+        TextSourceAtoms.Empty => 0,
+        TextSourceAtoms.SingleGlyph(_) | TextSourceAtoms.SingleOther(_) => 1,
+        TextSourceAtoms.ManyOneGlyph(_) | TextSourceAtoms.ManyOneOther(_) => 1,
+        TextSourceAtoms.Many(atoms) => atoms.view().len(),
     }
 }
 
 
 priv fn text_source_atom_at(source: TextSource, index: u64) -> Option<TextSourceAtom> {
     match source.atoms {
-        TextSourceAtoms.Single(atom) => if index == 0 { .Some(atom) } else { .None },
-        TextSourceAtoms.Many(atoms) => if index < atoms.len() { .Some(atoms[index]) } else { .None },
+        TextSourceAtoms.Empty => .None,
+        TextSourceAtoms.SingleGlyph(glyph) => if index == 0 { .Some(TextSourceAtom.Glyph(glyph)) } else { .None },
+        TextSourceAtoms.SingleOther(atom) => if index == 0 { .Some(atom.view().to_owned()) } else { .None },
+        TextSourceAtoms.ManyOneGlyph(glyph) => if index == 0 { .Some(TextSourceAtom.Glyph(glyph)) } else { .None },
+        TextSourceAtoms.ManyOneOther(atom) => if index == 0 { .Some(atom.view().to_owned()) } else { .None },
+        TextSourceAtoms.Many(atoms) => if index < atoms.view().len() { .Some(atoms.view()[index]) } else { .None },
     }
 }
 
 pub fn text_source_first(source: TextSource) -> Option<TextSourceAtom> {
-    match source.atoms {
-        TextSourceAtoms.Single(atom) => .Some(atom),
-        TextSourceAtoms.Many(atoms) => {
-            if atoms.len() == 0 {
-                .None
-            } else {
-                .Some(atoms[0])
-            }
-        },
-    }
+    text_source_atom_at(source, 0)
 }
 
 pub fn text_source_contains(source: TextSource, atom: TextSourceAtom) -> bool {
     match source.atoms {
-        TextSourceAtoms.Single(a) => a == atom,
-        TextSourceAtoms.Many(atoms) => atoms.contains(atom),
+        TextSourceAtoms.Empty => false,
+        TextSourceAtoms.SingleGlyph(glyph) => atom == TextSourceAtom.Glyph(glyph),
+        TextSourceAtoms.SingleOther(a) => a.view() == atom,
+        TextSourceAtoms.ManyOneGlyph(glyph) => atom == TextSourceAtom.Glyph(glyph),
+        TextSourceAtoms.ManyOneOther(a) => a.view() == atom,
+        TextSourceAtoms.Many(atoms) => atoms.view().contains(atom),
     }
 }
 
 // Rust TextSourceAtoms::from(Vec): empty -> Many([]), one -> Single, else Many
 priv fn text_source_atoms_from_vec(move atoms: Vec<TextSourceAtom>) -> TextSourceAtoms {
     if atoms.len() == 0 {
-        return TextSourceAtoms.Many([])
+        return TextSourceAtoms.Empty
     }
     if atoms.len() == 1 {
-        return TextSourceAtoms.Single(atoms[0])
+        return text_source_single_atoms(atoms[0])
     }
-    TextSourceAtoms.Many(atoms)
+    TextSourceAtoms.Many(Box.new(atoms))
 }
 
 pub fn text_source_empty() -> TextSource {
-    TextSource { atoms: TextSourceAtoms.Many([]) }
+    TextSource { atoms: TextSourceAtoms.Empty }
 }
 
 pub fn text_source_single(atom: TextSourceAtom) -> TextSource {
-    TextSource { atoms: TextSourceAtoms.Single(atom) }
+    TextSource { atoms: text_source_single_atoms(atom) }
 }
 
 // TextSource::combine — first-occurrence-order dedup over all sources.
@@ -3528,13 +3551,38 @@ pub fn text_source_single(atom: TextSourceAtom) -> TextSource {
 pub fn text_source_combine(sources: [TextSource]) -> TextSource {
     let atoms: Vec<TextSourceAtom> = []
     for source in sources {
-        for atom in text_source_atom_vec(source) {
+        for atom_index in 0..text_source_atoms_len(source) {
+            let atom = text_source_atom_at(source, atom_index) ?? continue
             if !atoms.contains(atom) {
                 atoms.push(atom)
             }
         }
     }
-    TextSource { atoms: TextSourceAtoms.Many(atoms) }
+    text_source_combine_finish(move atoms)
+}
+
+fn text_source_combine_finish(move atoms: Vec<TextSourceAtom>) -> TextSource {
+    if atoms.len() == 0 {
+        return text_source_empty()
+    }
+    if atoms.len() == 1 {
+        return TextSource { atoms: text_source_many_one_atoms(atoms[0]) }
+    }
+    TextSource { atoms: TextSourceAtoms.Many(Box.new(atoms)) }
+}
+
+fn text_source_combine_norm_range(atoms: [NormAtom], start: u64, end: u64) -> TextSource {
+    let out: Vec<TextSourceAtom> = []
+    for index in start..end {
+        let source = atoms[index].source
+        for atom_index in 0..text_source_atoms_len(source) {
+            let atom = text_source_atom_at(source, atom_index) ?? continue
+            if !out.contains(atom) {
+                out.push(atom)
+            }
+        }
+    }
+    text_source_combine_finish(move out)
 }
 
 // Exact effective font sizes observed for one canonical comparable token,
@@ -3963,16 +4011,23 @@ fn canon_evidence_contains(set: CanonEvidenceSet, evidence: CanonTokenEvidence, 
 
 fn canon_evidence_push_borrowed(mut set: CanonEvidenceSet, scalar: u32, is_scalar: bool, source: TextSource) {
     match source.atoms {
-        TextSourceAtoms.Single(TextSourceAtom.Glyph(glyph)) => {
+        TextSourceAtoms.SingleGlyph(glyph) => {
             set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_GLYPH, glyph, 0))
         },
-        TextSourceAtoms.Single(TextSourceAtom.SyntheticSpace(first, second)) => {
-            set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_SYNTHETIC_SPACE, first, second))
+        TextSourceAtoms.SingleOther(atom) => {
+            match atom.view() {
+                TextSourceAtom.SyntheticSpace(first, second) => {
+                    set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_SYNTHETIC_SPACE, first, second))
+                },
+                TextSourceAtom.LineBreak(first, second) => {
+                    set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_LINE_BREAK, first, second))
+                },
+                TextSourceAtom.Glyph(glyph) => {
+                    set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_GLYPH, glyph, 0))
+                },
+            }
         },
-        TextSourceAtoms.Single(TextSourceAtom.LineBreak(first, second)) => {
-            set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_SINGLE_LINE_BREAK, first, second))
-        },
-        TextSourceAtoms.Many(_) => {
+        TextSourceAtoms.Empty | TextSourceAtoms.ManyOneGlyph(_) | TextSourceAtoms.ManyOneOther(_) | TextSourceAtoms.Many(_) => {
             let full_index = set.full_sources.len()
             set.full_sources.push(source.clone())
             set.tokens.push(canon_evidence_encode(scalar, is_scalar, EVIDENCE_SOURCE_FULL, full_index, 0))
@@ -6154,10 +6209,6 @@ fn norm_collapse_whitespace(mut atoms: Vec<NormAtom>) {
             for i in start + 1..index {
                 rr = norm_union_range2(rr, atoms[i].raw_range)
             }
-            let sources: Vec<TextSource> = []
-            for i in start..index {
-                sources.push(atoms[i].source.clone())
-            }
             let kinds: u8 = 0
             for i in start..index {
                 kinds = kinds | atoms[i].kinds
@@ -6166,7 +6217,7 @@ fn norm_collapse_whitespace(mut atoms: Vec<NormAtom>) {
             atoms[write] = NormAtom {
                 value: NormAtomValue.Scalar(0x20),
                 raw_range: rr,
-                source: text_source_combine(std.Vec.view_of(sources)),
+                source: text_source_combine_norm_range(atoms, start, index),
                 kinds,
             }
         }
@@ -6470,14 +6521,10 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
         for i in gs + 1..ge {
             rr = norm_union_range2(rr, run[i].raw_range)
         }
-        let sources: Vec<TextSource> = []
-        for i in gs..ge {
-            sources.push(run[i].source.clone())
-        }
         pieces.push(NormFinalPiece {
             value: NormFinalValue.FText(value),
             raw_range: rr,
-            source: text_source_combine(std.Vec.view_of(sources)),
+            source: text_source_combine_norm_range(run, gs, ge),
             kinds,
         })
     }
@@ -6823,7 +6870,7 @@ fn norm_canonical_font_size_signatures(
     let signatures: Vec<FontSizeTokenKey> = Vec.with_capacity(tokens.len())
     for pair in tokens {
         let source = pair.1
-        if source.atoms is TextSourceAtoms.Single(TextSourceAtom.Glyph(glyph)) {
+        if source.atoms is TextSourceAtoms.SingleGlyph(glyph) {
             signatures.push(FontSizeTokenKey { first: norm_font_size_bits(glyph, document, glyphs)?, uniform: true })
             continue
         }
