@@ -1068,10 +1068,10 @@ fn visual_line_from_tokens(tokens: [Token], start: u64, end: u64) -> Option<Visu
         if tokens[i].page != page {
             return Option.None
         }
-        if tokens[i].bounds is .None {
+        if token_bounds(tokens[i]) is .None {
             return Option.None
         }
-        if tokens[i].bounds is .Some(bounds) {
+        if token_bounds(tokens[i]) is .Some(bounds) {
             x0 = std.num.min(x0, bounds.x0)
             x1 = std.num.max(x1, bounds.x1)
             y0 = std.num.min(y0, bounds.y0)

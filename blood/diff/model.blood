@@ -22,19 +22,72 @@ pub struct TokenPosition {
     direction_y: u64,
 }
 
+/// Evidence attached to a token only when comparison or diagnostics need it.
+pub struct TokenEvidence {
+    bounds: Option<EvidenceRect>,
+    font_size: Option<f64>,
+    raw: Option<str>,
+    position: Option<TokenPosition>,
+    normalization: u8,
+}
+
 /// One word or punctuation token in document reading order.
 pub struct Token {
     text: str,
     page: u32,
-    bounds: Option<EvidenceRect>,
     block: u64,
     uncertain: bool,
     line_break_after: bool,
-    font_size: Option<f64>,
-    raw: Option<str>,
-    position: Option<TokenPosition>,
     page_break_after: bool,
+    evidence: Option<Box<TokenEvidence>>,
+}
+
+pub fn token_evidence(
+    bounds: Option<EvidenceRect>,
+    font_size: Option<f64>,
+    move raw: Option<str>,
+    position: Option<TokenPosition>,
     normalization: u8,
+) -> Option<Box<TokenEvidence>> {
+    if bounds is .None && font_size is .None && raw is .None && position is .None && normalization == 0 {
+        return .None
+    }
+    .Some(Box.new(TokenEvidence { bounds, font_size, raw, position, normalization }))
+}
+
+pub fn token_bounds(token: Token) -> Option<EvidenceRect> {
+    match token.evidence {
+        .Some(evidence) => evidence.view().bounds,
+        .None => .None,
+    }
+}
+
+pub fn token_font_size(token: Token) -> Option<f64> {
+    match token.evidence {
+        .Some(evidence) => evidence.view().font_size,
+        .None => .None,
+    }
+}
+
+pub fn token_position(token: Token) -> Option<TokenPosition> {
+    match token.evidence {
+        .Some(evidence) => evidence.view().position,
+        .None => .None,
+    }
+}
+
+pub fn token_normalization(token: Token) -> u8 {
+    match token.evidence {
+        .Some(evidence) => evidence.view().normalization,
+        .None => 0,
+    }
+}
+
+pub fn token_raw(token: Token) -> Option<str> {
+    match token.evidence {
+        .Some(evidence) => evidence.view().raw.clone(),
+        .None => .None,
+    }
 }
 
 /// A half-open token range, the port of `Range<usize>`.
@@ -171,15 +224,11 @@ priv fn tok(text: str) -> Token {
     Token {
         text: text.clone(),
         page: 0,
-        bounds: .None,
+        evidence: .None,
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
 }
 

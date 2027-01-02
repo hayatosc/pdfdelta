@@ -610,11 +610,11 @@ fn spatially_adjacent(left: pdfdelta.Token, right: pdfdelta.Token) -> bool {
     if left.page != right.page {
         return false
     }
-    if left.bounds is .None || right.bounds is .None {
+    if pdfdelta.token_bounds(left) is .None || pdfdelta.token_bounds(right) is .None {
         return false
     }
-    let left_bounds = left.bounds ?? pdfdelta.EvidenceRect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
-    let right_bounds = right.bounds ?? pdfdelta.EvidenceRect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let left_bounds = pdfdelta.token_bounds(left) ?? pdfdelta.EvidenceRect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
+    let right_bounds = pdfdelta.token_bounds(right) ?? pdfdelta.EvidenceRect { x0: 0.0, y0: 0.0, x1: 0.0, y1: 0.0 }
     let left_width = std.f64.abs(left_bounds.x1 - left_bounds.x0)
     let left_height = std.f64.abs(left_bounds.y1 - left_bounds.y0)
     let right_width = std.f64.abs(right_bounds.x1 - right_bounds.x0)
@@ -1475,7 +1475,7 @@ fn stacked_bands(tokens: [pdfdelta.Token]) -> Vec<Band> {
     }
     let points: Vec<(f64, f64, f64)> = []
     for token in tokens {
-        if token.bounds is .Some(bounds) {
+        if pdfdelta.token_bounds(token) is .Some(bounds) {
             points.push((order_midpoint(bounds.y0, bounds.y1), bounds.y0, bounds.y1))
         }
     }
@@ -1583,7 +1583,7 @@ fn stacked_bands(tokens: [pdfdelta.Token]) -> Vec<Band> {
 }
 
 fn token_band_y(token: pdfdelta.Token) -> f64 {
-    if token.bounds is .Some(bounds) {
+    if pdfdelta.token_bounds(token) is .Some(bounds) {
         order_midpoint(bounds.y0, bounds.y1)
     } else {
         std.f64.INFINITY
@@ -1846,15 +1846,11 @@ fn order_placeholder_token() -> pdfdelta.Token {
     pdfdelta.Token {
         text: "",
         page: 0,
-        bounds: .None,
+        evidence: .None,
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
 }
 
@@ -2412,15 +2408,11 @@ fn order_test_token(text: str) -> pdfdelta.Token {
     pdfdelta.Token {
         text: text.clone(),
         page: 0,
-        bounds: .None,
+        evidence: .None,
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
 }
 
@@ -2437,15 +2429,11 @@ fn order_band_test_token(text: str, y: f64) -> pdfdelta.Token {
     pdfdelta.Token {
         text: text.clone(),
         page: 0,
-        bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y - 1.0, x1: 1.0, y1: y + 1.0 }),
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
+        evidence: pdfdelta.token_evidence(.Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y - 1.0, x1: 1.0, y1: y + 1.0 }), .None, .None, .None, 0),
     }
 }
 

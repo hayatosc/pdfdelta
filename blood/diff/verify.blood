@@ -214,15 +214,11 @@ priv fn prop_diff_token(id: u64, index: u64) -> Token {
     Token {
         text,
         page: 0,
-        bounds: .None,
+        evidence: .None,
         block: index / 4,
         uncertain: false,
         line_break_after: index % 4 == 3,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
 }
 

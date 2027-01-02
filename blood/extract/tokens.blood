@@ -1075,15 +1075,11 @@ pub fn clone_token(t: pdfdelta.Token) -> pdfdelta.Token {
     pdfdelta.Token {
         text: t.text.clone(),
         page: t.page,
-        bounds: t.bounds,
         block: t.block,
         uncertain: t.uncertain,
         line_break_after: t.line_break_after,
-        font_size: t.font_size,
-        raw: t.raw.clone(),
-        position: t.position,
         page_break_after: t.page_break_after,
-        normalization: t.normalization,
+        evidence: t.evidence.clone(),
     }
 }
 
@@ -1306,20 +1302,16 @@ priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str,
         pdfdelta.Token {
             text,
             page: glyph.page,
-            bounds: .Some(pdfdelta.EvidenceRect {
+            block,
+            uncertain: true,
+            line_break_after: false,
+            page_break_after: false,
+            evidence: pdfdelta.token_evidence(.Some(pdfdelta.EvidenceRect {
                 x0: glyph.bbox.min.x,
                 y0: glyph.bbox.min.y,
                 x1: glyph.bbox.max.x,
                 y1: glyph.bbox.max.y,
-            }),
-            block,
-            uncertain: true,
-            line_break_after: false,
-            font_size: .Some(glyph.font_size),
-            raw: .None,
-            position,
-            page_break_after: false,
-            normalization: 0,
+            }), .Some(glyph.font_size), .None, position, 0),
         },
         glyph.id,
     ))
@@ -1527,15 +1519,17 @@ priv fn block_tokens(
             out.push(pdfdelta.Token {
                 text: unmapped_token_text(unmapped.font_hash, unmapped.glyph_id),
                 page: source_page(source, glyphs, items) ?? fallback_page,
-                bounds: source_bounds(source, glyphs, items),
                 block: block_index,
                 uncertain: true,
                 line_break_after: break_after[event.index],
-                font_size: token_font_size(block.text.font_size_signatures, event.index, event.index + 1),
-                raw: .None,
-                position: source_position(source, glyphs, items),
                 page_break_after: page_break_after[event.index],
-                normalization: if event.index < block.normalization.len() { block.normalization[event.index] } else { 0 },
+                evidence: pdfdelta.token_evidence(
+                    source_bounds(source, glyphs, items),
+                    token_font_size(block.text.font_size_signatures, event.index, event.index + 1),
+                    .None,
+                    source_position(source, glyphs, items),
+                    if event.index < block.normalization.len() { block.normalization[event.index] } else { 0 },
+                ),
             })
             continue
         }
@@ -1595,15 +1589,17 @@ priv fn block_tokens(
         out.push(pdfdelta.Token {
             text: token_text,
             page: final_page,
-            bounds,
             block: block_index,
             uncertain: false,
             line_break_after: line_break,
-            font_size: token_font_size(block.text.font_size_signatures, token_start, index),
-            raw: token_raw_text(block.raw_tokens, token_start, index),
-            position: indexed_position(block.text.position_signatures, token_start),
             page_break_after: page_break,
-            normalization,
+            evidence: pdfdelta.token_evidence(
+                bounds,
+                token_font_size(block.text.font_size_signatures, token_start, index),
+                token_raw_text(block.raw_tokens, token_start, index),
+                indexed_position(block.text.position_signatures, token_start),
+                normalization,
+            ),
         })
     }
     (out, out_sources)
@@ -2313,7 +2309,7 @@ priv fn banded_extents(
 ) -> Map<(u32, u64), (f64, f64)> {
     let extents: Map<(u32, u64), (f64, f64)> = Map.new()
     for i in 0..tokens.len() {
-        if tokens[i].bounds is .Some(bounds) {
+        if pdfdelta.token_bounds(tokens[i]) is .Some(bounds) {
             let center = f64_midpoint(bounds.y0, bounds.y1)
             let band = band_index(bands.lookup(tokens[i].page), tokens[i])
             let key = (tokens[i].page, band)
@@ -2330,7 +2326,7 @@ priv fn band_index(bands: Option<Vec<(f64, f64)>>, token: pdfdelta.Token) -> u64
         return 0
     }
     if bands is .Some(band_list) {
-        let y = if token.bounds is .Some(bounds) {
+        let y = if pdfdelta.token_bounds(token) is .Some(bounds) {
             f64_midpoint(bounds.y0, bounds.y1)
         } else {
             std.f64.INFINITY
@@ -2349,7 +2345,7 @@ priv fn line_center(tokens: [pdfdelta.Token], start: u64, end: u64) -> Option<f6
     let sum = 0.0
     let count: u64 = 0
     for i in start..(end + 1) {
-        if tokens[i].bounds is .Some(bounds) {
+        if pdfdelta.token_bounds(tokens[i]) is .Some(bounds) {
             sum += f64_midpoint(bounds.y0, bounds.y1)
             count += 1
         }
@@ -2471,15 +2467,11 @@ priv fn test_token(page: u32, text: str, y: f64, line_break: bool) -> pdfdelta.T
     pdfdelta.Token {
         text: text.clone(),
         page,
-        bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 10.0, y1: y + 10.0 }),
         block: 0,
         uncertain: false,
         line_break_after: line_break,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
+        evidence: pdfdelta.token_evidence(.Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 10.0, y1: y + 10.0 }), .None, .None, .None, 0),
     }
 }
 
@@ -2487,15 +2479,11 @@ priv fn test_plain_token(page: u32, text: str) -> pdfdelta.Token {
     pdfdelta.Token {
         text: text.clone(),
         page,
-        bounds: .None,
+        evidence: .None,
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
 }
 
@@ -2905,8 +2893,8 @@ test "block tokens merge alphanumeric runs and drop whitespace" {
     let block = simple_block("abc def!", 8, [0])
     let bt = block_tokens(0, block, lookup, glyphs, false)?
     assert token_texts(bt.0) == ["abc", "def", "!"]
-    assert bt.0[0].bounds.is_some()
-    if bt.0[0].bounds is .Some(b) {
+    assert pdfdelta.token_bounds(bt.0[0]).is_some()
+    if pdfdelta.token_bounds(bt.0[0]) is .Some(b) {
         assert b.x0 == 0.0
         assert b.x1 == 17.0
     }
@@ -2928,15 +2916,15 @@ test "block tokens retain formatting evidence without changing token identity" {
     assert bt.0.len() == 1
     assert bt.0[0].text == "abc"
     assert !bt.0[0].uncertain
-    if bt.0[0].font_size is .Some(size) {
+    if pdfdelta.token_font_size(bt.0[0]) is .Some(size) {
         assert size == 12.0
     } else {
         assert false
     }
-    assert (bt.0[0].raw ?? "") == "a-b-c"
-    assert bt.0[0].normalization == 7
-    assert bt.0[0].position.is_some()
-    if bt.0[0].position is .Some(position) {
+    assert (pdfdelta.token_raw(bt.0[0]) ?? "") == "a-b-c"
+    assert pdfdelta.token_normalization(bt.0[0]) == 7
+    assert pdfdelta.token_position(bt.0[0]).is_some()
+    if pdfdelta.token_position(bt.0[0]) is .Some(position) {
         assert position.baseline_x == pos0.baseline_x
         assert position.direction_x == pos0.direction_x
     }
@@ -2951,7 +2939,7 @@ test "block tokens omit mixed font size evidence" {
     block.text.font_size_signatures = .Some([twelve, ten])
     let bt = block_tokens(0, block, lookup, glyphs, false)?
     assert bt.0.len() == 1
-    assert bt.0[0].font_size.is_none()
+    assert pdfdelta.token_font_size(bt.0[0]).is_none()
 }
 
 test "cjk text is tokenised per scalar" {
@@ -3010,8 +2998,8 @@ test "unmapped tokens keep identity text and glyph bounds" {
     std.text.push_scalar(mut expected, 0xfffc)
     expected.push("name:02ab:7")
     assert bt.0[1].text == expected
-    assert bt.0[1].bounds.is_some()
-    if bt.0[1].bounds is .Some(b) {
+    assert pdfdelta.token_bounds(bt.0[1]).is_some()
+    if pdfdelta.token_bounds(bt.0[1]) is .Some(b) {
         assert b.x0 == 20.0
     }
 }
@@ -3136,20 +3124,20 @@ test "stream fallback emits unreferenced glyphs in content order" {
     // "a" from the block; then "xy", "!", "q", and the synthetic unmapped
     // token, all in content-stream order.
     assert token_texts(stream.tokens) == ["a", "xy", "!", "q", "￼program:010203:7"]
-    assert stream.tokens[4].bounds.is_some()
-    if stream.tokens[4].bounds is .Some(b) {
+    assert pdfdelta.token_bounds(stream.tokens[4]).is_some()
+    if pdfdelta.token_bounds(stream.tokens[4]) is .Some(b) {
         assert b.x0 == 18.0
         assert b.y0 == 100.0
     }
     // The synthetic token's block is the block count.
     assert stream.tokens[4].block == 1
     assert stream.tokens[3].uncertain
-    if stream.tokens[3].font_size is .Some(size) {
+    if pdfdelta.token_font_size(stream.tokens[3]) is .Some(size) {
         assert size == 10.0
     } else {
         assert false
     }
-    if stream.tokens[3].position is .Some(position) {
+    if pdfdelta.token_position(stream.tokens[3]) is .Some(position) {
         assert position.baseline_x == std.f64.to_bits(12.0)
         assert position.direction_x == std.f64.to_bits(1.0)
     } else {
@@ -3209,15 +3197,11 @@ priv fn fixture_line_token(text: str, page: u32, y: f64) -> pdfdelta.Token {
     pdfdelta.Token {
         text: text.clone(),
         page,
-        bounds: .Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 }),
         block: 0,
         uncertain: false,
         line_break_after: true,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
+        evidence: pdfdelta.token_evidence(.Some(pdfdelta.EvidenceRect { x0: 0.0, y0: y, x1: 40.0, y1: y + 8.0 }), .None, .None, .None, 0),
     }
 }
 
@@ -3394,15 +3378,11 @@ priv fn oracle_tokens(seed: u64) -> Vec<pdfdelta.Token> {
                 tokens.push(pdfdelta.Token {
                     text,
                     page,
-                    bounds,
                     block: 0,
                     uncertain: false,
                     line_break_after: t + 1 == ntok,
-                    font_size: .None,
-                    raw: .None,
-                    position: .None,
                     page_break_after: false,
-                    normalization: 0,
+                    evidence: pdfdelta.token_evidence(bounds, .None, .None, .None, 0),
                 })
             }
         }
@@ -3431,7 +3411,7 @@ priv fn oracle_hash(tokens: [pdfdelta.Token], furniture: [FurnitureLine]) -> u64
         buf.push_u64_le(tokens[i].block)
         buf.push_byte(if tokens[i].line_break_after { 1 } else { 0 })
         buf.push_byte(if tokens[i].page_break_after { 1 } else { 0 })
-        if tokens[i].bounds is .Some(b) {
+        if pdfdelta.token_bounds(tokens[i]) is .Some(b) {
             buf.push_byte(1)
             buf.push_u64_le(std.f64.to_bits(b.x0))
             buf.push_u64_le(std.f64.to_bits(b.y0))
@@ -3729,7 +3709,7 @@ priv fn oracle_stream_hash(stream: TokenStream) -> u64 {
         buf.push_u64_le(stream.tokens[i].block)
         buf.push_byte(if stream.tokens[i].line_break_after { 1 } else { 0 })
         buf.push_byte(if stream.tokens[i].page_break_after { 1 } else { 0 })
-        if stream.tokens[i].bounds is .Some(b) {
+        if pdfdelta.token_bounds(stream.tokens[i]) is .Some(b) {
             buf.push_byte(1)
             buf.push_u64_le(std.f64.to_bits(b.x0))
             buf.push_u64_le(std.f64.to_bits(b.y0))

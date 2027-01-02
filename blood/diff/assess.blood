@@ -391,8 +391,8 @@ fn font_size_pair(old: [Token], new: [Token], old_index: u64, new_index: u64) ->
     if old_index >= old.len() || new_index >= new.len() || old[old_index].uncertain || new[new_index].uncertain {
         return .None
     }
-    if old[old_index].font_size is .Some(os) {
-        if new[new_index].font_size is .Some(ns) {
+    if token_font_size(old[old_index]) is .Some(os) {
+        if token_font_size(new[new_index]) is .Some(ns) {
             return .Some((os, ns))
         }
     }
@@ -471,8 +471,8 @@ fn raw_differs_in_segment(old: [Token], new: [Token], pairs: [(u64, u64)]) -> bo
     for offset in 0..pairs.len() {
         let old_token = old[pairs[offset].0]
         let new_token = new[pairs[offset].1]
-        if old_token.raw is .Some(old_raw) {
-            if new_token.raw is .Some(new_raw) {
+        if token_raw(old_token) is .Some(old_raw) {
+            if token_raw(new_token) is .Some(new_raw) {
                 if raw_own_differs(old_raw, new_raw) {
                     return true
                 }
@@ -495,8 +495,8 @@ fn raw_differs_in_change(old: [Token], new: [Token], change: FormattingChange) -
     for offset in 0..len {
         let old_token = old[change.old.start + offset]
         let new_token = new[change.new.start + offset]
-        if old_token.raw is .Some(old_raw) {
-            if new_token.raw is .Some(new_raw) {
+        if token_raw(old_token) is .Some(old_raw) {
+            if token_raw(new_token) is .Some(new_raw) {
                 if raw_own_differs(old_raw, new_raw) {
                     return true
                 }
@@ -513,7 +513,7 @@ fn raw_differs_in_change(old: [Token], new: [Token], change: FormattingChange) -
 
 fn normalization_differs_in_segment(old: [Token], new: [Token], pairs: [(u64, u64)]) -> bool {
     for pair in pairs {
-        if old[pair.0].normalization != new[pair.1].normalization {
+        if token_normalization(old[pair.0]) != token_normalization(new[pair.1]) {
             return true
         }
     }
@@ -532,11 +532,11 @@ fn translated_line_change(old: [Token], new: [Token], pairs: [(u64, u64)]) -> Op
     let anchor: Option<((f64, f64), (f64, f64))> = .None
     let changed = false
     for pair in pairs {
-        if old[pair.0].position is .None || new[pair.1].position is .None {
+        if token_position(old[pair.0]) is .None || token_position(new[pair.1]) is .None {
             return .None
         }
-        let old_position = old[pair.0].position ?? pdfdelta.TokenPosition { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
-        let new_position = new[pair.1].position ?? pdfdelta.TokenPosition { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+        let old_position = token_position(old[pair.0]) ?? pdfdelta.TokenPosition { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
+        let new_position = token_position(new[pair.1]) ?? pdfdelta.TokenPosition { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
         if token_direction(old_position) != token_direction(new_position) {
             return .None
         }
@@ -775,15 +775,11 @@ priv fn assess_test_token(text: str, page: u32, size: f64) -> Token {
     Token {
         text: text.clone(),
         page,
-        bounds: .None,
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .Some(size),
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
+        evidence: token_evidence(.None, .Some(size), .None, .None, 0),
     }
 }
 
@@ -879,8 +875,8 @@ test "formatting translated line is position evidence" {
         let old: Vec<Token> = [assess_test_token("alpha", 0, 10.0), assess_test_token("beta", 0, 10.0)]
         let new: Vec<Token> = [assess_test_token("alpha", 0, 10.0), assess_test_token("beta", 0, 10.0)]
         for i in 0..2u64 {
-            old[i].position = .Some(assess_test_position(10.0, 100.0 - i.to_f64()))
-            new[i].position = .Some(assess_test_position(10.0, 120.0 - i.to_f64()))
+            old[i].evidence = token_evidence(.None, .None, .None, .Some(assess_test_position(10.0, 100.0 - i.to_f64())), 0)
+            new[i].evidence = token_evidence(.None, .None, .None, .Some(assess_test_position(10.0, 120.0 - i.to_f64())), 0)
         }
         old[1].line_break_after = true
         new[1].line_break_after = true

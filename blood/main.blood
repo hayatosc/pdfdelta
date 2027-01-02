@@ -204,12 +204,8 @@ fn parse_token_line(line: str, line_number: u64) -> Token fails { InputError } {
         block: parse_field_u64(fields[2], line_number)?,
         uncertain: false,
         line_break_after: parse_field_u64(fields[3], line_number)? != 0,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: parse_field_u64(fields[4], line_number)? != 0,
-        normalization: 0,
-        bounds,
+        evidence: pdfdelta.token_evidence(bounds, .None, .None, .None, 0),
     }
 }
 
@@ -588,15 +584,11 @@ fn flow_empty_token() -> Token {
     Token {
         text: "",
         page: 0,
-        bounds: .None,
+        evidence: .None,
         block: 0,
         uncertain: false,
         line_break_after: false,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
 }
 
@@ -638,15 +630,11 @@ fn flow_insert_image_tokens(mut stream: TokenStream, image_tokens: [(u32, str)])
         merged_tokens.push(Token {
             text: insertions[insertion_index].1.clone(),
             page,
-            bounds: .None,
             block: 0,
             uncertain: false,
             line_break_after: false,
-            font_size: .None,
-            raw: .None,
-            position: .None,
             page_break_after: false,
-            normalization: 0,
+            evidence: .None,
         })
         if original_sources.len() > 0 {
             merged_sources.push([])
@@ -1471,10 +1459,10 @@ test "parse a minimal dump" {
     let tokens = parse_tokens(dump) ?? []
     assert tokens.len() == 2
     assert tokens[0].text == "hello"
-    assert tokens[0].bounds is .None
+    assert pdfdelta.token_bounds(tokens[0]) is .None
     assert tokens[1].line_break_after
     assert !tokens[1].page_break_after
-    if tokens[1].bounds is .Some(b) {
+    if pdfdelta.token_bounds(tokens[1]) is .Some(b) {
         assert b.x0 == 1.5
         assert b.y1 == 4.75
     } else {

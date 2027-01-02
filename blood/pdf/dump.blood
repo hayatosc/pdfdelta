@@ -249,7 +249,7 @@ fn token_dump_line(token: pdfdelta.Token) -> str {
     std.text.push(mut line, if token.line_break_after { "1" } else { "0" })
     std.text.push(mut line, "\t")
     std.text.push(mut line, if token.page_break_after { "1" } else { "0" })
-    match token.bounds {
+    match pdfdelta.token_bounds(token) {
         .Some(bounds) => {
             std.text.push(mut line, "\t")
             push_f64_display(mut line, bounds.x0)
@@ -357,15 +357,11 @@ test "dump tokens golden output" {
     let token = Token {
         text: "abc",
         page: 2,
-        bounds: .None,
+        evidence: .None,
         block: 7,
         uncertain: false,
         line_break_after: true,
-        font_size: .None,
-        raw: .None,
-        position: .None,
         page_break_after: false,
-        normalization: 0,
     }
     let stream = TokenStream {
         tokens: [token],
