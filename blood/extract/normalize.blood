@@ -3644,15 +3644,31 @@ fn text_source_combine_finish(move atoms: Vec<TextSourceAtom>) -> TextSource {
 }
 
 fn text_source_combine_norm_range(atoms: [NormAtom], start: u64, end: u64) -> TextSource {
+    let first: Option<TextSourceAtom> = .None
     let out: Vec<TextSourceAtom> = []
     for index in start..end {
         let source = atoms[index].source
         for atom_index in 0..text_source_atoms_len(source) {
             let atom = text_source_atom_at(source, atom_index) ?? continue
-            if !out.contains(atom) {
+            let duplicate = if first is .Some(existing) { existing == atom } else { false }
+            if duplicate || out.contains(atom) {
+                continue
+            }
+            if first.is_none() {
+                first = .Some(atom)
+            } else {
+                if out.len() == 0 {
+                    out.push(first ?? atom)
+                }
                 out.push(atom)
             }
         }
+    }
+    if out.len() == 0 {
+        if first is .Some(atom) {
+            return TextSource { atoms: text_source_many_one_atoms(atom) }
+        }
+        return text_source_empty()
     }
     text_source_combine_finish(move out)
 }
@@ -7830,3 +7846,27 @@ test "verify normalization masks match brute force and catch zero-width mutation
     ])
 }
 
+
+test "text source combine norm range deduplicates in first occurrence order" {
+    let source_one = text_source_single(TextSourceAtom.Glyph(1))
+    let source_pair = text_source_combine([
+        text_source_single(TextSourceAtom.Glyph(1)),
+        text_source_single(TextSourceAtom.Glyph(2)),
+    ])
+    let atoms: Vec<NormAtom> = [
+        NormAtom { value: NormAtomValue.Deleted, raw_range: ScalarRange { start: 0, end: 0 }, source: source_one, kinds: 0 },
+        NormAtom { value: NormAtomValue.Deleted, raw_range: ScalarRange { start: 0, end: 0 }, source: source_pair, kinds: 0 },
+    ]
+    let combined = text_source_combine_norm_range(atoms, 0, 2)
+    assert text_source_atom_vec(combined) == [TextSourceAtom.Glyph(1), TextSourceAtom.Glyph(2)]
+}
+
+test "text source combine norm range keeps single source compact" {
+    let atoms: Vec<NormAtom> = [
+        NormAtom { value: NormAtomValue.Deleted, raw_range: ScalarRange { start: 0, end: 0 }, source: text_source_single(TextSourceAtom.Glyph(7)), kinds: 0 },
+        NormAtom { value: NormAtomValue.Deleted, raw_range: ScalarRange { start: 0, end: 0 }, source: text_source_single(TextSourceAtom.Glyph(7)), kinds: 0 },
+    ]
+    let combined = text_source_combine_norm_range(atoms, 0, 2)
+    assert text_source_atoms_len(combined) == 1
+    assert text_source_atom_at(combined, 0) == .Some(TextSourceAtom.Glyph(7))
+}
