@@ -1,11 +1,13 @@
 #!/usr/bin/env python3
+import gzip
+import os
 import subprocess
 import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 RUST = ROOT / "target" / "debug" / "pdfdelta"
-BLOOD = ROOT / "blood" / "pdfdelta"
+BLOOD = Path(os.environ.get("PDFDELTA_BLOOD", ROOT / "blood" / "pdfdelta"))
 
 
 def write_pdf(path: Path, lines):
@@ -63,6 +65,15 @@ def compare_case(work: Path, name: str, old_lines, new_lines, shift_new=False):
         raise AssertionError(f"{name}: command result differs")
     if rust_json.read_bytes() != blood_json.read_bytes():
         raise AssertionError(f"{name}: compact JSON differs")
+
+    rust_gz = work / f"{name}-rust.json.gz"
+    blood_gz = work / f"{name}-blood.json.gz"
+    rust_gz_report = run(RUST, ["flow", "--json", rust_gz, old, new, "--quiet"])
+    blood_gz_report = run(BLOOD, ["flow", "--json", blood_gz, old, new, "--quiet"])
+    if rust_gz_report != blood_gz_report:
+        raise AssertionError(f"{name}: gzip command result differs")
+    if gzip.decompress(rust_gz.read_bytes()) != gzip.decompress(blood_gz.read_bytes()):
+        raise AssertionError(f"{name}: gzip JSON payload differs")
     print(f"{name}: ok")
 
 

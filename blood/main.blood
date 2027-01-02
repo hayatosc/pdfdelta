@@ -1144,7 +1144,12 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone(), image_identity_pages: result.0.new_image_identity_pages.clone(), image_identity_rules: result.0.new_image_identity_rules.clone() }
                     if json_path is .Some(report_path) {
                         let report = flow_compact_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, d, assessments, formatting)
-                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(report))?
+                        let report_bytes = std.bytes.of_str(report)
+                        if report_path.ends_with(".gz") {
+                            std.sys.Fs.write_atomic(report_path, std.compress.gzip.compress(report_bytes))?
+                        } else {
+                            std.sys.Fs.write_atomic(report_path, report_bytes)?
+                        }
                     }
                     if output_path is .Some(report_path) {
                         std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting)))?
