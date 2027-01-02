@@ -2305,7 +2305,7 @@ fn extraction_apply_operation(
     let operator = operation.operator.view_of()
     if op_eq(operator, "BI") {
         if operation.inline_image is .Some(inline) {
-            extraction_record_encoded_inline_image(mut ext, page, inline.clone(), page_geometry, state)
+            extraction_record_encoded_inline_image(mut ext, page, inline.view().to_owned(), page_geometry, state)
         } else {
             extraction_mark_encoded_image_unsupported(mut ext, page)
         }
@@ -2316,7 +2316,7 @@ fn extraction_apply_operation(
         }
         let payload: Option<Vec<u8>> = .None
         if operation.inline_image_digest is .Some(digest) {
-            payload = .Some(digest.clone())
+            payload = .Some(digest.view().to_owned())
         }
         let identity = paint_identity(NonTextPaintKind.InlineImage, page_geometry, operation, bounds, payload)
         let shape = paint_shape(NonTextPaintKind.InlineImage, operation, payload)

@@ -23,8 +23,8 @@ pub struct Operation {
     operands: Vec<Operand>,
     operator: Vec<u8>,
     index: u32,
-    inline_image_digest: std.Option<Vec<u8>>,
-    inline_image: std.Option<InlineImageData>,
+    inline_image_digest: std.Option<Box<Vec<u8>>>,
+    inline_image: std.Option<Box<InlineImageData>>,
 }
 
 /// Content limits mirrored from `ContentLimits::default()` /
@@ -711,8 +711,8 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                         operands: [],
                         operator: operator_token,
                         index,
-                        inline_image_digest: .Some(digest),
-                        inline_image: .Some(inline_image),
+                        inline_image_digest: .Some(Box.new(digest)),
+                        inline_image: .Some(Box.new(inline_image)),
                     })
                     continue
                 }
@@ -897,8 +897,10 @@ test "captures inline image entries and terminal-excluding data" {
     content_finish(cp)?
     assert ops.len() == 2
     let inline = ops[0].inline_image ?? assert false
-    assert inline.entries.len() == 4
-    assert inline.data.len() == 4
-    assert inline.data[0] == 1
-    assert inline.data[3] == 10
+    assert inline.view().entries.len() == 4
+    assert inline.view().data.len() == 4
+    assert inline.view().data[0] == 1
+    assert inline.view().data[3] == 10
 }
+
+
