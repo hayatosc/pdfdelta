@@ -5280,24 +5280,24 @@ fn extraction_emit_glyph(
 
 /// Scanlist lookup helpers for the font/bound-font/extgstate caches.
 fn font_cache_index(cache: Vec<(FontCacheKey, CachedFont)>, key: FontCacheKey) -> Option<u64> {
-    let i: u64 = 0
-    while i < cache.len() {
+    let i = cache.len()
+    while i > 0 {
+        i -= 1
         if fontcachekey_eq(cache[i].0, key) {
             return .Some(i)
         }
-        i = i + 1
     }
     .None
 }
 
 fn font_cache_write(mut cache: Vec<(FontCacheKey, CachedFont)>, move key: FontCacheKey, move value: CachedFont) {
-    let i: u64 = 0
-    while i < cache.len() {
+    let i = cache.len()
+    while i > 0 {
+        i -= 1
         if fontcachekey_eq(cache[i].0, key) {
             cache[i].1 = value.clone()
             return
         }
-        i = i + 1
     }
     cache.push((key, value))
 }
@@ -5314,7 +5314,8 @@ fn bound_font_lookup(cache: Vec<(BoundFontKey, BoundFont)>, key: BoundFontKey) -
 /// decode_font (lines 2896-3086).
 fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8], page: u32) -> DecodedRun fails { PdfError } {
     let key = selection.cache_key.clone()
-    if font_cache_index(ext.font_cache, key).is_none() {
+    let initial_cache_index = font_cache_index(ext.font_cache, key)
+    if initial_cache_index.is_none() {
         if ext.font_cache.len() >= ext.limits.max_fonts {
             fail PdfError.LimitFonts
         }
@@ -5365,7 +5366,10 @@ fn extraction_decode_font(mut ext: Extraction, selection: BoundFont, bytes: [u8]
 
     let remaining_glyphs = txt_saturating_sub_u64(ext.limits.max_glyphs, ext.consumed_glyphs)
     let remaining_mapped_text_bytes = txt_saturating_sub_u64(ext.limits.max_total_decoded_bytes, ext.decoded_bytes)
-    let cached_index = font_cache_index(ext.font_cache, key) ?? fail PdfError.UnresolvedContent
+    let cached_index = match initial_cache_index {
+        .Some(index) => index,
+        .None => font_cache_index(ext.font_cache, key) ?? fail PdfError.UnresolvedContent,
+    }
     let font_id = ext.font_cache[cached_index].1.id
     if fontdecoder_is_type3(ext.font_cache[cached_index].1.decoder) {
         extraction_mark_encoded_image_unsupported(mut ext, page)
@@ -6708,8 +6712,7 @@ fn extraction_reserve_next_page(mut ext: Extraction, completed_pages: u64, total
         return
     }
     let average_glyphs = (ext.glyphs.len() + completed_pages - 1) / completed_pages
-    let lookahead_pages = std.num.min(total_pages, completed_pages + 8)
-    let estimated_total = std.num.min(std.u64.saturating_mul(average_glyphs, lookahead_pages), ext.limits.max_glyphs)
+    let estimated_total = std.num.min(std.u64.saturating_mul(average_glyphs, total_pages), ext.limits.max_glyphs)
     if estimated_total > ext.glyphs.len() && ext.glyphs.cap() < estimated_total {
         ext.glyphs.reserve(estimated_total - ext.glyphs.len())
     }

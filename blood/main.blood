@@ -584,31 +584,59 @@ fn flow_resolve_encoded_image_pages(
     result
 }
 
+fn flow_empty_token() -> Token {
+    Token {
+        text: "",
+        page: 0,
+        bounds: .None,
+        block: 0,
+        uncertain: false,
+        line_break_after: false,
+        font_size: .None,
+        raw: .None,
+        position: .None,
+        page_break_after: false,
+        normalization: 0,
+    }
+}
+
 fn flow_insert_image_tokens(mut stream: TokenStream, image_tokens: [(u32, str)]) {
+    if image_tokens.len() == 0 {
+        return
+    }
+    let present_pages: std.Set<u32> = std.Set.new()
+    for token in stream.tokens {
+        present_pages.insert(token.page)
+    }
+    let insertions: Vec<(u32, str)> = []
+    let inserted_pages: std.Set<u32> = std.Set.new()
     for entry in image_tokens {
-        let page = entry.0
-        let already_present = false
-        for token in stream.tokens {
-            if token.page == page {
-                already_present = true
-                break
-            }
-        }
-        if already_present {
+        if present_pages.contains(entry.0) || inserted_pages.contains(entry.0) {
             continue
         }
-        let position = stream.tokens.len()
-        for i in 0..stream.tokens.len() {
-            if stream.tokens[i].page >= page {
-                position = i
-                break
+        inserted_pages.insert(entry.0)
+        insertions.push((entry.0, entry.1.clone()))
+    }
+    if insertions.len() == 0 {
+        return
+    }
+    let original_tokens = std.mem.take(mut stream.tokens)
+    let original_sources = std.mem.take(mut stream.source_glyphs)
+    let merged_tokens: Vec<Token> = Vec.with_capacity(original_tokens.len() + insertions.len())
+    let merged_sources: Vec<Vec<u64>> = if original_sources.len() > 0 { Vec.with_capacity(original_sources.len() + insertions.len()) } else { [] }
+    let token_index: u64 = 0
+    let insertion_index: u64 = 0
+    while insertion_index < insertions.len() {
+        let page = insertions[insertion_index].0
+        while token_index < original_tokens.len() && original_tokens[token_index].page < page {
+            merged_tokens.push(std.mem.replace(mut original_tokens[token_index], flow_empty_token()))
+            if original_sources.len() > 0 {
+                merged_sources.push(std.mem.take(mut original_sources[token_index]))
             }
+            token_index += 1
         }
-        if stream.source_glyphs.len() > 0 {
-            stream.source_glyphs.insert(position, []) ?? ()
-        }
-        stream.tokens.insert(position, Token {
-            text: entry.1.clone(),
+        merged_tokens.push(Token {
+            text: insertions[insertion_index].1.clone(),
             page,
             bounds: .None,
             block: 0,
@@ -619,8 +647,21 @@ fn flow_insert_image_tokens(mut stream: TokenStream, image_tokens: [(u32, str)])
             position: .None,
             page_break_after: false,
             normalization: 0,
-        }) ?? ()
+        })
+        if original_sources.len() > 0 {
+            merged_sources.push([])
+        }
+        insertion_index += 1
     }
+    while token_index < original_tokens.len() {
+        merged_tokens.push(original_tokens[token_index].clone())
+        if original_sources.len() > 0 {
+            merged_sources.push(original_sources[token_index].clone())
+        }
+        token_index += 1
+    }
+    stream.tokens = merged_tokens
+    stream.source_glyphs = merged_sources
 }
 
 fn flow_retained_image_issues(move issues: Vec<ExtractionIssue>, resolved: [u32]) -> Vec<ExtractionIssue> {

@@ -1116,7 +1116,7 @@ pub fn reconstruct_lines(document: GlyphDocument, options: LineOptions) -> Vec<L
     } else {
         SeenGlyphIds { dense: false, bits: [], set: std.Set.new() }
     }
-    let sorted_indices: Vec<u64> = []
+    let sorted_indices: Vec<u64> = Vec.with_capacity(items.len())
     for i in 0..items.len() {
         let glyph = items[i]
         validate_glyph(glyph)?
@@ -1166,7 +1166,7 @@ pub fn reconstruct_lines(document: GlyphDocument, options: LineOptions) -> Vec<L
             },
         }
     }
-    let lines: Vec<Line> = []
+    let lines: Vec<Line> = Vec.with_capacity(working_lines.len())
     for i in 0..working_lines.len() {
         lines.push(working_line_finish(working_lines[i], items, i, options))
     }
@@ -1211,7 +1211,7 @@ pub fn reconstruct_lines_parallel(document: GlyphDocument, options: LineOptions)
             },
         }
     }
-    let working_lines: Vec<WorkingLine> = []
+    let working_lines: Vec<WorkingLine> = Vec.with_capacity(items.len())
     let page_runs: Vec<(u64, u64)> = []
     let run_start: u64 = 0
     if sorted_indices.len() > 0 {
@@ -4704,7 +4704,7 @@ fn finish_block_reconstruction(
     move partitions: Vec<(u32, u64, RegionPartition)>,
 ) -> BlockReconstruction fails { PdfError } {
     let present: Vec<bool> = std.Vec.filled(lines.len(), true)
-    let ordered: Vec<u64> = []
+    let ordered: Vec<u64> = Vec.with_capacity(lines.len())
     let partial_uncertain_line_ids: std.Set<u64> = std.Set.new()
     let positions: std.Map<u64, (u64, u64)> = std.Map.new()
     let descriptors: Vec<TrustedRunDescriptor> = []
@@ -4797,7 +4797,7 @@ fn finish_block_reconstruction(
             partial_uncertain_indices.push(index)
         }
     }
-    let stats: Vec<LineStats> = []
+    let stats: Vec<LineStats> = Vec.with_capacity(ordered.len())
     for pos in ordered {
         let stat = std.mem.replace(mut stats_master[pos], line_stats_placeholder())
         stats.push(move stat)
@@ -4805,7 +4805,7 @@ fn finish_block_reconstruction(
     let grid = build_grid_scan(stats, lines)
     let pages = page_groups(stats, lines)
     let roles = detect_repeated_margins(stats, lines, pages, options, items)
-    let body_indices: Vec<u64> = []
+    let body_indices: Vec<u64> = Vec.with_capacity(roles.len())
     for index in 0..roles.len() {
         if roles[index] == BlockRole.Body {
             body_indices.push(index)

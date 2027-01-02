@@ -328,6 +328,7 @@ fn align_segment(
     let new_boundaries: Option<[bool]> = if boundaries is .Some(pair) { .Some(pair.1) } else { Option.None }
     let work: Vec<(u64, u64, u64, u64)> = [(0, old.len(), 0, new.len())]
     let lcs_table: Vec<u64> = []
+    let lcs_table32: Vec<u32> = []
     while !work.is_empty() {
         let item = work.pop() ?? (0, 0, 0, 0)
         let old_start = item.0
@@ -362,7 +363,7 @@ fn align_segment(
             .None => false,
         }
         if small && mode == MODE_INFORMATION {
-            bounded_lcs_with_scratch(
+            bounded_lcs_auto_with_scratch(
                 old_gap,
                 new_gap,
                 weights,
@@ -370,6 +371,7 @@ fn align_segment(
                 new_base + new_start,
                 mut matches,
                 mut lcs_table,
+                mut lcs_table32,
             )
             continue
         }
@@ -406,7 +408,7 @@ fn align_segment(
         }
         if small {
             let lcs_matches: Vec<(u64, u64)> = []
-            bounded_lcs_with_scratch(
+            bounded_lcs_auto_with_scratch(
                 old_gap,
                 new_gap,
                 weights,
@@ -414,6 +416,7 @@ fn align_segment(
                 new_base + new_start,
                 mut lcs_matches,
                 mut lcs_table,
+                mut lcs_table32,
             )
             if anchored {
                 matches.append_move(move anchor_matches)
@@ -789,6 +792,114 @@ fn emit_anchor_chain(
     work.push((previous_old, old_end, previous_new, new_end))
 }
 
+fn weighted_lcs_fits_u32(old: [u32], new: [u32], weights: [u64]) -> bool {
+    let total: u64 = 0
+    let limit = if old.len() < new.len() { old } else { new }
+    for id in limit {
+        total = std.u64.saturating_add(total, token_weight(weights, id))
+        if total > 4294967295 {
+            return false
+        }
+    }
+    true
+}
+
+fn token_weight_u32(weights: [u64], id: u32) -> u32 {
+    token_weight(weights, id).to_u32()
+}
+
+fn bounded_lcs_u32_with_scratch(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+    mut table: Vec<u32>,
+) {
+    let old_len = old.len()
+    let new_len = new.len()
+    if old_len == 0 || new_len == 0 {
+        return
+    }
+    let cells_opt = small_gap_cells(old_len, new_len)
+    if cells_opt is .None {
+        return
+    }
+    let cells = cells_opt ?? 0
+    if cells > SMALL_GAP_CELL_BUDGET {
+        return
+    }
+    let width = new_len + 1
+    if table.len() < cells {
+        table.reserve(cells - table.len())
+    }
+    for _i in table.len()..cells {
+        table.push(0)
+    }
+    for j in 0..width {
+        table[old_len * width + j] = 0
+    }
+    for i in 0..(old_len + 1) {
+        table[i * width + new_len] = 0
+    }
+    for i_rev in 0..old_len {
+        let i = old_len - 1 - i_rev
+        let row = i * width
+        let next_row = row + width
+        for j_rev in 0..new_len {
+            let j = new_len - 1 - j_rev
+            let cell = row + j
+            let skip = std.num.max(table[next_row + j], table[cell + 1])
+            if old[i] == new[j] {
+                let diagonal = table[next_row + j + 1]
+                let weight = token_weight_u32(weights, old[i])
+                let take = std.u32.saturating_add(diagonal, weight)
+                table[cell] = std.num.max(take, skip)
+            } else {
+                table[cell] = skip
+            }
+        }
+    }
+    let i: u64 = 0
+    let j: u64 = 0
+    while i < old_len && j < new_len {
+        if old[i] == new[j] {
+            let diagonal = table[(i + 1) * width + j + 1]
+            let weight = token_weight_u32(weights, old[i])
+            let take = std.u32.saturating_add(diagonal, weight)
+            if table[i * width + j] == take {
+                matches.push((old_start + i, new_start + j))
+                i += 1
+                j += 1
+                continue
+            }
+        }
+        if table[(i + 1) * width + j] >= table[i * width + j + 1] {
+            i += 1
+        } else {
+            j += 1
+        }
+    }
+}
+
+fn bounded_lcs_auto_with_scratch(
+    old: [u32],
+    new: [u32],
+    weights: [u64],
+    old_start: u64,
+    new_start: u64,
+    mut matches: Vec<(u64, u64)>,
+    mut table: Vec<u64>,
+    mut table32: Vec<u32>,
+) {
+    if weighted_lcs_fits_u32(old, new, weights) {
+        bounded_lcs_u32_with_scratch(old, new, weights, old_start, new_start, mut matches, mut table32)
+    } else {
+        bounded_lcs_with_scratch(old, new, weights, old_start, new_start, mut matches, mut table)
+    }
+}
+
 /// Exact weighted LCS for small gaps, bounded by `SMALL_GAP_CELL_BUDGET`.
 fn bounded_lcs(
     old: [u32],
@@ -1140,4 +1251,30 @@ test "shifted page numbers do not outweigh words" {
     let new: Vec<u32> = [10, 415, 11, 12, 13, 14, 15, 416, 16, 417, 17, 418, 18, 19, 20, 419]
     let pairs = align(old, new)
     assert pairs.len() == old.len() - 5
+}
+
+test "u32 weighted lcs scratch matches u64 dynamic programming" {
+    for case_index in 0..128 {
+        let state = case_index * 1103515245 + 12345
+        let old_len = case_index % 5
+        let new_len = (case_index / 5) % 5
+        let old: Vec<u32> = []
+        let new: Vec<u32> = []
+        for i in 0..old_len {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            old.push(((state / 65536) % 4).to_u32())
+        }
+        for i in 0..new_len {
+            state = std.u64.wrapping_add(std.u64.wrapping_mul(state, 6364136223846793005), 1442695040888963407)
+            new.push(((state / 65536) % 4).to_u32())
+        }
+        let weights: Vec<u64> = [1, 2, 5, 9]
+        let expected: Vec<(u64, u64)> = []
+        let actual: Vec<(u64, u64)> = []
+        let expected_table: Vec<u64> = []
+        let actual_table: Vec<u32> = []
+        bounded_lcs_with_scratch(old, new, weights, 0, 0, mut expected, mut expected_table)
+        bounded_lcs_u32_with_scratch(old, new, weights, 0, 0, mut actual, mut actual_table)
+        assert actual == expected
+    }
 }

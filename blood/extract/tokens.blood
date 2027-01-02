@@ -380,6 +380,25 @@ priv fn visit_source_glyphs(source: pdfdelta.TextSource, mut out: Vec<u64>) {
 /// `pdfdelta.MappedText::for_each_referenced_glyph` specialized for the
 /// `ReferencedGlyphs` membership set: visits exactly the same ids in the same
 /// order (the order is unobservable through a membership set, but preserved).
+priv fn mark_source_glyphs(source: pdfdelta.TextSource, mut r: ReferencedGlyphs) {
+    for i in 0..text_source_atoms_len(source) {
+        match text_source_atom_at(source, i) ?? pdfdelta.TextSourceAtom.Glyph(0) {
+            .Glyph(id) => referenced_insert(mut r, id),
+            .SyntheticSpace(x, y) => {
+                referenced_insert(mut r, x)
+                referenced_insert(mut r, y)
+            },
+            .LineBreak(x, y) => {
+                referenced_insert(mut r, x)
+                referenced_insert(mut r, y)
+            },
+        }
+    }
+}
+
+/// `pdfdelta.MappedText::for_each_referenced_glyph` specialized for the
+/// `ReferencedGlyphs` membership set: visits exactly the same ids in the same
+/// order (the order is unobservable through a membership set, but preserved).
 priv fn mark_referenced_glyphs(m: pdfdelta.MappedText, mut r: ReferencedGlyphs) {
     let scalar_count = std.text.char_count(m.text)
     for i in 0..m.source_map.len() {
@@ -387,22 +406,14 @@ priv fn mark_referenced_glyphs(m: pdfdelta.MappedText, mut r: ReferencedGlyphs) 
         // so the empty whole-text range contains none and a non-empty one
         // contains all of them.
         if m.source_map[i].output_range.start < scalar_count {
-            let ids: Vec<u64> = []
-            visit_source_glyphs(m.source_map[i].source, mut ids)
-            for id in ids {
-                referenced_insert(mut r, id)
-            }
+            mark_source_glyphs(m.source_map[i].source, mut r)
         }
     }
     for i in 0..m.unmapped.len() {
         let si = m.unmapped[i].scalar_index
         let in_range = if scalar_count == 0 { si == 0 } else { si < scalar_count }
         if in_range {
-            let ids: Vec<u64> = []
-            visit_source_glyphs(m.unmapped[i].source, mut ids)
-            for id in ids {
-                referenced_insert(mut r, id)
-            }
+            mark_source_glyphs(m.unmapped[i].source, mut r)
         }
     }
 }
@@ -862,47 +873,76 @@ pub fn tokens_from_normalized(
 /// output of `normalize_blocks_for_diff` rather than the inputs of the
 /// layout reconstruction. Everything after that call replicates lib.rs
 /// exactly, including error order.
-priv fn stream_from_layout(
-    visible: GlyphDocument,
-    glyphs: GlyphLookup,
-    conservation: Conservation,
-    blocks: [pdfdelta.ComparableBlock],
-    strip_furniture: bool,
-    retain_sources: bool,
-) -> TokenStream fails { pdfdelta.PdfError } {
-    let block_count = blocks.len()
-    let tokens: Vec<pdfdelta.Token> = []
-    let source_glyphs: Vec<Vec<u64>> = []
-    let referenced = referenced_glyphs_new(glyphs, visible.items.len())
-    for index in 0..blocks.len() {
-        let bt = block_tokens(index, blocks[index], glyphs, visible.items, retain_sources)?
-        let block_tokens_out = bt.0
-        let block_sources = bt.1
-        if block_tokens_out.len() > 0 {
-            // A block boundary is always at least a line boundary, so the last
-            // token keeps the line-break evidence without a within-block offset.
-            block_tokens_out[block_tokens_out.len() - 1].line_break_after = true
-        }
-        if tokens.len() > 0 && block_tokens_out.len() > 0 {
-            let previous_page = tokens[tokens.len() - 1].page
-            let next_page = block_tokens_out[0].page
-            if previous_page != next_page {
-                tokens[tokens.len() - 1].page_break_after = true
-            }
-        }
-        // Canonical text is what tokenisation sees; white-space scalars are
-        // included so their source glyphs are accounted for even though they
-        // never become tokens themselves.
-        mark_referenced_glyphs(blocks[index].text.canonical, mut referenced)
-        tokens.append_move(move block_tokens_out)
-        if retain_sources {
-            source_glyphs.append_move(move block_sources)
+priv fn count_block_output_tokens(tokens: [(pdfdelta.ComparableToken, pdfdelta.TextSource)]) -> u64 {
+    let count: u64 = 0
+    let index: u64 = 0
+    while index < tokens.len() {
+        match tokens[index].0 {
+            .Unmapped { .. } => {
+                count += 1
+                index += 1
+            },
+            .Scalar(scalar) => {
+                if scalar_is_whitespace(scalar) {
+                    index += 1
+                } else {
+                    count += 1
+                    let is_word = scalar_is_alphanumeric(scalar) && !is_cjk_scalar(scalar)
+                    index += 1
+                    if is_word {
+                        let merging = true
+                        while merging && index < tokens.len() {
+                            match tokens[index].0 {
+                                .Scalar(next) => {
+                                    if !scalar_is_alphanumeric(next) || is_cjk_scalar(next) {
+                                        merging = false
+                                    } else {
+                                        index += 1
+                                    }
+                                },
+                                .Unmapped { .. } => {
+                                    merging = false
+                                },
+                            }
+                        }
+                    }
+                }
+            },
         }
     }
+    count
+}
 
-    // Every visible glyph is either referenced by a block source or emitted by
-    // the fallback below, so the fallback must visit exactly the unreferenced
-    // glyphs, in content-stream order.
+priv fn estimate_block_output_tokens(mapped: pdfdelta.MappedText) -> u64 {
+    let count: u64 = mapped.unmapped.len()
+    let in_word = false
+    for scalar: u32 in mapped.text.chars() {
+        if scalar_is_whitespace(scalar) {
+            in_word = false
+        } else {
+            let word = scalar_is_alphanumeric(scalar) && !is_cjk_scalar(scalar)
+            if word {
+                if !in_word {
+                    count += 1
+                }
+            } else {
+                count += 1
+            }
+            in_word = word
+        }
+    }
+    count
+}
+
+priv fn finish_stream_from_tokens(
+    visible: GlyphDocument,
+    conservation: Conservation,
+    block_count: u64,
+    strip_furniture: bool,
+    move tokens: Vec<pdfdelta.Token>,
+    move source_glyphs: Vec<Vec<u64>>,
+    referenced: ReferencedGlyphs,
+) -> TokenStream {
     let fallback: Map<u32, Vec<(pdfdelta.Token, u64)>> = Map.new()
     for i in 0..visible.items.len() {
         let glyph = visible.items[i]
@@ -917,7 +957,7 @@ priv fn stream_from_layout(
     let tokens2 = merged.0
     let sources2 = merged.1
     if strip_furniture {
-        let split_result = furniture_split(tokens2, sources2)
+        let split_result = furniture_split(move tokens2, move sources2)
         return TokenStream {
             tokens: split_result.0,
             source_glyphs: split_result.1,
@@ -933,6 +973,95 @@ priv fn stream_from_layout(
     }
 }
 
+priv fn stream_from_layout(
+    visible: GlyphDocument,
+    glyphs: GlyphLookup,
+    conservation: Conservation,
+    blocks: [pdfdelta.ComparableBlock],
+    strip_furniture: bool,
+    retain_sources: bool,
+) -> TokenStream fails { pdfdelta.PdfError } {
+    let block_count = blocks.len()
+    let token_upper_bound: u64 = 0
+    for block in blocks {
+        token_upper_bound += estimate_block_output_tokens(block.text.canonical)
+    }
+    let tokens: Vec<pdfdelta.Token> = Vec.with_capacity(token_upper_bound)
+    let source_glyphs: Vec<Vec<u64>> = if retain_sources { Vec.with_capacity(token_upper_bound) } else { [] }
+    let referenced = referenced_glyphs_new(glyphs, visible.items.len())
+    for index in 0..blocks.len() {
+        let bt = block_tokens(index, blocks[index], glyphs, visible.items, retain_sources)?
+        let block_tokens_out = bt.0
+        let block_sources = bt.1
+        if block_tokens_out.len() > 0 {
+            block_tokens_out[block_tokens_out.len() - 1].line_break_after = true
+        }
+        if tokens.len() > 0 && block_tokens_out.len() > 0 {
+            let previous_page = tokens[tokens.len() - 1].page
+            let next_page = block_tokens_out[0].page
+            if previous_page != next_page {
+                tokens[tokens.len() - 1].page_break_after = true
+            }
+        }
+        mark_referenced_glyphs(blocks[index].text.canonical, mut referenced)
+        tokens.append_move(move block_tokens_out)
+        if retain_sources {
+            source_glyphs.append_move(move block_sources)
+        }
+    }
+
+    finish_stream_from_tokens(visible, conservation, block_count, strip_furniture, move tokens, move source_glyphs, referenced)
+}
+
+
+
+priv fn stream_from_layout_parallel(
+    visible: GlyphDocument,
+    glyphs: GlyphLookup,
+    conservation: Conservation,
+    blocks: [pdfdelta.ComparableBlock],
+    strip_furniture: bool,
+    retain_sources: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let block_count = blocks.len()
+    let token_upper_bound: u64 = 0
+    for block in blocks {
+        token_upper_bound += estimate_block_output_tokens(block.text.canonical)
+    }
+    let tokens: Vec<pdfdelta.Token> = Vec.with_capacity(token_upper_bound)
+    let source_glyphs: Vec<Vec<u64>> = if retain_sources { Vec.with_capacity(token_upper_bound) } else { [] }
+    let referenced = referenced_glyphs_new(glyphs, visible.items.len())
+    let block_indices: Vec<u64> = Vec.with_capacity(blocks.len())
+    for index in 0..blocks.len() {
+        block_indices.push(index)
+    }
+    let block_results = std.tasks.par_map_dynamic(block_indices.view_of(), 8) { block_index: u64 =>
+        try { block_tokens(block_index, blocks[block_index], glyphs, visible.items, retain_sources)? }
+    }
+    let block_index: u64 = 0
+    for block_result in move block_results {
+        let bt = block_result?
+        let block_tokens_out = bt.0
+        let block_sources = bt.1
+        if block_tokens_out.len() > 0 {
+            block_tokens_out[block_tokens_out.len() - 1].line_break_after = true
+        }
+        if tokens.len() > 0 && block_tokens_out.len() > 0 {
+            let previous_page = tokens[tokens.len() - 1].page
+            let next_page = block_tokens_out[0].page
+            if previous_page != next_page {
+                tokens[tokens.len() - 1].page_break_after = true
+            }
+        }
+        mark_referenced_glyphs(blocks[block_index].text.canonical, mut referenced)
+        tokens.append_move(move block_tokens_out)
+        if retain_sources {
+            source_glyphs.append_move(move block_sources)
+        }
+        block_index += 1
+    }
+    finish_stream_from_tokens(visible, conservation, block_count, strip_furniture, move tokens, move source_glyphs, referenced)
+}
 
 pub fn clone_conservation(c: Conservation) -> Conservation {
     let pages: Vec<PageConservation> = []
@@ -1208,8 +1337,9 @@ priv fn block_tokens(
     let break_after = break_flags_option(tokens, block.text.line_breaks)
     let page_break_after = break_flags_option(tokens, block.text.page_breaks)
     let fallback_page: u32 = if block.text.pages.len() > 0 { block.text.pages[0] } else { 0 }
-    let out: Vec<pdfdelta.Token> = []
-    let out_sources: Vec<Vec<u64>> = []
+    let output_count = count_block_output_tokens(std.Vec.view_of(tokens))
+    let out: Vec<pdfdelta.Token> = Vec.with_capacity(output_count)
+    let out_sources: Vec<Vec<u64>> = if retain_sources { Vec.with_capacity(output_count) } else { [] }
     let index: u64 = 0
     while index < tokens.len() {
         match tokens[index].0 {
@@ -1446,8 +1576,8 @@ priv fn selected_text_covers(s: SelectedText, relative: f64) -> bool {
 
 /// `furniture::split`: splits repeated furniture lines out of `tokens`.
 priv fn furniture_split(
-    tokens: [pdfdelta.Token],
-    source_glyphs: [Vec<u64>],
+    move tokens: Vec<pdfdelta.Token>,
+    move source_glyphs: Vec<Vec<u64>>,
 ) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
     let empty_bands: Map<u32, Vec<(f64, f64)>> = Map.new()
     let empty_extra: Set<str> = Set.new()
@@ -1458,8 +1588,8 @@ priv fn furniture_split(
 /// `furniture::split_pair`: splits furniture jointly over both documents of
 /// one comparison.
 pub fn furniture_split_pair(
-    old: TokenStream,
-    new: TokenStream,
+    move old: TokenStream,
+    move new: TokenStream,
     old_bands: Map<u32, Vec<(f64, f64)>>,
     new_bands: Map<u32, Vec<(f64, f64)>>,
 ) -> (TokenStream, TokenStream) {
@@ -1487,20 +1617,22 @@ pub fn furniture_split_pair(
     merge_selection(mut old_selection, old_extra_sel.1)
     merge_selection(mut new_selection, new_extra_sel.1)
     let joint = join_selections(old_selection, new_selection)
-    let old_applied = apply_selection(old.tokens, old.source_glyphs, old_records, joint)
-    let new_applied = apply_selection(new.tokens, new.source_glyphs, new_records, joint)
+    let old_conservation = clone_conservation(old.conservation)
+    let new_conservation = clone_conservation(new.conservation)
+    let old_applied = apply_selection(move old.tokens, move old.source_glyphs, old_records, joint)
+    let new_applied = apply_selection(move new.tokens, move new.source_glyphs, new_records, joint)
     (
         TokenStream {
             tokens: old_applied.0,
             source_glyphs: old_applied.1,
             furniture: old_applied.2,
-            conservation: clone_conservation(old.conservation),
+            conservation: old_conservation,
         },
         TokenStream {
             tokens: new_applied.0,
             source_glyphs: new_applied.1,
             furniture: new_applied.2,
-            conservation: clone_conservation(new.conservation),
+            conservation: new_conservation,
         },
     )
 }
@@ -1740,8 +1872,8 @@ priv fn line_records(tokens: [pdfdelta.Token], bands: Map<u32, Vec<(f64, f64)>>)
 
 /// Removes the selected records and reports the removed furniture families.
 priv fn apply_selection(
-    tokens: [pdfdelta.Token],
-    source_glyphs: [Vec<u64>],
+    move tokens: Vec<pdfdelta.Token>,
+    move source_glyphs: Vec<Vec<u64>>,
     records: [LineRecord],
     selection: Map<str, SelectedText>,
 ) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
@@ -1761,15 +1893,7 @@ priv fn apply_selection(
         }
     }
     if removed_indices.len() == 0 {
-        let out_tokens: Vec<pdfdelta.Token> = []
-        for i in 0..tokens.len() {
-            out_tokens.push(clone_token(tokens[i]))
-        }
-        let out_sources: Vec<Vec<u64>> = []
-        for i in 0..source_glyphs.len() {
-            out_sources.push(clone_glyph_ids(source_glyphs[i]))
-        }
-        return (out_tokens, out_sources, [])
+        return (tokens, source_glyphs, [])
     }
     // Group removed indices by masked text; iteration is sorted by text
     // exactly like Rust's BTreeMap.
@@ -1820,7 +1944,7 @@ priv fn apply_selection(
             })
         }
     }
-    apply_plan(tokens, source_glyphs, removed, move furniture)
+    apply_plan(move tokens, move source_glyphs, removed, move furniture)
 }
 
 priv fn sorted_str_keys(m: Map<str, Vec<u64>>) -> Vec<str> {
@@ -1953,8 +2077,8 @@ priv fn split_digit_runs(text: str) -> Vec<(bool, str)> {
 
 /// Removes planned furniture tokens and keeps the trailing break evidence.
 priv fn apply_plan(
-    tokens: [pdfdelta.Token],
-    source_glyphs: [Vec<u64>],
+    move tokens: Vec<pdfdelta.Token>,
+    move source_glyphs: Vec<Vec<u64>>,
     removed: [bool],
     move furniture: Vec<FurnitureLine>,
 ) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>, Vec<FurnitureLine>) {
@@ -1974,23 +2098,29 @@ priv fn apply_plan(
     // (masked text ascending, then signature ascending), so this stable sort
     // is deterministic — see the report for the residual deviation.
     furniture.sort_by { left, right => std.text.cmp(left.text, right.text) }
-    let kept: Vec<pdfdelta.Token> = []
-    let kept_sources: Vec<Vec<u64>> = []
+    let kept: Vec<pdfdelta.Token> = Vec.with_capacity(tokens.len())
+    let kept_sources: Vec<Vec<u64>> = if source_glyphs.len() > 0 { Vec.with_capacity(source_glyphs.len()) } else { [] }
     let kept_last: u64 = 0
     let have_last = false
-    for index in 0..tokens.len() {
-        if removed[index] {
-            continue
+    let token_count = tokens.len()
+    let index: u64 = 0
+    for token in move tokens {
+        if !removed[index] {
+            kept.push(token)
+            kept_last = kept.len() - 1
+            have_last = true
         }
-        kept.push(clone_token(tokens[index]))
-        if source_glyphs.len() > 0 {
-            kept_sources.push(clone_glyph_ids(source_glyphs[index]))
+        index += 1
+    }
+    let source_index: u64 = 0
+    for glyphs in move source_glyphs {
+        if !removed[source_index] {
+            kept_sources.push(glyphs)
         }
-        kept_last = kept.len() - 1
-        have_last = true
+        source_index += 1
     }
     if have_last {
-        kept[kept_last].line_break_after = kept[kept_last].line_break_after || removed[tokens.len() - 1]
+        kept[kept_last].line_break_after = kept[kept_last].line_break_after || removed[token_count - 1]
     }
     (kept, kept_sources, furniture)
 }
@@ -2790,7 +2920,9 @@ test "stream from layout marks page breaks between blocks" {
         })
     }
     second.text.canonical.source_map = entries
-    let stream = stream_from_layout(copy_glyph_document(all), lookup, conservation_of(copy_glyph_document(all)), [first, second], false, false)?
+    let stream = provide { std.tasks.PoolTasks } {
+        stream_from_layout(copy_glyph_document(all), lookup, conservation_of(copy_glyph_document(all)), [first, second], false, false)?
+    }
     assert stream.tokens.len() == 2
     assert stream.tokens[0].text == "abc"
     assert stream.tokens[0].page == 0
@@ -2820,7 +2952,9 @@ test "stream fallback emits unreferenced glyphs in content order" {
     // Block references only glyph 1.
     let block = simple_block("a", 1, [0])
     let visible = visible_document(copy_glyph_document(all))
-    let stream = stream_from_layout(visible, lookup, conservation_of(visible), [block], false, false)?
+    let stream = provide { std.tasks.PoolTasks } {
+        stream_from_layout(visible, lookup, conservation_of(visible), [block], false, false)?
+    }
     // "a" from the block; then "xy", "!", "q", and the synthetic unmapped
     // token, all in content-stream order.
     assert token_texts(stream.tokens) == ["a", "xy", "!", "q", "￼program:010203:7"]
@@ -3587,7 +3721,7 @@ fn token_stream_from_normalized_inputs_options(
     let filtered = visible_document(move visible)
     let glyphs = glyph_lookup_new(filtered.items)
     let conservation = conservation_of(filtered)
-    stream_from_layout(filtered, glyphs, conservation, comparable, strip_furniture, false)?
+    stream_from_layout_parallel(filtered, glyphs, conservation, comparable, strip_furniture, false)?
 }
 
 fn token_stream_from_normalized_inputs(
@@ -3627,7 +3761,7 @@ pub fn token_stream_from_visible_layout_inputs_parallel_options(
     let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, lines, layout_blocks)?
     let glyphs = glyph_lookup_new(visible.items)
     let conservation = conservation_of(visible)
-    stream_from_layout(visible, glyphs, conservation, comparable, strip_furniture, false)?
+    stream_from_layout_parallel(visible, glyphs, conservation, comparable, strip_furniture, false)?
 }
 
 pub fn token_stream_from_layout_inputs_parallel_options(

@@ -1178,14 +1178,14 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore, expand_object_st
                                                 store.dropped_objstreams.push((got.0, got.1, dict.clone(), std.slice.to_vec(content)))
                                                 false
                                             } else {
-                                                for member in list {
+                                                for member in move list {
                                                     let owner = compressed_containers.get(member.0.to_u64()) ?? 4294967295
                                                     let owned = owner == 4294967295 || owner == got.0
                                                     if !owned {
                                                         continue
                                                     }
                                                     if budget_charge(mut store) {
-                                                        objstm_members.push(member.clone())
+                                                        objstm_members.push(member)
                                                     }
                                                 }
                                                 false
@@ -1221,10 +1221,10 @@ fn load_objects(data: [u8], ctx: ParseCtx, mut store: ObjStore, expand_object_st
     if store.budget_error.is_some() {
         fail (store.budget_error ?? PdfError.LimitObjects)
     }
-    for member in objstm_members {
+    for member in move objstm_members {
         let key = obj_key(member.0, 0)
         if !store.objects.contains(key) {
-            store.objects.insert(key, member.1.clone())
+            store.objects.insert(key, member.1)
         }
     }
     for ds in deferred_streams {

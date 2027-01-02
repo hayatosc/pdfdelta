@@ -6792,13 +6792,13 @@ fn norm_canonical_breaks(tokens: [(ComparableToken, TextSource)], following_glyp
 
 fn norm_raw_token_texts(block: BlockText, tokens: [(ComparableToken, TextSource)]) -> Vec<Option<str>> {
     // byte offsets of each char plus final len
-    let offsets: Vec<u64> = []
+    let offsets: Vec<u64> = Vec.with_capacity(block.raw.text.len() + 1)
     for pair in std.text.char_indices(block.raw.text) {
         offsets.push(pair.0)
     }
     offsets.push(block.raw.text.len())
     let raw_len = offsets.len() - 1
-    let ranges: Vec<Option<(u64, u64)>> = []
+    let ranges: Vec<Option<(u64, u64)>> = Vec.with_capacity(tokens.len())
     let entry_index: u64 = 0
     for pair in tokens {
         let (token, source) = pair
@@ -6857,7 +6857,7 @@ fn norm_raw_token_texts(block: BlockText, tokens: [(ComparableToken, TextSource)
         }
     }
 
-    let out: Vec<Option<str>> = []
+    let out: Vec<Option<str>> = Vec.with_capacity(ranges.len())
     for range in ranges {
         match range {
             .Some((start, end)) => {
@@ -6872,14 +6872,14 @@ fn norm_raw_token_texts(block: BlockText, tokens: [(ComparableToken, TextSource)
 }
 
 fn norm_normalization_masks(tokens: [(ComparableToken, TextSource)], events: [NormalizationEvent]) -> Vec<u8> {
-    let masks: Vec<u8> = []
+    let masks: Vec<u8> = Vec.with_capacity(tokens.len())
     for _i in 0..tokens.len() {
         masks.push(0)
     }
     if events.len() == 0 {
         return masks
     }
-    let ranges: Vec<(u64, u64)> = []
+    let ranges: Vec<(u64, u64)> = Vec.with_capacity(tokens.len())
     let scalar: u64 = 0
     for pair in tokens {
         let (token, _) = pair
