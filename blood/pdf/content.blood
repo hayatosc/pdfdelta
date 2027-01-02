@@ -165,20 +165,28 @@ pub fn content_parser_new(move limits: ContentLimits, max_operators: u64, max_op
     }
 }
 
-fn content_parser_operand_vector(mut cp: ContentParser) -> Vec<Operand> {
+fn operand_vector_pool_pop(mut pool: Vec<Vec<Operand>>) -> Vec<Operand> {
     let out: Vec<Operand> = []
-    if cp.operand_pool.len() > 0 {
-        out = cp.operand_pool.pop() ?? []
+    if pool.len() > 0 {
+        out = pool.pop() ?? []
     }
     out
 }
 
-pub fn content_parser_recycle_operand_vector(mut cp: ContentParser, move operands: Vec<Operand>) {
-    if cp.operand_pool.len() >= 16384 || operands.cap() > 16 {
+fn operand_vector_pool_push(mut pool: Vec<Vec<Operand>>, move operands: Vec<Operand>) {
+    if pool.len() >= 16384 || operands.cap() > 128 {
         return
     }
     operands.clear()
-    cp.operand_pool.push(move operands)
+    pool.push(move operands)
+}
+
+fn content_parser_operand_vector(mut cp: ContentParser) -> Vec<Operand> {
+    operand_vector_pool_pop(mut cp.operand_pool)
+}
+
+pub fn content_parser_recycle_operand_vector(mut cp: ContentParser, move operands: Vec<Operand>) {
+    operand_vector_pool_push(mut cp.operand_pool, move operands)
 }
 
 pub fn content_parser_take_operand_pool(mut cp: ContentParser) -> Vec<Vec<Operand>> {
@@ -473,6 +481,7 @@ fn parse_operand(
     mut lx: Lexer,
     depth: u64,
     mut operand_budget: Budget,
+    mut vector_pool: Vec<Vec<Operand>>,
 ) -> Operand fails { PdfError } {
     budget_reserve(mut operand_budget)?
     match lx_peek(lx) {
@@ -487,14 +496,14 @@ fn parse_operand(
         },
         .Some(60) => {
             if lx.position + 1 < lx.input.len() && lx.input[lx.position + 1] == 60 {
-                parse_dictionary(limits, mut lx, depth, mut operand_budget)?
+                parse_dictionary(limits, mut lx, depth, mut operand_budget, mut vector_pool)?
             } else {
                 check_depth(limits, depth + 1)?
                 let s = parse_hex_string_op(limits, mut lx)?
                 Operand.PdfString(s)
             }
         },
-        .Some(91) => parse_array(limits, mut lx, depth, mut operand_budget)?,
+        .Some(91) => parse_array(limits, mut lx, depth, mut operand_budget, mut vector_pool)?,
         .Some(_) => {
             let token = read_regular_token_view(mut lx)?
             match keyword_operand(token) {
@@ -511,10 +520,11 @@ fn parse_array(
     mut lx: Lexer,
     depth: u64,
     mut operand_budget: Budget,
+    mut vector_pool: Vec<Vec<Operand>>,
 ) -> Operand fails { PdfError } {
     check_depth(limits, depth + 1)?
     lx.position += 1
-    let values: Vec<Operand> = []
+    let values = operand_vector_pool_pop(mut vector_pool)
     loop {
         lx_skip_space_and_comments(mut lx)
         match lx_peek(lx) {
@@ -523,7 +533,7 @@ fn parse_array(
                 return Operand.Array(values)
             },
             .Some(_) => {
-                let value = parse_operand(limits, mut lx, depth + 1, mut operand_budget)?
+                let value = parse_operand(limits, mut lx, depth + 1, mut operand_budget, mut vector_pool)?
                 if values.len() >= limits.max_array_elements {
                     fail PdfError.LimitContentNodes
                 }
@@ -539,6 +549,7 @@ fn parse_dictionary(
     mut lx: Lexer,
     depth: u64,
     mut operand_budget: Budget,
+    mut vector_pool: Vec<Vec<Operand>>,
 ) -> Operand fails { PdfError } {
     check_depth(limits, depth + 1)?
     lx.position += 2
@@ -566,7 +577,7 @@ fn parse_dictionary(
         if lx_peek(lx).is_none() {
             lx.incomplete_dictionary = true
         }
-        let value = parse_operand(limits, mut lx, depth + 1, mut operand_budget)?
+        let value = parse_operand(limits, mut lx, depth + 1, mut operand_budget, mut vector_pool)?
         if entries.len() >= limits.max_operand_stack {
             fail PdfError.LimitContentNodes
         }
@@ -577,7 +588,7 @@ fn parse_dictionary(
 /// Skips an inline image, returning the SHA-256 digest of the dictionary
 /// plus data region and the declared pixel count when both dimensions were
 /// integral.
-fn skip_inline_image(limits: ContentLimits, mut lx: Lexer, mut operand_budget: Budget) -> (Vec<u8>, std.Option<u64>, InlineImageData) fails { PdfError } {
+fn skip_inline_image(limits: ContentLimits, mut lx: Lexer, mut operand_budget: Budget, mut vector_pool: Vec<Vec<Operand>>) -> (Vec<u8>, std.Option<u64>, InlineImageData) fails { PdfError } {
     let start = lx.position
     let key: std.Option<Vec<u8>> = .None
     let entries: Vec<(Vec<u8>, Operand)> = []
@@ -610,7 +621,7 @@ fn skip_inline_image(limits: ContentLimits, mut lx: Lexer, mut operand_budget: B
                 key = .Some(name)
             }
         } else if starts_operand(byte) {
-            let value = parse_operand(limits, mut lx, 0, mut operand_budget)?
+            let value = parse_operand(limits, mut lx, 0, mut operand_budget, mut vector_pool)?
             match key.clone() {
                 .Some(name) => {
                     entries.push((name.clone(), value.clone()))
@@ -739,7 +750,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer, mut operations: Ve
             let checkpoint_remaining = cp.operand_budget.remaining
             let checkpoint_operands = cp.pending_operands.len()
             let parsed: std.Option<Operand> = try {
-                .Some(parse_operand(cp.limits, mut lx, 0, mut cp.operand_budget)?)
+                .Some(parse_operand(cp.limits, mut lx, 0, mut cp.operand_budget, mut cp.operand_pool)?)
             } catch {
                 PdfError.UnresolvedContent {} => {
                     if lx.incomplete_dictionary {
@@ -806,7 +817,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer, mut operations: Ve
                     let pending = std.mem.replace(mut cp.pending_operands, [])
                     content_parser_recycle_operand_vector(mut cp, move pending)
                     let operator_token = operator_bytes_new(token)
-                    let (digest, pixels, inline_image) = skip_inline_image(cp.limits, mut lx, mut cp.operand_budget)?
+                    let (digest, pixels, inline_image) = skip_inline_image(cp.limits, mut lx, mut cp.operand_budget, mut cp.operand_pool)?
                     match pixels {
                         .Some(p) => max_inline_image_pixels = std.num.max(max_inline_image_pixels, p),
                         .None => {},

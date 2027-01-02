@@ -2029,6 +2029,33 @@ fn op_is_path_part(op: OperatorBytes) -> bool {
     false
 }
 
+fn recycle_operand_arrays(move operand: Operand, mut parser: ContentParser) {
+    match operand {
+        Operand.Array(values) => {
+            while values.len() > 0 {
+                let nested = values.pop() ?? Operand.Null
+                recycle_operand_arrays(move nested, mut parser)
+            }
+            content_parser_recycle_operand_vector(mut parser, move values)
+        },
+        Operand.Dictionary(entries) => {
+            while entries.len() > 0 {
+                let entry = entries.pop() ?? ([], Operand.Null)
+                recycle_operand_arrays(move entry.1, mut parser)
+            }
+        },
+        _ => {},
+    }
+}
+
+fn recycle_operation_operand_vector(move operands: Vec<Operand>, mut parser: ContentParser) {
+    while operands.len() > 0 {
+        let operand = operands.pop() ?? Operand.Null
+        recycle_operand_arrays(move operand, mut parser)
+    }
+    content_parser_recycle_operand_vector(mut parser, move operands)
+}
+
 /// FrozenPath::validation_work is part of the clipping engine; the exact
 /// formula lives in pdftextstubs.blood for now.
 /// interpret_stream (lines 1107-1222).
@@ -2051,7 +2078,6 @@ fn extraction_interpret_stream(
     extraction_sync_budgets(mut ext, parser)
     parse_result?
     let operations = operations_scratch
-    let recycled_operand_vecs: Vec<Vec<Operand>> = []
     let run: Vec<(u64, Matrix)> = []
     let released: u64 = 0
     let invocation = ext.stream_invocations
@@ -2137,7 +2163,7 @@ fn extraction_interpret_stream(
         let keep_from = if run.len() == 1 { run[0].0 } else { index }
         let ri = released
         while ri < keep_from {
-            recycled_operand_vecs.push(std.mem.replace(mut operations[ri].operands, []))
+            recycle_operation_operand_vector(std.mem.replace(mut operations[ri].operands, []), mut parser)
             operations[ri].operator = operator_bytes_empty()
             ri = ri + 1
         }
@@ -2158,16 +2184,13 @@ fn extraction_interpret_stream(
         if run.len() == 0 {
             let ei = released
             while ei <= index {
-                recycled_operand_vecs.push(std.mem.replace(mut operations[ei].operands, []))
+                recycle_operation_operand_vector(std.mem.replace(mut operations[ei].operands, []), mut parser)
                 operations[ei].operator = operator_bytes_empty()
                 ei = ei + 1
             }
             released = index + 1
         }
         index = index + 1
-    }
-    for operands in move recycled_operand_vecs {
-        content_parser_recycle_operand_vector(mut parser, move operands)
     }
     operations.clear()
     ext.operations_scratch = operations
