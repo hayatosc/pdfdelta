@@ -1027,7 +1027,7 @@ fn reconstruct_spaces(
     spaces
 }
 
-fn working_line_finish(line: WorkingLine, items: [Glyph], id: u64, options: LineOptions) -> Line {
+fn working_line_finish(move line: WorkingLine, items: [Glyph], id: u64, options: LineOptions) -> Line {
     let text_direction = classify_text_direction(items, line.glyphs)
     let first_render_order = items[line.glyphs[0]].render_order
     let last_render_order = items[line.glyphs[0]].render_order
@@ -1041,7 +1041,7 @@ fn working_line_finish(line: WorkingLine, items: [Glyph], id: u64, options: Line
         }
     }
     let direction = line.direction
-    let sorted_glyph_indices = line.glyphs.clone()
+    let sorted_glyph_indices = move line.glyphs
     sorted_glyph_indices.sort_by { left, right =>
         let lc = projected_center(glyph_layout_rect(items[left]), direction)
         let rc = projected_center(glyph_layout_rect(items[right]), direction)
@@ -1167,8 +1167,10 @@ pub fn reconstruct_lines(document: GlyphDocument, options: LineOptions) -> Vec<L
         }
     }
     let lines: Vec<Line> = Vec.with_capacity(working_lines.len())
-    for i in 0..working_lines.len() {
-        lines.push(working_line_finish(working_lines[i], items, i, options))
+    let line_id: u64 = 0
+    for working_line in move working_lines {
+        lines.push(working_line_finish(move working_line, items, line_id, options))
+        line_id += 1
     }
     lines
 }
@@ -1189,7 +1191,7 @@ pub fn reconstruct_lines_parallel(document: GlyphDocument, options: LineOptions)
     } else {
         SeenGlyphIds { dense: false, bits: [], set: std.Set.new() }
     }
-    let sorted_indices: Vec<u64> = []
+    let sorted_indices: Vec<u64> = Vec.with_capacity(items.len())
     for i in 0..items.len() {
         let glyph = items[i]
         validate_glyph(glyph)?
@@ -1211,7 +1213,7 @@ pub fn reconstruct_lines_parallel(document: GlyphDocument, options: LineOptions)
             },
         }
     }
-    let working_lines: Vec<WorkingLine> = Vec.with_capacity(items.len())
+    let working_lines: Vec<WorkingLine> = Vec.with_capacity(items.len() / 8 + 1)
     let page_runs: Vec<(u64, u64)> = []
     let run_start: u64 = 0
     if sorted_indices.len() > 0 {
@@ -1250,9 +1252,11 @@ pub fn reconstruct_lines_parallel(document: GlyphDocument, options: LineOptions)
             },
         }
     }
-    let lines: Vec<Line> = []
-    for i in 0..working_lines.len() {
-        lines.push(working_line_finish(working_lines[i], items, i, options))
+    let lines: Vec<Line> = Vec.with_capacity(working_lines.len())
+    let line_id: u64 = 0
+    for working_line in move working_lines {
+        lines.push(working_line_finish(move working_line, items, line_id, options))
+        line_id += 1
     }
     lines
 }
@@ -4840,13 +4844,15 @@ fn finish_block_reconstruction(
         }
     }
     pending.sort_by { a, b => cmp_u64_layout(a.order, b.order) }
-    let blocks: Vec<Block> = []
-    for i in 0..pending.len() {
+    let blocks: Vec<Block> = Vec.with_capacity(pending.len())
+    let next_block_id: u64 = 0
+    for pending_block in move pending {
         blocks.push(Block {
-            id: i,
-            lines: pending[i].lines.clone(),
-            role: pending[i].role,
+            id: next_block_id,
+            lines: move pending_block.lines,
+            role: pending_block.role,
         })
+        next_block_id += 1
     }
     let trusted_run_intervals = block_trusted_run_intervals(blocks, positions)
     populate_trusted_run_descriptors(mut descriptors, blocks, trusted_run_intervals, positions, lines)?
