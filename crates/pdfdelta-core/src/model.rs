@@ -17,7 +17,7 @@ pub struct Rect {
 }
 
 /// Deterministic Euclidean length used wherever extraction behavior depends on
-/// a floating-point result. This is the corrected-fused MyHypot4 algorithm
+/// a floating-point result. This is the corrected-fused `MyHypot4` algorithm
 /// from Carlos F. Borges, "An Improved Algorithm for hypot(a,b)"
 /// (<https://arxiv.org/abs/1904.09481>), with power-of-two scaling for extreme
 /// operands.

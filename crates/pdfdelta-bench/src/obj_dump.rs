@@ -47,13 +47,12 @@ fn strict_zlib_valid(input: &[u8], max_output: usize) -> bool {
             return false;
         }
         let produced_before = decoder.total_out();
-        let status = match decoder.decompress(
+        let Ok(status) = decoder.decompress(
             &input[consumed_before..],
             &mut buffer,
             FlushDecompress::None,
-        ) {
-            Ok(status) => status,
-            Err(_) => return false,
+        ) else {
+            return false;
         };
         let consumed = usize::try_from(decoder.total_in()).unwrap_or(usize::MAX) - consumed_before;
         let produced = decoder.total_out() - produced_before;

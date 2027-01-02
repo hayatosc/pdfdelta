@@ -611,6 +611,7 @@ name = "pdfdelta-bench"
 version = "0.1.0"
 dependencies = [
  "clap",
+ "flate2",
  "lopdf",
  "pdfdelta-core",
  "pdfdelta-diff",
