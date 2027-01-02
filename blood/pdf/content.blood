@@ -680,7 +680,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
         if byte == 93 || byte == 41 || byte == 62 {
             fail content_unresolved(lx.position, "unexpected closing delimiter")
         }
-        let token = read_regular_token(mut lx)?
+        let token = read_regular_token_view(mut lx)?
         match keyword_operand(token) {
             .Some(operand) => {
                 budget_reserve(mut cp.operand_budget)?
@@ -701,6 +701,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                 cp.operator_count += 1
                 if std.slice.eq(token, [66, 73]) {
                     cp.pending_operands = []
+                    let operator_token = std.slice.to_vec(token)
                     let (digest, pixels, inline_image) = skip_inline_image(cp.limits, mut lx, mut cp.operand_budget)?
                     match pixels {
                         .Some(p) => max_inline_image_pixels = std.num.max(max_inline_image_pixels, p),
@@ -708,7 +709,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                     }
                     operations.push(Operation {
                         operands: [],
-                        operator: token,
+                        operator: operator_token,
                         index,
                         inline_image_digest: .Some(digest),
                         inline_image: .Some(inline_image),
@@ -717,7 +718,7 @@ fn parse_fragment_inner(mut cp: ContentParser, mut lx: Lexer) -> ParsedFragment 
                 }
                 operations.push(Operation {
                     operands: std.mem.replace(mut cp.pending_operands, []),
-                    operator: token,
+                    operator: std.slice.to_vec(token),
                     index,
                     inline_image_digest: .None,
                     inline_image: .None,
