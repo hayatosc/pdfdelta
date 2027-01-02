@@ -43,10 +43,17 @@ compare_inspect() {
         password_args=(--password-file "${tmp}/password.txt")
     fi
     set +e
-    "${rust_cli}" inspect "${label}" "${password_args[@]}" "${pdf}" >"${tmp}/rust.out" 2>"${tmp}/rust.err"
-    rust_rc=$?
-    "${blood_bin}" inspect "${label}" "${password_args[@]}" "${pdf}" >"${tmp}/blood.out" 2>"${tmp}/blood.err"
-    blood_rc=$?
+    if ((${#password_args[@]})); then
+        "${rust_cli}" inspect "${label}" "${password_args[@]}" "${pdf}" >"${tmp}/rust.out" 2>"${tmp}/rust.err"
+        rust_rc=$?
+        "${blood_bin}" inspect "${label}" "${password_args[@]}" "${pdf}" >"${tmp}/blood.out" 2>"${tmp}/blood.err"
+        blood_rc=$?
+    else
+        "${rust_cli}" inspect "${label}" "${pdf}" >"${tmp}/rust.out" 2>"${tmp}/rust.err"
+        rust_rc=$?
+        "${blood_bin}" inspect "${label}" "${pdf}" >"${tmp}/blood.out" 2>"${tmp}/blood.err"
+        blood_rc=$?
+    fi
     set -e
     if [[ "${rust_rc}" -ne "${blood_rc}" ]] || ! cmp -s "${tmp}/rust.out" "${tmp}/blood.out" || ! cmp -s "${tmp}/rust.err" "${tmp}/blood.err"; then
         echo "oracle mismatch: inspect ${label} ${pdf} rust_rc=${rust_rc} blood_rc=${blood_rc}" >&2
@@ -65,10 +72,17 @@ compare_inspect_svg() {
     fi
     rm -f "${tmp}/rust.svg" "${tmp}/blood.svg"
     set +e
-    "${rust_cli}" inspect --svg "${tmp}/rust.svg" "${password_args[@]}" "${pdf}" >"${tmp}/rust.out" 2>"${tmp}/rust.err"
-    rust_rc=$?
-    "${blood_bin}" inspect --svg "${tmp}/blood.svg" "${password_args[@]}" "${pdf}" >"${tmp}/blood.out" 2>"${tmp}/blood.err"
-    blood_rc=$?
+    if ((${#password_args[@]})); then
+        "${rust_cli}" inspect --svg "${tmp}/rust.svg" "${password_args[@]}" "${pdf}" >"${tmp}/rust.out" 2>"${tmp}/rust.err"
+        rust_rc=$?
+        "${blood_bin}" inspect --svg "${tmp}/blood.svg" "${password_args[@]}" "${pdf}" >"${tmp}/blood.out" 2>"${tmp}/blood.err"
+        blood_rc=$?
+    else
+        "${rust_cli}" inspect --svg "${tmp}/rust.svg" "${pdf}" >"${tmp}/rust.out" 2>"${tmp}/rust.err"
+        rust_rc=$?
+        "${blood_bin}" inspect --svg "${tmp}/blood.svg" "${pdf}" >"${tmp}/blood.out" 2>"${tmp}/blood.err"
+        blood_rc=$?
+    fi
     set -e
     local svg_equal=1
     if [[ -f "${tmp}/rust.svg" || -f "${tmp}/blood.svg" ]]; then
