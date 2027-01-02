@@ -1151,6 +1151,111 @@ fn flow_trace_channel_skipped() -> str {
     "    {\n      \"name\": \"channel_comparison\",\n      \"status\": \"skipped\",\n      \"skip_reason\": \"text_only\"\n    }"
 }
 
+
+fn flow_trace_envelope(old_path: str, new_path: str, limit_scale: f64, status: str, exit_code: u64, phase_text: str) -> str {
+    let page_cpu = flow_trace_scaled_seconds(10, limit_scale)
+    let document_cpu = flow_trace_scaled_seconds(120, limit_scale)
+    let document_cpu_micros = if document_cpu > 18446744073709 { 18446744073709551615 } else { document_cpu * 1000000 }
+    let page_wall = flow_trace_scaled_seconds(120, limit_scale)
+    let document_wall = flow_trace_scaled_seconds(600, limit_scale)
+    let image_cpu = flow_trace_scaled_seconds(60, limit_scale)
+    let image_wall = flow_trace_scaled_seconds(300, limit_scale)
+    let out = "{\n"
+    std.text.push(mut out, "  \"trace_schema\": \"pdfdelta-flow-trace/1\",\n")
+    std.text.push(mut out, "  \"trace_schema_version\": 1,\n")
+    std.text.push(mut out, "  \"engine\": \"flow\",\n")
+    std.text.push(mut out, "  \"command\": {\n")
+    std.text.push(mut out, "    \"kind\": \"compare\",\n")
+    std.text.push(mut out, "    \"old_path\": ${json_string(old_path)},\n")
+    std.text.push(mut out, "    \"new_path\": ${json_string(new_path)}\n")
+    std.text.push(mut out, "  },\n")
+    std.text.push(mut out, "  \"result\": {\n")
+    std.text.push(mut out, "    \"status\": \"${status}\",\n")
+    std.text.push(mut out, "    \"exit_code\": ${exit_code}\n")
+    std.text.push(mut out, "  },\n")
+    std.text.push(mut out, "  \"nondeterministic_fields\": [\n    \"duration_us\",\n    \"render_documents\",\n    \"image_worker_calls\"\n  ],\n")
+    std.text.push(mut out, "  \"resource_limits\": {\n")
+    std.text.push(mut out, "    \"limit_scale\": ${json_f64(limit_scale)},\n")
+    std.text.push(mut out, "    \"render_page_cpu_seconds\": ${page_cpu},\n")
+    std.text.push(mut out, "    \"render_document_cpu_micros\": ${document_cpu_micros},\n")
+    std.text.push(mut out, "    \"render_page_wall_seconds\": ${page_wall},\n")
+    std.text.push(mut out, "    \"render_document_wall_seconds\": ${document_wall},\n")
+    std.text.push(mut out, "    \"image_cpu_seconds\": ${image_cpu},\n")
+    std.text.push(mut out, "    \"image_wall_seconds\": ${image_wall}\n")
+    std.text.push(mut out, "  },\n")
+    std.text.push(mut out, "  \"phases\": [\n")
+    std.text.push(mut out, phase_text)
+    std.text.push(mut out, "\n  ]\n}\n")
+    out
+}
+
+fn flow_trace_failed_phase(name: str, side: str, message: str) -> str {
+    let out = "    {\n"
+    std.text.push(mut out, "      \"name\": ")
+    std.text.push(mut out, json_string(name))
+    if side.len() > 0 {
+        std.text.push(mut out, ",\n      \"side\": ")
+        std.text.push(mut out, json_string(side))
+    }
+    std.text.push(mut out, ",\n      \"status\": \"failed\",\n")
+    std.text.push(mut out, "      \"error\": {\n")
+    std.text.push(mut out, "        \"kind\": \"backend\",\n")
+    std.text.push(mut out, "        \"message\": ${json_string(message)}\n")
+    std.text.push(mut out, "      }\n")
+    std.text.push(mut out, "    }")
+    out
+}
+
+fn flow_trace_skipped_phase(name: str, side: str, reason: str) -> str {
+    let out = "    {\n"
+    std.text.push(mut out, "      \"name\": ")
+    std.text.push(mut out, json_string(name))
+    if side.len() > 0 {
+        std.text.push(mut out, ",\n      \"side\": ")
+        std.text.push(mut out, json_string(side))
+    }
+    std.text.push(mut out, ",\n      \"status\": \"skipped\",\n")
+    std.text.push(mut out, "      \"skip_reason\": ")
+    std.text.push(mut out, json_string(reason))
+    std.text.push(mut out, "\n    }")
+    out
+}
+
+pub fn flow_trace_input_failure_json(old_path: str, new_path: str, limit_scale: f64, failed_side: str, message: str, old_completed: bool, old_input_bytes: u64, old_input_us: u64) -> str {
+    let phase_text = ""
+    if failed_side == "old" {
+        std.text.push(mut phase_text, flow_trace_failed_phase("input_reading", "old", message))
+    } else {
+        if old_completed {
+            std.text.push(mut phase_text, flow_trace_completed_phase("input_reading", "old", [("input_bytes", old_input_bytes)], old_input_us))
+            std.text.push(mut phase_text, ",\n")
+        }
+        std.text.push(mut phase_text, flow_trace_failed_phase("input_reading", "new", message))
+    }
+    let expected: [(str, str)] = [
+        ("input_reading", "old"),
+        ("input_reading", "new"),
+        ("parse", "old"),
+        ("parse", "new"),
+        ("glyph_extraction", "old"),
+        ("glyph_extraction", "new"),
+        ("tokenization_normalization", "old"),
+        ("tokenization_normalization", "new"),
+        ("furniture_order", ""),
+        ("diff", ""),
+        ("assessment_formatting", ""),
+        ("channel_comparison", ""),
+        ("report", ""),
+    ]
+    let start: u64 = if failed_side == "old" { 1 } else { 2 }
+    for i in start..expected.len() {
+        let reason = if expected[i].0 == "channel_comparison" { "text_only" } else { "prior_phase_did_not_complete" }
+        std.text.push(mut phase_text, ",\n")
+        std.text.push(mut phase_text, flow_trace_skipped_phase(expected[i].0, expected[i].1, reason))
+    }
+    flow_trace_envelope(old_path, new_path, limit_scale, "failed", 2, phase_text)
+}
+
 pub fn flow_trace_json(data: FlowTraceData) -> str {
     let old_phases = flow_trace_side_phases("old", data.old)
     let new_phases = flow_trace_side_phases("new", data.new)
@@ -1169,42 +1274,8 @@ pub fn flow_trace_json(data: FlowTraceData) -> str {
         std.text.push(mut phase_text, phase)
     }
 
-    let page_cpu = flow_trace_scaled_seconds(10, data.limit_scale)
-    let document_cpu = flow_trace_scaled_seconds(120, data.limit_scale)
-    let document_cpu_micros = if document_cpu > 18446744073709 { 18446744073709551615 } else { document_cpu * 1000000 }
-    let page_wall = flow_trace_scaled_seconds(120, data.limit_scale)
-    let document_wall = flow_trace_scaled_seconds(600, data.limit_scale)
-    let image_cpu = flow_trace_scaled_seconds(60, data.limit_scale)
-    let image_wall = flow_trace_scaled_seconds(300, data.limit_scale)
     let status = if data.incomplete { "incomplete" } else if data.exit_code == 2 { "failed" } else { "completed" }
-
-    let out = "{\n"
-    std.text.push(mut out, "  \"trace_schema\": \"pdfdelta-flow-trace/1\",\n")
-    std.text.push(mut out, "  \"trace_schema_version\": 1,\n")
-    std.text.push(mut out, "  \"engine\": \"flow\",\n")
-    std.text.push(mut out, "  \"command\": {\n")
-    std.text.push(mut out, "    \"kind\": \"compare\",\n")
-    std.text.push(mut out, "    \"old_path\": ${json_string(data.old_path)},\n")
-    std.text.push(mut out, "    \"new_path\": ${json_string(data.new_path)}\n")
-    std.text.push(mut out, "  },\n")
-    std.text.push(mut out, "  \"result\": {\n")
-    std.text.push(mut out, "    \"status\": \"${status}\",\n")
-    std.text.push(mut out, "    \"exit_code\": ${data.exit_code}\n")
-    std.text.push(mut out, "  },\n")
-    std.text.push(mut out, "  \"nondeterministic_fields\": [\n    \"duration_us\",\n    \"render_documents\",\n    \"image_worker_calls\"\n  ],\n")
-    std.text.push(mut out, "  \"resource_limits\": {\n")
-    std.text.push(mut out, "    \"limit_scale\": ${json_f64(data.limit_scale)},\n")
-    std.text.push(mut out, "    \"render_page_cpu_seconds\": ${page_cpu},\n")
-    std.text.push(mut out, "    \"render_document_cpu_micros\": ${document_cpu_micros},\n")
-    std.text.push(mut out, "    \"render_page_wall_seconds\": ${page_wall},\n")
-    std.text.push(mut out, "    \"render_document_wall_seconds\": ${document_wall},\n")
-    std.text.push(mut out, "    \"image_cpu_seconds\": ${image_cpu},\n")
-    std.text.push(mut out, "    \"image_wall_seconds\": ${image_wall}\n")
-    std.text.push(mut out, "  },\n")
-    std.text.push(mut out, "  \"phases\": [\n")
-    std.text.push(mut out, phase_text)
-    std.text.push(mut out, "\n  ]\n}\n")
-    out
+    flow_trace_envelope(data.old_path, data.new_path, data.limit_scale, status, data.exit_code, phase_text)
 }
 
 fn flow_trim_start_bytes(text: str) -> str {

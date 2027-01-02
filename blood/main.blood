@@ -303,15 +303,30 @@ fn io_error_os_code(kind: std.sys.IoKind) -> i32 {
     }
 }
 
-fn write_cannot_open(error: std.sys.IoError) needs { std.sys.Stdio } {
-    write_stderr("cannot open ")
-    write_stderr(error.path)
-    write_stderr(": ")
-    write_stderr(error.kind.message())
-    write_stderr(" (os error ")
+fn cannot_open_message(error: std.sys.IoError) -> str {
+    let out = "cannot open "
+    std.text.push(mut out, error.path)
+    std.text.push(mut out, ": ")
+    std.text.push(mut out, error.kind.message())
+    std.text.push(mut out, " (os error ")
     let code = io_error_os_code(error.kind)
-    write_stderr("${code}")
-    write_stderr(")\n")
+    std.text.push(mut out, "${code}")
+    std.text.push(mut out, ")")
+    out
+}
+
+fn write_cannot_open(error: std.sys.IoError) needs { std.sys.Stdio } {
+    write_stderr(cannot_open_message(error))
+    write_stderr("\n")
+}
+
+fn cli_write_trace_payload(path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.bytes.of_str(text)
+    if cli_path_is_gz(path) {
+        std.sys.Fs.write_atomic(path, std.compress.gzip.compress(bytes))?
+    } else {
+        std.sys.Fs.write_atomic(path, bytes)?
+    }
 }
 
 fn cli_optional_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
@@ -1398,10 +1413,34 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 .None => std.Option.None,
             }
             let old_input_timer = std.time.Timer.start()
-            let old_bytes = cli_read_input(old_path)?
+            let old_bytes: std.bytes.Bytes = try {
+                cli_read_input(old_path)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let message = cannot_open_message(std.sys.io(kind, path))
+                    if trace_json_path is .Some(trace_path) {
+                        cli_write_trace_payload(trace_path, flow_trace_input_failure_json(old_path, new_path, limit_scale, "old", message, false, 0, 0))?
+                    }
+                    write_stderr(message)
+                    write_stderr("\n")
+                    return 2
+                },
+            }
             let old_input_us = old_input_timer.elapsed_ns() / 1000
             let new_input_timer = std.time.Timer.start()
-            let new_bytes = cli_read_input(new_path)?
+            let new_bytes: std.bytes.Bytes = try {
+                cli_read_input(new_path)?
+            } catch {
+                std.sys.IoError { kind, path } => {
+                    let message = cannot_open_message(std.sys.io(kind, path))
+                    if trace_json_path is .Some(trace_path) {
+                        cli_write_trace_payload(trace_path, flow_trace_input_failure_json(old_path, new_path, limit_scale, "new", message, true, old_bytes.len(), old_input_us))?
+                    }
+                    write_stderr(message)
+                    write_stderr("\n")
+                    return 2
+                },
+            }
             let new_input_us = new_input_timer.elapsed_ns() / 1000
             let furniture_timer = std.time.Timer.start()
             let result = provide { std.tasks.PoolTasks } {
@@ -1591,12 +1630,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                             exit_code,
                             incomplete: !side_complete(old_report_side, result.0.pair.old) || !side_complete(new_report_side, result.0.pair.new),
                         }
-                        let trace_bytes = std.bytes.of_str(flow_trace_json(trace_data))
-                        if cli_path_is_gz(trace_path) {
-                            std.sys.Fs.write_atomic(trace_path, std.compress.gzip.compress(trace_bytes))?
-                        } else {
-                            std.sys.Fs.write_atomic(trace_path, trace_bytes)?
-                        }
+                        cli_write_trace_payload(trace_path, flow_trace_json(trace_data))?
                     }
                     exit_code.to_u8()
                 },
