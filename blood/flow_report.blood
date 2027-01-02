@@ -1020,6 +1020,101 @@ pub fn flow_diagnostic_json(
     "{\"changes\":${join_json_objects(change_items)},\"difference_status\":${json_string(status)},\"exit_basis\":${json_string(exit_basis)},\"formatting_only\":${join_json_objects(formatting_items)},\"furniture\":{\"changes\":${join_json_objects(furniture_change_items)},\"new\":${join_json_objects(new_furniture)},\"old\":${join_json_objects(old_furniture)}},\"new\":${flow_side_json(new_side, new, evidence.new_incomplete)}${geometry},\"old\":${flow_side_json(old_side, old, evidence.old_incomplete)}${old_geometry},\"order\":{\"agreement_min\":${json_f64(ORDER_AGREEMENT_MIN)},\"coherence_min\":${json_f64(ORDER_COHERENCE_MIN)},\"new\":${flow_order_pages_json(new_order)},\"new_low_coherence_pages\":${flow_low_coherence_pages_json(new_order)},\"old\":${flow_order_pages_json(old_order)},\"old_low_coherence_pages\":${flow_low_coherence_pages_json(old_order)}},\"schema\":\"pdfdelta-flow/1\",\"stats\":${flow_stats_json(stats, formatting.len())}}"
 }
 
+
+fn flow_trim_start_bytes(text: str) -> str {
+    let start: u64 = 0
+    while start < text.len() {
+        let byte = text.byte(start)
+        if byte != 9 && byte != 10 && byte != 11 && byte != 12 && byte != 13 && byte != 32 {
+            break
+        }
+        start += 1
+    }
+    text[start..text.len()].clone()
+}
+
+fn flow_text_contains(text: str, needle: str) -> bool {
+    try {
+        let _position = std.text.find(text, needle)?
+        true
+    } catch {
+        std.NotFound {} => false,
+    }
+}
+
+fn flow_numbered_line(text: str) -> bool {
+    let dot: u64 = 0
+    while dot < text.len() && text.byte(dot) != 46 {
+        dot += 1
+    }
+    if dot == 0 || dot >= text.len() - 1 {
+        return false
+    }
+    for i in 0..dot {
+        let byte = text.byte(i)
+        if byte < 48 || byte > 57 {
+            return false
+        }
+    }
+    true
+}
+
+fn flow_report_line_color(line: str) -> str {
+    let content = flow_trim_start_bytes(line)
+    if content.len() == 0 {
+        return ""
+    }
+    if content.starts_with("flow summary") || content.starts_with("text engine: flow") || content.starts_with("Document comparison:") || content.starts_with("Text channel (flow):") || content.starts_with("comparison scope:") {
+        return "\u{1b}[1m"
+    }
+    if content.starts_with("difference detected") || flow_text_contains(content, "incomplete") || flow_text_contains(content, "unresolved") || content.starts_with("! extraction issue") {
+        return "\u{1b}[33m"
+    }
+    if content.starts_with("delete:") || content.starts_with("old:") || content.starts_with("- ") || flow_text_contains(content, "removed") {
+        return "\u{1b}[31m"
+    }
+    if content.starts_with("insert:") || content.starts_with("new:") || content.starts_with("+ ") || flow_text_contains(content, "inserted") {
+        return "\u{1b}[32m"
+    }
+    if content.starts_with("replace:") || content.starts_with("move:") {
+        return "\u{1b}[35m"
+    }
+    if flow_numbered_line(content) {
+        return "\u{1b}[1m"
+    }
+    ""
+}
+
+pub fn flow_paint_report(text: str) -> str {
+    let out = ""
+    let start: u64 = 0
+    while start < text.len() {
+        let end = start
+        while end < text.len() && text.byte(end) != 10 {
+            end += 1
+        }
+        let body = text[start..end].clone()
+        let color = flow_report_line_color(body)
+        if color.len() > 0 {
+            std.text.push(mut out, color)
+            std.text.push(mut out, body)
+            std.text.push(mut out, "\u{1b}[0m")
+        } else {
+            std.text.push(mut out, body)
+        }
+        if end < text.len() {
+            std.text.push(mut out, "\n")
+        }
+        start = end + 1
+    }
+    out
+}
+
+test "flow report painter matches line classes" {
+    let painted = flow_paint_report("text engine: flow (1 detected changes, 0 formatting-only)\ndelete: old\ninsert: new\nmove: x\nplain\n")
+    assert painted == "\u{1b}[1mtext engine: flow (1 detected changes, 0 formatting-only)\u{1b}[0m\n\u{1b}[31mdelete: old\u{1b}[0m\n\u{1b}[32minsert: new\u{1b}[0m\n\u{1b}[35mmove: x\u{1b}[0m\nplain\n"
+}
+
 fn human_escape(text: str) -> str {
     let out = ""
     for c in std.text.chars(text) {

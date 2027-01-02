@@ -322,6 +322,55 @@ fn cli_optional_stat(path: str) -> Option<std.sys.Stat> needs { std.sys.Fs } {
     }
 }
 
+
+
+fn cli_bytes_eq_ascii_case(bytes: [u8], ascii: str) -> bool {
+    if bytes.len() != ascii.len() {
+        return false
+    }
+    for i in 0..bytes.len() {
+        let left = bytes[i]
+        let right = ascii.byte(i)
+        let folded = if left >= 65 && left <= 90 { left + 32 } else { left }
+        if folded != right {
+            return false
+        }
+    }
+    true
+}
+
+fn cli_path_is_gz(path: str) -> bool {
+    let os_path = std.path.OsPath.from_str(path)
+    match os_path.extension() {
+        .Some(extension) => cli_bytes_eq_ascii_case(extension, "gz"),
+        .None => false,
+    }
+}
+
+fn cli_token_sidecar_path(report_path: str, side: str, compressed: bool) -> str {
+    let base_view = if compressed { report_path[0..report_path.len() - 3] } else { report_path[0..report_path.len()] }
+    let suffix = if compressed { ".gz" } else { "" }
+    "${base_view}.${side}-tokens.jsonl${suffix}"
+}
+
+fn cli_output_exists(path: str) -> bool needs { std.sys.Fs } {
+    try {
+        let _stat = std.sys.Fs.lstat(path)?
+        true
+    } catch {
+        _ => false,
+    }
+}
+
+fn cli_refuse_existing_output(path: str, kind: str) -> bool needs { std.sys.Fs, std.sys.Stdio } {
+    if !cli_output_exists(path) {
+        return false
+    }
+    write_stderr("refusing to overwrite existing ${kind} ${path}: output path already exists
+")
+    true
+}
+
 fn cli_paths_refer_to_same_file(first: str, second: str) -> bool needs { std.sys.Fs } {
     if first == "-" || second == "-" {
         return false
@@ -1060,6 +1109,7 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             let include_tokens = false
             let include_geometry = false
             let full_json = false
+            let color_choice: u8 = 0
             let limit_scale = 1.0
             let old_password_file: Option<str> = .None
             let new_password_file: Option<str> = .None
@@ -1075,6 +1125,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 } else if arg == "--compact-json" {
                 } else if arg == "--full-json" {
                     full_json = true
+                } else if arg == "--color" && i + 1 < args.len() {
+                    if args[i + 1] == "always" {
+                        color_choice = 2
+                    } else if args[i + 1] == "never" {
+                        color_choice = 1
+                    } else if args[i + 1] != "auto" {
+                        fail PdfError.InvalidConfiguration
+                    }
+                    i += 1
                 } else if arg == "--flow-json" && i + 1 < args.len() {
                     flow_json_path = .Some(args[i + 1].clone())
                     i += 1
@@ -1122,15 +1181,31 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 write_stderr("cannot read both OLD_PDF and NEW_PDF from standard input\n")
                 return 2
             }
+            if output_path is .Some(report_path) {
+                if json_path is .Some(json_report_path) {
+                    if cli_paths_refer_to_same_file(report_path, json_report_path) {
+                        write_stderr("refusing text report output ${report_path} because it refers to the JSON report ${json_report_path}\n")
+                        return 2
+                    }
+                }
+            }
             if json_path is .Some(report_path) {
-                if cli_paths_refer_to_same_file(report_path, old_path) || cli_paths_refer_to_same_file(report_path, new_path) {
-                    write_stderr("refusing JSON output because it refers to an input PDF\n")
+                if cli_paths_refer_to_same_file(report_path, old_path) {
+                    write_stderr("refusing JSON output ${report_path} because it refers to the old PDF ${old_path}\n")
+                    return 2
+                }
+                if cli_paths_refer_to_same_file(report_path, new_path) {
+                    write_stderr("refusing JSON output ${report_path} because it refers to the new PDF ${new_path}\n")
                     return 2
                 }
             }
             if output_path is .Some(report_path) {
-                if cli_paths_refer_to_same_file(report_path, old_path) || cli_paths_refer_to_same_file(report_path, new_path) {
-                    write_stderr("refusing text output because it refers to an input PDF\n")
+                if cli_paths_refer_to_same_file(report_path, old_path) {
+                    write_stderr("refusing text report output ${report_path} because it refers to the old PDF ${old_path}\n")
+                    return 2
+                }
+                if cli_paths_refer_to_same_file(report_path, new_path) {
+                    write_stderr("refusing text report output ${report_path} because it refers to the new PDF ${new_path}\n")
                     return 2
                 }
             }
@@ -1138,9 +1213,27 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                 fail PdfError.InvalidConfiguration
             }
             if flow_json_path is .Some(report_path) {
-                if cli_paths_refer_to_same_file(report_path, old_path) || cli_paths_refer_to_same_file(report_path, new_path) {
-                    write_stderr("refusing flow output because it refers to an input PDF\n")
-                    return 2
+                let collision_others: Vec<str> = []
+                if json_path is .Some(path) { collision_others.push(path.clone()) }
+                if output_path is .Some(path) { collision_others.push(path.clone()) }
+                if old_password_file is .Some(path) { collision_others.push(path.clone()) }
+                if new_password_file is .Some(path) { collision_others.push(path.clone()) }
+                collision_others.push(old_path.clone())
+                collision_others.push(new_path.clone())
+                let compressed = cli_path_is_gz(report_path)
+                let flow_outputs: Vec<str> = [report_path.clone()]
+                if include_tokens {
+                    flow_outputs.push(cli_token_sidecar_path(report_path, "old", compressed))
+                    flow_outputs.push(cli_token_sidecar_path(report_path, "new", compressed))
+                }
+                for flow_output in flow_outputs {
+                    for other in collision_others {
+                        if cli_paths_refer_to_same_file(flow_output, other) {
+                            write_stderr("refusing flow output ${flow_output}: it names another input or output ${other}\n")
+                            return 2
+                        }
+                    }
+                    collision_others.push(flow_output.clone())
                 }
             }
             let old_password = cli_read_optional_password_file(old_password_file)?
@@ -1174,6 +1267,10 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                     let old_report_side = FlowSideReport { issues: result.0.old_issues.clone(), paint_issues: result.0.old_paint_issues, glyph_name_identity_pages: result.0.old_glyph_name_pages.clone(), image_identity_pages: result.0.old_image_identity_pages.clone(), image_identity_rules: result.0.old_image_identity_rules.clone() }
                     let new_report_side = FlowSideReport { issues: result.0.new_issues.clone(), paint_issues: result.0.new_paint_issues, glyph_name_identity_pages: result.0.new_glyph_name_pages.clone(), image_identity_pages: result.0.new_image_identity_pages.clone(), image_identity_rules: result.0.new_image_identity_rules.clone() }
                     if json_path is .Some(report_path) {
+                        let json_kind = if full_json { "full flow JSON report" } else { "native flow JSON report" }
+                        if cli_refuse_existing_output(report_path, json_kind) {
+                            return 2
+                        }
                         let report = if full_json {
                             let old_document = std.Option.view_of(result.0.old_source_document)
                             let new_document = std.Option.view_of(result.0.new_source_document)
@@ -1197,21 +1294,21 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                         }
                     }
                     if flow_json_path is .Some(report_path) {
+                        if cli_refuse_existing_output(report_path, "flow report") {
+                            return 2
+                        }
                         let report = flow_diagnostic_json(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting, include_geometry)
                         let report_bytes = std.bytes.of_str(report)
-                        let compressed = std.text.ascii_lower_str(report_path).ends_with(".gz")
+                        let compressed = cli_path_is_gz(report_path)
                         if compressed {
                             std.sys.Fs.write_atomic(report_path, std.compress.gzip.compress(report_bytes))?
                         } else {
                             std.sys.Fs.write_atomic(report_path, report_bytes)?
                         }
                         if include_tokens {
-                            let sidecar_base_view = if compressed { report_path[0..report_path.len() - 3] } else { report_path[0..report_path.len()] }
-                            let sidecar_base = sidecar_base_view.clone()
-                            let sidecar_suffix = if compressed { ".gz" } else { "" }
                             for side_index in 0..2 {
                                 let side_name = if side_index == 0 { "old" } else { "new" }
-                                let sidecar_path = "${sidecar_base}.${side_name}-tokens.jsonl${sidecar_suffix}"
+                                let sidecar_path = cli_token_sidecar_path(report_path, side_name, compressed)
                                 let token_lines = ""
                                 let stream = if side_index == 0 { result.0.pair.old } else { result.0.pair.new }
                                 for token in stream.tokens {
@@ -1219,6 +1316,9 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                                     std.text.push(mut token_lines, "\n")
                                 }
                                 let token_bytes = std.bytes.of_str(token_lines)
+                                if cli_refuse_existing_output(sidecar_path, "flow token sidecar") {
+                                    return 2
+                                }
                                 if compressed {
                                     std.sys.Fs.write_atomic(sidecar_path, std.compress.gzip.compress(token_bytes))?
                                 } else {
@@ -1227,10 +1327,15 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
                             }
                         }
                     }
+                    let human = flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting)
+                    let human_out = if color_choice == 2 { flow_paint_report(human) } else { human }
                     if output_path is .Some(report_path) {
-                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting)))?
+                        if cli_refuse_existing_output(report_path, "text report") {
+                            return 2
+                        }
+                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(human_out))?
                     } else if !quiet {
-                        write_stdout(flow_human_report(result.0.pair.old, result.0.pair.new, old_report_side, new_report_side, result.0.pair.old_pages, result.0.pair.new_pages, d, assessments, formatting))?
+                        write_stdout(human_out)?
                     }
                     let broken = side_broken(old_report_side, result.0.pair.old) || side_broken(new_report_side, result.0.pair.new)
                     let unexamined = old_report_side.paint_issues + new_report_side.paint_issues > 0

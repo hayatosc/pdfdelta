@@ -57,6 +57,16 @@ def compare_case(work: Path, name: str, old_lines, new_lines, shift_new=False):
     if rust_human != blood_human:
         raise AssertionError(f"{name}: human output differs")
 
+    rust_color = run(RUST, ["flow", "--color", "always", old, new])
+    blood_color = run(BLOOD, ["flow", "--color", "always", old, new])
+    if rust_color != blood_color:
+        raise AssertionError(f"{name}: colored human output differs")
+
+    rust_auto_color = run(RUST, ["flow", "--color", "auto", old, new])
+    blood_auto_color = run(BLOOD, ["flow", "--color", "auto", old, new])
+    if rust_auto_color != blood_auto_color:
+        raise AssertionError(f"{name}: auto-color human output differs")
+
     rust_json = work / f"{name}-rust.json"
     blood_json = work / f"{name}-blood.json"
     rust_report = run(RUST, ["flow", "--json", rust_json, old, new, "--quiet"])
