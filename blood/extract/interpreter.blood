@@ -1947,6 +1947,15 @@ fn op_eq(op: [u8], text: str) -> bool {
     if op.len() != text.len() {
         return false
     }
+    if op.len() == 1 {
+        return op[0] == text.byte(0)
+    }
+    if op.len() == 2 {
+        return op[0] == text.byte(0) && op[1] == text.byte(1)
+    }
+    if op.len() == 3 {
+        return op[0] == text.byte(0) && op[1] == text.byte(1) && op[2] == text.byte(2)
+    }
     for i in 0..op.len() {
         if op[i] != text.byte(i) {
             return false
@@ -2303,6 +2312,142 @@ fn extraction_apply_operation(
     form_depth: u64,
 ) fails { PdfError } {
     let operator = operation.operator.view_of()
+    if op_eq(operator, "Tj") {
+        require_text_object(operation, state)?
+        let bytes = one_string(operation)?
+        extraction_show_text(mut ext, bytes, operation, stream, page, page_geometry, resources, mut state)?
+        return
+    }
+    if op_eq(operator, "TJ") {
+        require_text_object(operation, state)?
+        extraction_show_text_array(mut ext, operation, stream, page, page_geometry, resources, mut state)?
+        return
+    }
+    if op_eq(operator, "'") {
+        require_text_object(operation, state)?
+        extraction_start_text_run(mut ext, mut state)
+        let bytes = one_string(operation)?
+        move_text_line(mut state, 0.0, neg_f64(state.graphics.leading))?
+        extraction_show_text(mut ext, bytes, operation, stream, page, page_geometry, resources, mut state)?
+        return
+    }
+    if op_eq(operator, "\"") {
+        require_text_object(operation, state)?
+        extraction_start_text_run(mut ext, mut state)
+        let triple = quote_operands(operation)?
+        state.graphics.word_spacing = triple.0
+        state.graphics.character_spacing = triple.1
+        move_text_line(mut state, 0.0, neg_f64(state.graphics.leading))?
+        extraction_show_text(mut ext, triple.2, operation, stream, page, page_geometry, resources, mut state)?
+        return
+    }
+    if op_eq(operator, "BT") {
+        no_operands(operation)?
+        extraction_start_text_run(mut ext, mut state)
+        if state.in_text {
+            fail PdfError.UnresolvedContent
+        }
+        state.in_text = true
+        state.text_matrix = matrix_identity()
+        state.text_line_matrix = matrix_identity()
+        return
+    }
+    if op_eq(operator, "ET") {
+        no_operands(operation)?
+        extraction_start_text_run(mut ext, mut state)
+        require_text_object(operation, state)?
+        state.in_text = false
+        return
+    }
+    if op_eq(operator, "Tf") {
+        let pair = name_and_number(operation)?
+        let name = pair.0
+        let size = pair.1
+        if size != state.graphics.font_size {
+            extraction_start_text_run(mut ext, mut state)
+        }
+        if size == 0.0 {
+            fail PdfError.UnresolvedContent
+        }
+        let font_entry = scoped_map_get(resources.fonts, name)
+        if font_entry.is_none() {
+            let resource_name = std.text.from_utf8_lossy(name)
+            fail pdf_error_message(1, "content operator Tf at index ${operation.index}: font resource /${resource_name} is not defined")
+        }
+        let font = font_entry ?? fail PdfError.UnresolvedContent
+        let key = BoundFontKey.Resource(resources.fonts.scope_id, name.clone())
+        let bound = extraction_bind_font(mut ext, key, font)?
+        state.graphics.font = .Some(bound)
+        state.graphics.font_size = size
+        return
+    }
+    if op_eq(operator, "Tm") {
+        require_text_object(operation, state)?
+        extraction_start_text_run(mut ext, mut state)
+        let numbers = number_operands(operation, 6)?
+        let matrix = matrix_new(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5])?
+        state.text_matrix = matrix
+        state.text_line_matrix = matrix
+        return
+    }
+    if op_eq(operator, "Td") {
+        require_text_object(operation, state)?
+        extraction_start_text_run(mut ext, mut state)
+        let numbers = number_operands(operation, 2)?
+        move_text_line(mut state, numbers[0], numbers[1])?
+        return
+    }
+    if op_eq(operator, "TD") {
+        require_text_object(operation, state)?
+        extraction_start_text_run(mut ext, mut state)
+        let numbers = number_operands(operation, 2)?
+        state.graphics.leading = neg_f64(numbers[1])
+        move_text_line(mut state, numbers[0], numbers[1])?
+        return
+    }
+    if op_eq(operator, "T*") {
+        require_text_object(operation, state)?
+        extraction_start_text_run(mut ext, mut state)
+        no_operands(operation)?
+        move_text_line(mut state, 0.0, neg_f64(state.graphics.leading))?
+        return
+    }
+    if op_eq(operator, "TL") {
+        state.graphics.leading = one_number(operation)?
+        return
+    }
+    if op_eq(operator, "Tc") {
+        extraction_start_text_run(mut ext, mut state)
+        state.graphics.character_spacing = one_number(operation)?
+        return
+    }
+    if op_eq(operator, "Tw") {
+        extraction_start_text_run(mut ext, mut state)
+        state.graphics.word_spacing = one_number(operation)?
+        return
+    }
+    if op_eq(operator, "Tz") {
+        extraction_start_text_run(mut ext, mut state)
+        let percent = one_number(operation)?
+        state.graphics.horizontal_scale_percent = percent
+        state.graphics.horizontal_scale = percent / 100.0
+        return
+    }
+    if op_eq(operator, "Ts") {
+        extraction_start_text_run(mut ext, mut state)
+        state.graphics.rise = one_number(operation)?
+        return
+    }
+    if op_eq(operator, "Tr") {
+        let mode = one_number(operation)?
+        state.graphics.render_mode = render_mode(mode)?
+        return
+    }
+    if op_eq(operator, "gs") {
+        extraction_start_text_run(mut ext, mut state)
+        extraction_apply_ext_gstate(mut ext, operation, resources, page, mut state)?
+        return
+    }
     if op_eq(operator, "BI") {
         if operation.inline_image is .Some(inline) {
             extraction_record_encoded_inline_image(mut ext, page, inline.view().to_owned(), page_geometry, state)
@@ -2491,142 +2636,6 @@ fn extraction_apply_operation(
     if op_in(operator, ["f", "F", "f*", "n"]) {
         no_operands(operation)?
         extraction_finish_path(mut ext, operation, stream, page, page_geometry, mut state, PathPaintFlags { stroke: false, close: false })?
-        return
-    }
-    if op_eq(operator, "BT") {
-        no_operands(operation)?
-        extraction_start_text_run(mut ext, mut state)
-        if state.in_text {
-            fail PdfError.UnresolvedContent
-        }
-        state.in_text = true
-        state.text_matrix = matrix_identity()
-        state.text_line_matrix = matrix_identity()
-        return
-    }
-    if op_eq(operator, "ET") {
-        no_operands(operation)?
-        extraction_start_text_run(mut ext, mut state)
-        require_text_object(operation, state)?
-        state.in_text = false
-        return
-    }
-    if op_eq(operator, "Tf") {
-        let pair = name_and_number(operation)?
-        let name = pair.0
-        let size = pair.1
-        if size != state.graphics.font_size {
-            extraction_start_text_run(mut ext, mut state)
-        }
-        if size == 0.0 {
-            fail PdfError.UnresolvedContent
-        }
-        let font_entry = scoped_map_get(resources.fonts, name)
-        if font_entry.is_none() {
-            let resource_name = std.text.from_utf8_lossy(name)
-            fail pdf_error_message(1, "content operator Tf at index ${operation.index}: font resource /${resource_name} is not defined")
-        }
-        let font = font_entry ?? fail PdfError.UnresolvedContent
-        let key = BoundFontKey.Resource(resources.fonts.scope_id, name.clone())
-        let bound = extraction_bind_font(mut ext, key, font)?
-        state.graphics.font = .Some(bound)
-        state.graphics.font_size = size
-        return
-    }
-    if op_eq(operator, "Tm") {
-        require_text_object(operation, state)?
-        extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 6)?
-        let matrix = matrix_new(numbers[0], numbers[1], numbers[2], numbers[3], numbers[4], numbers[5])?
-        state.text_matrix = matrix
-        state.text_line_matrix = matrix
-        return
-    }
-    if op_eq(operator, "Td") {
-        require_text_object(operation, state)?
-        extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 2)?
-        move_text_line(mut state, numbers[0], numbers[1])?
-        return
-    }
-    if op_eq(operator, "TD") {
-        require_text_object(operation, state)?
-        extraction_start_text_run(mut ext, mut state)
-        let numbers = number_operands(operation, 2)?
-        state.graphics.leading = neg_f64(numbers[1])
-        move_text_line(mut state, numbers[0], numbers[1])?
-        return
-    }
-    if op_eq(operator, "T*") {
-        require_text_object(operation, state)?
-        extraction_start_text_run(mut ext, mut state)
-        no_operands(operation)?
-        move_text_line(mut state, 0.0, neg_f64(state.graphics.leading))?
-        return
-    }
-    if op_eq(operator, "TL") {
-        state.graphics.leading = one_number(operation)?
-        return
-    }
-    if op_eq(operator, "Tc") {
-        extraction_start_text_run(mut ext, mut state)
-        state.graphics.character_spacing = one_number(operation)?
-        return
-    }
-    if op_eq(operator, "Tw") {
-        extraction_start_text_run(mut ext, mut state)
-        state.graphics.word_spacing = one_number(operation)?
-        return
-    }
-    if op_eq(operator, "Tz") {
-        extraction_start_text_run(mut ext, mut state)
-        let percent = one_number(operation)?
-        state.graphics.horizontal_scale_percent = percent
-        state.graphics.horizontal_scale = percent / 100.0
-        return
-    }
-    if op_eq(operator, "Ts") {
-        extraction_start_text_run(mut ext, mut state)
-        state.graphics.rise = one_number(operation)?
-        return
-    }
-    if op_eq(operator, "Tr") {
-        let mode = one_number(operation)?
-        state.graphics.render_mode = render_mode(mode)?
-        return
-    }
-    if op_eq(operator, "gs") {
-        extraction_start_text_run(mut ext, mut state)
-        extraction_apply_ext_gstate(mut ext, operation, resources, page, mut state)?
-        return
-    }
-    if op_eq(operator, "Tj") {
-        require_text_object(operation, state)?
-        let bytes = one_string(operation)?
-        extraction_show_text(mut ext, bytes, operation, stream, page, page_geometry, resources, mut state)?
-        return
-    }
-    if op_eq(operator, "TJ") {
-        require_text_object(operation, state)?
-        extraction_show_text_array(mut ext, operation, stream, page, page_geometry, resources, mut state)?
-        return
-    }
-    if op_eq(operator, "'") {
-        require_text_object(operation, state)?
-        extraction_start_text_run(mut ext, mut state)
-        let bytes = one_string(operation)?
-        move_text_line(mut state, 0.0, neg_f64(state.graphics.leading))?
-        extraction_show_text(mut ext, bytes, operation, stream, page, page_geometry, resources, mut state)?
-        return
-    }
-    if op_eq(operator, "\"") {
-        require_text_object(operation, state)?
-        extraction_start_text_run(mut ext, mut state)
-        let triple = quote_operands(operation)?
-        state.graphics.word_spacing = triple.0
-        state.graphics.character_spacing = triple.1
-        move_text_line(mut state, 0.0, neg_f64(state.graphics.leading))?
-        extraction_show_text(mut ext, triple.2, operation, stream, page, page_geometry, resources, mut state)?
         return
     }
     if op_eq(operator, "Do") {
