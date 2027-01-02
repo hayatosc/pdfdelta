@@ -147,6 +147,27 @@ fn convert_dictionary(move d: PdfDictPairs, depth: u64, max_depth: u64) -> PdfDi
     out
 }
 
+fn validate_object_depth(obj: PdfObj, depth: u64, max_depth: u64) fails { PdfError } {
+    match obj {
+        PdfObj.Array(values) => {
+            let next = child_depth(depth, max_depth)?
+            for value in values {
+                validate_object_depth(value, next, max_depth)?
+            }
+        },
+        PdfObj.Dictionary(d) => validate_dictionary_depth(d, depth, max_depth)?,
+        PdfObj.Stream(stream_box) => validate_dictionary_depth(stream_box.view().dict, depth, max_depth)?,
+        _ => {},
+    }
+}
+
+fn validate_dictionary_depth(d: PdfDictPairs, depth: u64, max_depth: u64) fails { PdfError } {
+    for pair in d.pairs {
+        let next = child_depth(depth, max_depth)?
+        validate_object_depth(pair.1, next, max_depth)?
+    }
+}
+
 fn child_depth(depth: u64, max_depth: u64) -> u64 fails { PdfError } {
     let next = if depth >= 18446744073709551615 { 18446744073709551615 } else { depth + 1 }
     if next > max_depth {
@@ -158,7 +179,8 @@ fn child_depth(depth: u64, max_depth: u64) -> u64 fails { PdfError } {
 /// `resolve`: full chain resolution + object conversion at depth 0.
 pub fn backend_resolve(pdf: ParsedPdfDoc, reference: ObjectRef) -> PdfObj fails { PdfError } {
     let (_, _, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
-    convert_object(move obj, 0, pdf.limits.max_recursion_depth)?
+    validate_object_depth(obj, 0, pdf.limits.max_recursion_depth)?
+    obj
 }
 
 /// `terminal_reference`: final object id of the chain.
@@ -170,7 +192,8 @@ pub fn backend_terminal_reference(pdf: ParsedPdfDoc, reference: ObjectRef) -> Ob
 /// `resolve_with_terminal`.
 pub fn backend_resolve_with_terminal(pdf: ParsedPdfDoc, reference: ObjectRef) -> (ObjectRef, PdfObj) fails { PdfError } {
     let (num, gen, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
-    (ObjectRef { object_number: num, generation: gen }, convert_object(move obj, 0, pdf.limits.max_recursion_depth)?)
+    validate_object_depth(obj, 0, pdf.limits.max_recursion_depth)?
+    (ObjectRef { object_number: num, generation: gen }, obj)
 }
 
 /// `raw_stream`.
@@ -179,7 +202,8 @@ pub fn backend_raw_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPa
     match obj {
         PdfObj.Stream(stream_box) => {
             let stream = Box.into_inner(move stream_box)
-            (convert_dictionary(stream.dict, 0, pdf.limits.max_recursion_depth)?, stream.content)
+            validate_dictionary_depth(stream.dict, 0, pdf.limits.max_recursion_depth)?
+            (stream.dict, stream.content)
         },
         _ => fail PdfError.UnresolvedContent,
     }
@@ -198,7 +222,8 @@ pub fn backend_decoded_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDi
                 PdfError.FlateStageMalformed { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 3 },
                 e => fail e,
             }
-            (convert_dictionary(stream.dict.clone(), 0, pdf.limits.max_recursion_depth)?, bytes)
+            validate_dictionary_depth(stream.dict, 0, pdf.limits.max_recursion_depth)?
+            (stream.dict.clone(), bytes)
         },
         _ => fail PdfError.UnresolvedContent,
     }
@@ -520,7 +545,8 @@ pub fn backend_page_snapshot(mut pdf: ParsedPdfDoc, page: ObjectRef) -> (PdfDict
     let converted = dict_new()
     for pair in page_dictionary.pairs {
         if pair.0 != [82, 101, 115, 111, 117, 114, 99, 101, 115] {
-            dict_set(mut converted, pair.0.clone(), convert_object(move pair.1.clone(), 1, pdf.limits.max_recursion_depth)?)
+            validate_object_depth(pair.1, 1, pdf.limits.max_recursion_depth)?
+            dict_set(mut converted, pair.0.clone(), pair.1.clone())
         }
     }
     let resources: Option<PdfObj> = .None
@@ -556,7 +582,8 @@ pub fn backend_page_snapshot(mut pdf: ParsedPdfDoc, page: ObjectRef) -> (PdfDict
             if !dict_has_key(converted, key) {
                 match dict_get(parent_dictionary, key) {
                     .Some(value) => {
-                        dict_set(mut converted, std.slice.to_vec(key), convert_object(move value.clone(), 1, pdf.limits.max_recursion_depth)?)
+                        validate_object_depth(value, 1, pdf.limits.max_recursion_depth)?
+                        dict_set(mut converted, std.slice.to_vec(key), value.clone())
                     },
                     .None => {},
                 }
@@ -568,14 +595,14 @@ pub fn backend_page_snapshot(mut pdf: ParsedPdfDoc, page: ObjectRef) -> (PdfDict
     fail PdfError.LimitNestingDepth
 }
 
-fn cached_resource(mut pdf: ParsedPdfDoc, owner: u64, resource: PdfObj) -> PdfObj fails { PdfError } {
+fn cached_resource(mut pdf: ParsedPdfDoc, owner: u64, move resource: PdfObj) -> PdfObj fails { PdfError } {
     let cached_hit: PdfObj = try {
         pdf.resource_cache.get(owner)?
     } catch {
         std.NotFound { .. } => {
-            let converted = convert_object(move resource.clone(), 1, pdf.limits.max_recursion_depth)?
-            let _r = pdf.resource_cache.insert(owner, converted.clone())
-            return converted
+            validate_object_depth(resource, 1, pdf.limits.max_recursion_depth)?
+            let _r = pdf.resource_cache.insert(owner, resource.clone())
+            return resource
         },
     }
     cached_hit
