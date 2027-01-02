@@ -664,7 +664,7 @@ priv fn clone_glyph(g: Glyph) -> Glyph {
 priv fn clone_decoded_text(t: DecodedText) -> DecodedText {
     match t {
         .Mapped(s) => DecodedText.Mapped(s.clone()),
-        .Unmapped(hash, glyph_id) => DecodedText.Unmapped(hash.clone(), glyph_id),
+        .Unmapped(unmapped) => decoded_unmapped_text(unmapped.view().font_hash.clone(), unmapped.view().glyph_id),
     }
 }
 
@@ -1174,8 +1174,8 @@ priv fn insert_fallback_tokens(
 /// referenced, preserving the exact word/punctuation/whitespace rules.
 priv fn emit_fallback_tokens(glyph: Glyph, block: u64, mut out: Vec<(pdfdelta.Token, u64)>) {
     match glyph.text {
-        .Unmapped(font_hash, glyph_id) => {
-            push_fallback_token(mut out, unmapped_token_text(font_hash, glyph_id), glyph, block)
+        .Unmapped(unmapped) => {
+            push_fallback_token(mut out, unmapped_token_text(unmapped.view().font_hash, unmapped.view().glyph_id), glyph, block)
         },
         .Mapped(text) => {
             let scalars: Vec<u32> = []
@@ -2825,7 +2825,7 @@ priv fn fixture_unmapped_glyph(id: u64, page: u32, x: f64, y: f64, width: f64, h
     hash.push(1)
     hash.push(2)
     hash.push(3)
-    glyph.text = DecodedText.Unmapped(hash, 7)
+    glyph.text = decoded_unmapped_text(hash, 7)
     glyph
 }
 
@@ -3572,7 +3572,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<pdfdelta.ComparableBlo
                         let r_gid = lcg_below(state, 1000)
                         state = r_gid.0
                         let glyph_id = r_gid.1.to_u16()
-                        glyphs.push(oracle_gen_glyph(id, DecodedText.Unmapped(hash.clone(), glyph_id), page, x, y))
+                        glyphs.push(oracle_gen_glyph(id, decoded_unmapped_text(hash.clone(), glyph_id), page, x, y))
                         x += 6.0
                         unmapped.push(pdfdelta.UnmappedToken {
                             scalar_index: scalar_count,
@@ -3663,7 +3663,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<pdfdelta.ComparableBlo
             state = fh.0
             let r_gid = lcg_below(state, 1000)
             state = r_gid.0
-            glyphs.push(oracle_gen_glyph(id, DecodedText.Unmapped(fh.1, r_gid.1.to_u16()), page, x, y))
+            glyphs.push(oracle_gen_glyph(id, decoded_unmapped_text(fh.1, r_gid.1.to_u16()), page, x, y))
         } else {
             let r_len = lcg_below(state, 4)
             state = r_len.0

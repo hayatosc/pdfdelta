@@ -62,9 +62,18 @@ pub fn font_hash_identity_source(hash: [u8]) -> GlyphIdentitySource {
     GlyphIdentitySource.Program
 }
 
+pub struct DecodedUnmappedText {
+    pub font_hash: Vec<u8>,
+    pub glyph_id: u16,
+}
+
 pub enum DecodedText {
     Mapped(str),
-    Unmapped(Vec<u8>, u16),
+    Unmapped(Box<DecodedUnmappedText>),
+}
+
+pub fn decoded_unmapped_text(move font_hash: Vec<u8>, glyph_id: u16) -> DecodedText {
+    DecodedText.Unmapped(Box.new(DecodedUnmappedText { font_hash, glyph_id }))
 }
 
 @derive(Copy, std.Eq)

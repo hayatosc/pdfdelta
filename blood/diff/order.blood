@@ -135,7 +135,7 @@ fn ord_glyph_whitespace(glyph: Glyph) -> bool {
             }
             true
         },
-        DecodedText.Unmapped(_, _) => false,
+        DecodedText.Unmapped(_) => false,
     }
 }
 

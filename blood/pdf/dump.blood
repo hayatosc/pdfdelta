@@ -207,11 +207,12 @@ fn glyph_dump_line(glyph: Glyph) -> str {
             std.text.push(mut line, "M")
             push_hex_str(mut line, text)
         },
-        DecodedText.Unmapped(font_hash, glyph_id) => {
+        DecodedText.Unmapped(unmapped) => {
+            let value = unmapped.view()
             std.text.push(mut line, "U")
-            push_hex(mut line, font_hash)
+            push_hex(mut line, value.font_hash)
             std.text.push(mut line, "-")
-            std.text.push_u64(mut line, glyph_id.to_u64())
+            std.text.push_u64(mut line, value.glyph_id.to_u64())
         },
     }
     std.text.push(mut line, "\n")

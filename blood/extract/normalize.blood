@@ -5033,7 +5033,9 @@ fn norm_raw_builder_push_glyph(mut b: NormRawBuilder, glyph: Glyph) -> u64 fails
                 norm_raw_builder_push_scalar(mut b, scalar, source.clone())
             }
         },
-        DecodedText.Unmapped(font_hash, glyph_id) => {
+        DecodedText.Unmapped(unmapped) => {
+            let font_hash = unmapped.view().font_hash.clone()
+            let glyph_id = unmapped.view().glyph_id
             b.unmapped.push(UnmappedToken {
                 scalar_index: b.scalar_index,
                 font_hash: font_hash.clone(),
@@ -5041,7 +5043,7 @@ fn norm_raw_builder_push_glyph(mut b: NormRawBuilder, glyph: Glyph) -> u64 fails
                 source: source.clone(),
             })
             b.atoms.push(NormAtom {
-                value: NormAtomValue.Unmapped(Box.new(NormUnmappedAtom { font_hash: font_hash.clone(), glyph_id })),
+                value: NormAtomValue.Unmapped(Box.new(NormUnmappedAtom { font_hash, glyph_id })),
                 raw_range: ScalarRange { start: b.scalar_index, end: b.scalar_index },
                 source,
                 kinds: 0,

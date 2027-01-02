@@ -418,21 +418,21 @@ fn last_char_is_cjk(text: str) -> bool {
 fn decoded_is_whitespace(text: DecodedText) -> bool {
     match text {
         DecodedText.Mapped(value) => all_chars_whitespace(value),
-        DecodedText.Unmapped(_, _) => false,
+        DecodedText.Unmapped(_) => false,
     }
 }
 
 fn decoded_starts_with_whitespace(text: DecodedText) -> bool {
     match text {
         DecodedText.Mapped(value) => first_char_is_whitespace(value),
-        DecodedText.Unmapped(_, _) => false,
+        DecodedText.Unmapped(_) => false,
     }
 }
 
 fn decoded_ends_with_whitespace(text: DecodedText) -> bool {
     match text {
         DecodedText.Mapped(value) => last_char_is_whitespace(value),
-        DecodedText.Unmapped(_, _) => false,
+        DecodedText.Unmapped(_) => false,
     }
 }
 
@@ -942,7 +942,7 @@ fn classify_text_direction(items: [Glyph], glyph_indices: [u64]) -> LineTextDire
                 is_mapped = true
                 text = value.clone()
             }
-            DecodedText.Unmapped(_, _) => (),
+            DecodedText.Unmapped(_) => (),
         }
         if !is_mapped {
             return LineTextDirection.Unknown
@@ -1006,11 +1006,11 @@ fn reconstruct_spaces(
         )
         let preceding_cjk = match preceding.text {
             DecodedText.Mapped(value) => last_char_is_cjk(value),
-            DecodedText.Unmapped(_, _) => false,
+            DecodedText.Unmapped(_) => false,
         }
         let following_cjk = match following.text {
             DecodedText.Mapped(value) => first_char_is_cjk(value),
-            DecodedText.Unmapped(_, _) => false,
+            DecodedText.Unmapped(_) => false,
         }
         let cjk_boundary = preceding_cjk || following_cjk
         let threshold = if cjk_boundary {
@@ -3183,14 +3183,14 @@ fn compare_decoded_text(a: DecodedText, b: DecodedText) -> std.Ordering {
     match a {
         DecodedText.Mapped(a_text) => match b {
             DecodedText.Mapped(b_text) => std.text.cmp(a_text, b_text),
-            DecodedText.Unmapped(_, _) => .Less,
+            DecodedText.Unmapped(_) => .Less,
         },
-        DecodedText.Unmapped(a_hash, a_glyph) => match b {
+        DecodedText.Unmapped(a_unmapped) => match b {
             DecodedText.Mapped(_) => .Greater,
-            DecodedText.Unmapped(b_hash, b_glyph) => match bytes_cmp(a_hash, b_hash) {
+            DecodedText.Unmapped(b_unmapped) => match bytes_cmp(a_unmapped.view().font_hash, b_unmapped.view().font_hash) {
                 .Less => .Less,
                 .Greater => .Greater,
-                .Equal => cmp_u64_layout(a_glyph.to_u64(), b_glyph.to_u64()),
+                .Equal => cmp_u64_layout(a_unmapped.view().glyph_id.to_u64(), b_unmapped.view().glyph_id.to_u64()),
             },
         },
     }
@@ -3483,7 +3483,7 @@ fn line_stats_new(
                 }
                 result
             }
-            DecodedText.Unmapped(_, _) => false,
+            DecodedText.Unmapped(_) => false,
         }
     } else {
         false
@@ -3563,7 +3563,7 @@ fn signature_is_nonblank(signature: [SignatureToken], items: [Glyph]) -> bool {
                             }
                         }
                     }
-                    DecodedText.Unmapped(_, _) => {
+                    DecodedText.Unmapped(_) => {
                         return true
                     }
                 }
@@ -5858,9 +5858,9 @@ test "signature token and decoded text ordering satisfies total order laws" {
     let items: Vec<Glyph> = [
         signature_test_glyph(0, DecodedText.Mapped("Alpha")),
         signature_test_glyph(1, DecodedText.Mapped("Beta")),
-        signature_test_glyph(2, DecodedText.Unmapped([1, 2], 10)),
-        signature_test_glyph(3, DecodedText.Unmapped([1, 2], 20)),
-        signature_test_glyph(4, DecodedText.Unmapped([3, 4], 5)),
+        signature_test_glyph(2, decoded_unmapped_text([1, 2], 10)),
+        signature_test_glyph(3, decoded_unmapped_text([1, 2], 20)),
+        signature_test_glyph(4, decoded_unmapped_text([3, 4], 5)),
     ]
     let tokens: Vec<SignatureToken> = [
         SignatureToken.TextGlyph(0),

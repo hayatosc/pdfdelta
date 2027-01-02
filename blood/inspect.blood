@@ -257,17 +257,18 @@ pub fn inspect_glyphs(data: [u8], password: Option<str>, move identities: Vec<(V
                 std.text.push(mut out, "text=")
                 std.text.push(mut out, std.text.escape_term_hazards(std.text.fmt_quoted(text)))
             },
-            DecodedText.Unmapped(font_hash, glyph_id) => {
+            DecodedText.Unmapped(unmapped) => {
+                let value = unmapped.view()
                 std.text.push(mut out, "unmapped-identity=")
-                std.text.push(mut out, match font_hash_identity_source(font_hash) {
+                std.text.push(mut out, match font_hash_identity_source(value.font_hash) {
                     GlyphIdentitySource.Name => "name",
                     GlyphIdentitySource.Outline => "outline",
                     GlyphIdentitySource.Program => "program",
                 })
                 std.text.push(mut out, " unmapped-font-hash=")
-                std.text.push(mut out, inspect_hexed(font_hash))
+                std.text.push(mut out, inspect_hexed(value.font_hash))
                 std.text.push(mut out, " unmapped-glyph-id=")
-                std.text.push_u64(mut out, glyph_id.to_u64())
+                std.text.push_u64(mut out, value.glyph_id.to_u64())
             },
         }
         std.text.push(mut out, " raw-hex=")
@@ -505,16 +506,17 @@ fn svg_glyph(document: GlyphDocument, glyph_index: u64, layout: SvgPageLayout, c
     let classes = "glyph-group"
     let text_display = match glyph.text {
         DecodedText.Mapped(text) => text,
-        DecodedText.Unmapped(font_hash, glyph_id) => {
+        DecodedText.Unmapped(unmapped) => {
             std.text.push(mut classes, " glyph-unmapped")
-            let source = match font_hash_identity_source(font_hash) {
+            let value = unmapped.view()
+            let source = match font_hash_identity_source(value.font_hash) {
                 GlyphIdentitySource.Name => "name",
                 GlyphIdentitySource.Outline => "outline",
                 GlyphIdentitySource.Program => "program",
             }
             let idhex = ""
-            std.text.push_hex_u64_upper(mut idhex, glyph_id.to_u64(), 4)
-            "[U+${idhex}:${source}:${svg_hex_preview(font_hash)}]"
+            std.text.push_hex_u64_upper(mut idhex, value.glyph_id.to_u64(), 4)
+            "[U+${idhex}:${source}:${svg_hex_preview(value.font_hash)}]"
         },
     }
     if glyph.render_mode is TextRenderMode.Invisible {

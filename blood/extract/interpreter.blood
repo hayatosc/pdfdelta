@@ -5106,7 +5106,7 @@ fn extraction_emit_glyph(
 ) fails { PdfError } {
     let glyph_id = glyph.glyph_id
     let is_vertical = glyph.vertical.is_some()
-    let text: DecodedText = DecodedText.Unmapped([], 0)
+    let text: DecodedText = DecodedText.Mapped("")
     match move glyph.mapping {
         UnicodeMapping.Mapped(mapped) => {
             text = DecodedText.Mapped(mapped)
@@ -5124,7 +5124,7 @@ fn extraction_emit_glyph(
             if !have_identity {
                 fail PdfError.UnresolvedContent
             }
-            text = DecodedText.Unmapped(identity_hash, glyph_id)
+            text = decoded_unmapped_text(identity_hash, glyph_id)
         },
     }
     let scale = matrix_new(
