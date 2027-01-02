@@ -1070,7 +1070,7 @@ priv fn stream_from_layout(
     }
 }
 
-priv fn clone_conservation(c: Conservation) -> Conservation {
+pub fn clone_conservation(c: Conservation) -> Conservation {
     let pages: Vec<PageConservation> = []
     for i in 0..c.pages.len() {
         pages.push(c.pages[i])
@@ -1078,7 +1078,7 @@ priv fn clone_conservation(c: Conservation) -> Conservation {
     Conservation { visible: c.visible, used: c.used, pages }
 }
 
-priv fn clone_token(t: pdfdelta.Token) -> pdfdelta.Token {
+pub fn clone_token(t: pdfdelta.Token) -> pdfdelta.Token {
     pdfdelta.Token {
         text: t.text.clone(),
         page: t.page,
@@ -1094,7 +1094,7 @@ priv fn clone_token(t: pdfdelta.Token) -> pdfdelta.Token {
     }
 }
 
-priv fn clone_glyph_ids(ids: [u64]) -> Vec<u64> {
+pub fn clone_glyph_ids(ids: [u64]) -> Vec<u64> {
     let out: Vec<u64> = []
     for id in ids {
         out.push(id)
@@ -1584,7 +1584,7 @@ priv fn furniture_split(
 
 /// `furniture::split_pair`: splits furniture jointly over both documents of
 /// one comparison.
-priv fn furniture_split_pair(
+pub fn furniture_split_pair(
     old: TokenStream,
     new: TokenStream,
     old_bands: Map<u32, Vec<(f64, f64)>>,
@@ -3866,10 +3866,38 @@ priv fn conv_comparable_block(b: pdfdelta.ComparableBlock) -> ComparableBlock {
 /// `tokens_with_options` with default options, end to end: visible glyphs ->
 /// line reconstruction -> block reconstruction -> normalization -> token
 /// stream with furniture stripping.
-priv fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
-    let visible = visible_document(move document)
-    let lines = pdfdelta.reconstruct_lines(visible, pdfdelta.line_options_default())?
-    let layout_blocks = pdfdelta.reconstruct_blocks(visible, lines, pdfdelta.block_options_default())?
+fn token_stream_from_normalized_inputs_options(
+    move visible: GlyphDocument,
+    norm_lines: Vec<pdfdelta.NormLineInput>,
+    norm_blocks: Vec<pdfdelta.NormBlockInput>,
+    parallel: bool,
+    strip_furniture: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let comparable = if parallel {
+        pdfdelta.normalize_blocks_for_diff_parallel(visible, norm_lines, norm_blocks)?
+    } else {
+        pdfdelta.normalize_blocks_for_diff(visible, norm_lines, norm_blocks)?
+    }
+    let converted: Vec<ComparableBlock> = []
+    for cb in comparable {
+        converted.push(conv_comparable_block(cb))
+    }
+    let filtered = visible_document(move visible)
+    let glyphs = glyph_lookup_new(filtered.items)
+    let conservation = conservation_of(filtered)
+    stream_from_layout(filtered, glyphs, conservation, converted, strip_furniture, false)?
+}
+
+fn token_stream_from_normalized_inputs(
+    move visible: GlyphDocument,
+    norm_lines: Vec<pdfdelta.NormLineInput>,
+    norm_blocks: Vec<pdfdelta.NormBlockInput>,
+    parallel: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    token_stream_from_normalized_inputs_options(move visible, norm_lines, norm_blocks, parallel, true)?
+}
+
+fn token_layout_inputs(lines: [pdfdelta.Line], layout_blocks: [pdfdelta.Block]) -> (Vec<pdfdelta.NormLineInput>, Vec<pdfdelta.NormBlockInput>) {
     let norm_lines: Vec<pdfdelta.NormLineInput> = []
     for line in lines {
         let spaces: Vec<pdfdelta.NormSyntheticSpace> = []
@@ -3887,41 +3915,54 @@ priv fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails {
         }
         norm_blocks.push(pdfdelta.NormBlockInput { id: block.id, lines: block.lines.clone(), role: role })
     }
-    let comparable = pdfdelta.normalize_blocks_for_diff(visible, norm_lines, norm_blocks)?
+    (norm_lines, norm_blocks)
+}
+
+pub fn token_stream_from_layout_inputs(
+    move visible: GlyphDocument,
+    lines: [pdfdelta.Line],
+    layout_blocks: [pdfdelta.Block],
+) -> TokenStream fails { pdfdelta.PdfError } {
+    let inputs = token_layout_inputs(lines, layout_blocks)
+    let comparable = pdfdelta.normalize_blocks_for_diff(visible, inputs.0, inputs.1)?
     let converted: Vec<ComparableBlock> = []
     for cb in comparable {
         converted.push(conv_comparable_block(cb))
     }
-    tokens_from_normalized(visible, converted)?
+    tokens_from_normalized(move visible, converted)?
+}
+
+pub fn token_stream_from_layout_inputs_parallel(
+    move visible: GlyphDocument,
+    lines: [pdfdelta.Line],
+    layout_blocks: [pdfdelta.Block],
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let inputs = token_layout_inputs(lines, layout_blocks)
+    token_stream_from_normalized_inputs(move visible, inputs.0, inputs.1, true)?
+}
+
+pub fn token_stream_from_layout_inputs_parallel_options(
+    move visible: GlyphDocument,
+    lines: [pdfdelta.Line],
+    layout_blocks: [pdfdelta.Block],
+    strip_furniture: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let inputs = token_layout_inputs(lines, layout_blocks)
+    token_stream_from_normalized_inputs_options(move visible, inputs.0, inputs.1, true, strip_furniture)?
+}
+
+priv fn tokens_for_document(move document: GlyphDocument) -> TokenStream fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
+    let visible = visible_document(move document)
+    let lines = pdfdelta.reconstruct_lines(visible, pdfdelta.line_options_default())?
+    let layout_blocks = pdfdelta.reconstruct_blocks(visible, lines, pdfdelta.block_options_default())?
+    token_stream_from_layout_inputs(move visible, lines, layout_blocks)?
 }
 
 pub fn tokens_for_document_parallel(move document: GlyphDocument) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } ensures { r => r.conservation.used <= r.conservation.visible } {
     let visible = visible_document(move document)
     let lines = pdfdelta.reconstruct_lines_parallel(visible, pdfdelta.line_options_default())?
     let layout_blocks = pdfdelta.reconstruct_blocks_parallel(visible, lines, pdfdelta.block_options_default())?
-    let norm_lines: Vec<pdfdelta.NormLineInput> = []
-    for line in lines {
-        let spaces: Vec<pdfdelta.NormSyntheticSpace> = []
-        for space in line.synthetic_spaces {
-            spaces.push(pdfdelta.NormSyntheticSpace { preceding: space.preceding, following: space.following })
-        }
-        norm_lines.push(pdfdelta.NormLineInput { id: line.id, page: line.page, glyphs: line.glyphs.clone(), synthetic_spaces: spaces })
-    }
-    let norm_blocks: Vec<pdfdelta.NormBlockInput> = []
-    for block in layout_blocks {
-        let role = match block.role {
-            pdfdelta.BlockRole.Body => pdfdelta.NormBlockRole.Body,
-            pdfdelta.BlockRole.RepeatedHeader => pdfdelta.NormBlockRole.RepeatedHeader,
-            pdfdelta.BlockRole.RepeatedFooter => pdfdelta.NormBlockRole.RepeatedFooter,
-        }
-        norm_blocks.push(pdfdelta.NormBlockInput { id: block.id, lines: block.lines.clone(), role: role })
-    }
-    let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, norm_lines, norm_blocks)?
-    let converted: Vec<ComparableBlock> = []
-    for cb in comparable {
-        converted.push(conv_comparable_block(cb))
-    }
-    tokens_from_normalized(visible, converted)?
+    token_stream_from_layout_inputs_parallel(move visible, lines, layout_blocks)?
 }
 
 test "parallel line reconstruction matches serial token streams" {

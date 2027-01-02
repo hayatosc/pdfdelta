@@ -361,10 +361,36 @@ fn human_page_count(stream: TokenStream) -> u64 {
     count
 }
 
-fn write_order_summary_human(mut out: str, side: str, stream: TokenStream) {
-    let pages = human_page_count(stream)
-    if pages > 0 {
-        std.text.push(mut out, "  ${side} order: ${pages} pages, 0 stream, 0 baseline, 0 uncertain\n")
+fn write_order_summary_human(mut out: str, side: str, pages: [PageOrderEvidence]) {
+    if pages.len() > 0 {
+        let stream_count: u64 = 0
+        let baseline_count: u64 = 0
+        let uncertain_count: u64 = 0
+        for page in pages {
+            if page.order is OrderKind.Stream {
+                stream_count += 1
+            } else if page.order is OrderKind.Baseline {
+                baseline_count += 1
+            }
+            if page.uncertain {
+                uncertain_count += 1
+            }
+        }
+        std.text.push(mut out, "  ${side} order: ${pages.len()} pages, ${stream_count} stream, ${baseline_count} baseline, ${uncertain_count} uncertain\n")
+        if uncertain_count > 0 {
+            let list = ""
+            let listed: u64 = 0
+            for page in pages {
+                if page.uncertain {
+                    if listed > 0 {
+                        std.text.push(mut list, ", ")
+                    }
+                    std.text.push(mut list, "${page.page + 1}")
+                    listed += 1
+                }
+            }
+            std.text.push(mut out, "  ${side} order-uncertain pages: ${list}\n")
+        }
     }
 }
 
@@ -418,6 +444,8 @@ fn write_human_formatting(mut out: str, formatting: [FormattingChange], old: Tok
 pub fn flow_human_report(
     old: TokenStream,
     new: TokenStream,
+    old_pages: [PageOrderEvidence],
+    new_pages: [PageOrderEvidence],
     diff: Diff,
     assessments: [ChangeAssessment],
     formatting: [FormattingChange],
@@ -442,8 +470,8 @@ pub fn flow_human_report(
     std.text.push(mut out, "  changes: ${diff.changes.len()}\n")
     std.text.push(mut out, "  old extraction: complete\n")
     std.text.push(mut out, "  new extraction: complete\n")
-    write_order_summary_human(mut out, "old", old)
-    write_order_summary_human(mut out, "new", new)
+    write_order_summary_human(mut out, "old", old_pages)
+    write_order_summary_human(mut out, "new", new_pages)
     std.text.push(mut out, "  old glyph conservation: ${old.conservation.used}/${old.conservation.visible}\n")
     std.text.push(mut out, "  new glyph conservation: ${new.conservation.used}/${new.conservation.visible}\n")
     std.text.push(mut out, "  furniture: ${old.furniture.len()} old, ${new.furniture.len()} new masked lines\n")

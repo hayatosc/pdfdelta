@@ -401,14 +401,42 @@ fn cli_parse_font_identity(value: str, mut identities: Vec<(Vec<u8>, Vec<u8>)>) 
     external_font_identities_insert(mut identities, std.bytes.of_str(base), std.bytes.of_str(parts[1]))?
 }
 
-/// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
-fn flow_extract_stream_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TokenStream needs { std.tasks.Tasks } fails { PdfError } {
+fn flow_extract_document_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> GlyphDocument fails { PdfError } {
     let pdf = backend_load_with_password(data, parse_limits_default(), password)?
     let outcome = extract_outcome_for_flow(move pdf, move extraction_limits_scaled_default(limit_scale)?, move identities)?
     if outcome.issues.len() > 0 {
         fail PdfError.UnresolvedContent
     }
-    tokens_for_document_parallel(outcome.document)?
+    outcome.document
+}
+
+/// Full pipeline for one PDF: parse -> backend -> extract -> tokenize.
+fn flow_extract_stream_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> TokenStream needs { std.tasks.Tasks } fails { PdfError } {
+    tokens_for_document_parallel(flow_extract_document_password(data, password, move identities, limit_scale)?)?
+}
+
+fn flow_extract_order_pair(
+    old_data: [u8],
+    old_password: Option<str>,
+    move old_identities: Vec<(Vec<u8>, Vec<u8>)>,
+    new_data: [u8],
+    new_password: Option<str>,
+    move new_identities: Vec<(Vec<u8>, Vec<u8>)>,
+    limit_scale: f64,
+) -> OrderPair needs { std.tasks.Tasks } fails { PdfError } {
+    let old_document = flow_extract_document_password(old_data, old_password, move old_identities, limit_scale)?
+    let new_document = flow_extract_document_password(new_data, new_password, move new_identities, limit_scale)?
+    order_pair_from_documents(move old_document, move new_document)?
+}
+
+fn order_uncertain_pages(pages: [PageOrderEvidence]) -> std.Set<u32> {
+    let out: std.Set<u32> = std.Set.new()
+    for page in pages {
+        if page.uncertain {
+            let _ = out.insert(page.page)
+        }
+    }
+    out
 }
 
 fn flow_extract_tokens_password(data: [u8], password: Option<str>) -> Vec<Token> needs { std.tasks.Tasks } fails { PdfError } {
@@ -721,35 +749,36 @@ pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Proc
             let old_bytes = cli_read_input(old_path)?
             let new_bytes = cli_read_input(new_path)?
             let result = provide { std.tasks.PoolTasks } {
-                let extracted = all {
-                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(old_bytes), old_password, old_identities.clone(), limit_scale)? },
-                    try { flow_extract_stream_password(std.bytes.Bytes.view_of(new_bytes), new_password, new_identities.clone(), limit_scale)? },
-                }
-                let old_stream = extracted.0?
-                let new_stream = extracted.1?
-                let diff_result = diff(old_stream.tokens, new_stream.tokens)
-                (old_stream, new_stream, diff_result)
+                let pair = flow_extract_order_pair(
+                    std.bytes.Bytes.view_of(old_bytes),
+                    old_password,
+                    old_identities.clone(),
+                    std.bytes.Bytes.view_of(new_bytes),
+                    new_password,
+                    new_identities.clone(),
+                    limit_scale,
+                )?
+                let diff_result = diff(pair.old.tokens, pair.new.tokens)
+                (pair, diff_result)
             }
-            match result.2 {
+            match result.1 {
                 .Err(_error) => {
                     write_stderr("error: diff failed self-verification\n")
                     3
                 },
                 .Ok(d) => {
-                    let empty_old: std.Set<u32> = std.Set.new()
-                    let empty_new: std.Set<u32> = std.Set.new()
-                    let assessments = assess_changes(result.0.tokens, result.1.tokens, d, empty_old, empty_new)
-                    let formatting = formatting_changes(result.0.tokens, result.1.tokens, d.spine)
+                    let assessments = assess_changes(result.0.old.tokens, result.0.new.tokens, d, order_uncertain_pages(result.0.old_pages), order_uncertain_pages(result.0.new_pages))
+                    let formatting = formatting_changes(result.0.old.tokens, result.0.new.tokens, d.spine)
                     let stats = d.stats()
                     let detected = stats.delete.changes + stats.insert.changes + stats.replace.changes + stats.moves.changes > 0
                     if json_path is .Some(report_path) {
-                        let report = flow_compact_json(result.0, result.1, d, assessments, formatting)
+                        let report = flow_compact_json(result.0.old, result.0.new, d, assessments, formatting)
                         std.sys.Fs.write_atomic(report_path, std.bytes.of_str(report))?
                     }
                     if output_path is .Some(report_path) {
-                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0, result.1, d, assessments, formatting)))?
+                        std.sys.Fs.write_atomic(report_path, std.bytes.of_str(flow_human_report(result.0.old, result.0.new, result.0.old_pages, result.0.new_pages, d, assessments, formatting)))?
                     } else if !quiet {
-                        write_stdout(flow_human_report(result.0, result.1, d, assessments, formatting))?
+                        write_stdout(flow_human_report(result.0.old, result.0.new, result.0.old_pages, result.0.new_pages, d, assessments, formatting))?
                     }
                     if detected { 1 } else { 0 }
                 },
