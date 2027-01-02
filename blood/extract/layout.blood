@@ -3156,8 +3156,9 @@ pub fn validate_block_options(options: BlockOptions) fails { PdfError } {
 // block.rs signature tokens and ordering
 // ---------------------------------------------------------------------------
 
+@derive(Copy)
 pub enum SignatureToken {
-    Text(DecodedText),
+    TextGlyph(u64),
     SyntheticSpace,
 }
 
@@ -3175,82 +3176,54 @@ fn bytes_cmp(a: [u8], b: [u8]) -> std.Ordering {
 }
 
 fn compare_decoded_text(a: DecodedText, b: DecodedText) -> std.Ordering {
-    let a_mapped = false
-    let b_mapped = false
-    let a_text: str = ""
-    let b_text: str = ""
-    let a_hash: Vec<u8> = []
-    let b_hash: Vec<u8> = []
-    let a_glyph: u16 = 0
-    let b_glyph: u16 = 0
     match a {
-        DecodedText.Mapped(value) => {
-            a_mapped = true
-            a_text = value.clone()
-        }
-        DecodedText.Unmapped(hash, glyph) => {
-            a_hash = hash.clone()
-            a_glyph = glyph
-        }
-    }
-    match b {
-        DecodedText.Mapped(value) => {
-            b_mapped = true
-            b_text = value.clone()
-        }
-        DecodedText.Unmapped(hash, glyph) => {
-            b_hash = hash.clone()
-            b_glyph = glyph
-        }
-    }
-    if a_mapped && b_mapped {
-        return std.text.cmp(a_text, b_text)
-    }
-    if a_mapped {
-        return .Less
-    }
-    if b_mapped {
-        return .Greater
-    }
-    match bytes_cmp(a_hash, b_hash) {
-        .Less => .Less,
-        .Greater => .Greater,
-        .Equal => cmp_u64_layout(a_glyph.to_u64(), b_glyph.to_u64()),
+        DecodedText.Mapped(a_text) => match b {
+            DecodedText.Mapped(b_text) => std.text.cmp(a_text, b_text),
+            DecodedText.Unmapped(_, _) => .Less,
+        },
+        DecodedText.Unmapped(a_hash, a_glyph) => match b {
+            DecodedText.Mapped(_) => .Greater,
+            DecodedText.Unmapped(b_hash, b_glyph) => match bytes_cmp(a_hash, b_hash) {
+                .Less => .Less,
+                .Greater => .Greater,
+                .Equal => cmp_u64_layout(a_glyph.to_u64(), b_glyph.to_u64()),
+            },
+        },
     }
 }
 
-fn signature_token_cmp(a: SignatureToken, b: SignatureToken) -> std.Ordering {
-    let a_text: std.Option<DecodedText> = .None
-    let b_text: std.Option<DecodedText> = .None
+fn signature_token_cmp(a: SignatureToken, b: SignatureToken, items: [Glyph]) -> std.Ordering {
+    let a_glyph: std.Option<u64> = .None
+    let b_glyph: std.Option<u64> = .None
     match a {
-        SignatureToken.Text(value) => {
-            a_text = .Some(value.clone())
+        SignatureToken.TextGlyph(index) => {
+            a_glyph = .Some(index)
         }
         SignatureToken.SyntheticSpace => (),
     }
     match b {
-        SignatureToken.Text(value) => {
-            b_text = .Some(value.clone())
+        SignatureToken.TextGlyph(index) => {
+            b_glyph = .Some(index)
         }
         SignatureToken.SyntheticSpace => (),
     }
-    if a_text is .Some(ta) && b_text is .Some(tb) {
-        return compare_decoded_text(ta, tb)
+    if a_glyph is .Some(ta) && b_glyph is .Some(tb) {
+        return compare_decoded_text(items[ta].text, items[tb].text)
     }
-    if a_text is .Some(_) {
+    if a_glyph is .Some(_) {
         return .Less
     }
-    if b_text is .Some(_) {
+    if b_glyph is .Some(_) {
         return .Greater
     }
     .Equal
 }
 
 /// Vec<SignatureToken> lexicographic comparison (slice Ord).
-fn signature_cmp(a: [SignatureToken], b: [SignatureToken]) -> std.Ordering {
+fn signature_cmp(a: [SignatureToken], b: [SignatureToken], items: [Glyph]) -> std.Ordering {
     let n = std.num.min(a.len(), b.len())
     for i in 0..n {
-        match signature_token_cmp(a[i], b[i]) {
+        match signature_token_cmp(a[i], b[i], items) {
             .Less => {
                 return .Less
             }
@@ -3267,16 +3240,16 @@ fn decoded_text_eq(a: DecodedText, b: DecodedText) -> bool {
     compare_decoded_text(a, b) == .Equal
 }
 
-fn signature_token_eq(a: SignatureToken, b: SignatureToken) -> bool {
-    signature_token_cmp(a, b) == .Equal
+fn signature_token_eq(a: SignatureToken, b: SignatureToken, items: [Glyph]) -> bool {
+    signature_token_cmp(a, b, items) == .Equal
 }
 
-fn signature_eq(a: [SignatureToken], b: [SignatureToken]) -> bool {
+fn signature_eq(a: [SignatureToken], b: [SignatureToken], items: [Glyph]) -> bool {
     if a.len() != b.len() {
         return false
     }
     for i in 0..a.len() {
-        if !signature_token_eq(a[i], b[i]) {
+        if !signature_token_eq(a[i], b[i], items) {
             return false
         }
     }
@@ -3284,16 +3257,9 @@ fn signature_eq(a: [SignatureToken], b: [SignatureToken]) -> bool {
 }
 
 fn signature_clone_tokens(signature: [SignatureToken]) -> Vec<SignatureToken> {
-    let out: Vec<SignatureToken> = []
+    let out: Vec<SignatureToken> = Vec.with_capacity(signature.len())
     for token in signature {
-        match token {
-            SignatureToken.Text(value) => {
-                out.push(SignatureToken.Text(value.clone()))
-            }
-            SignatureToken.SyntheticSpace => {
-                out.push(SignatureToken.SyntheticSpace)
-            }
-        }
+        out.push(token)
     }
     out
 }
@@ -3311,6 +3277,7 @@ pub struct LineStats {
     pub median_height: f64,
     pub median_font_size: f64,
     pub dominant_font: u32,
+    pub first_is_ideographic_space: bool,
 }
 
 fn validate_line_geometry(line: Line) fails { PdfError } {
@@ -3436,10 +3403,10 @@ fn line_signature(line: Line, items: [Glyph], glyph_indices: [u64]) -> Vec<Signa
     for space in line.synthetic_spaces {
         spaces.insert((space.preceding, space.following))
     }
-    let signature: Vec<SignatureToken> = []
+    let signature: Vec<SignatureToken> = Vec.with_capacity(glyph_indices.len() + line.synthetic_spaces.len())
     for index in 0..glyph_indices.len() {
         let glyph = items[glyph_indices[index]]
-        signature.push(SignatureToken.Text(glyph.text.clone()))
+        signature.push(SignatureToken.TextGlyph(glyph_indices[index]))
         if index + 1 < glyph_indices.len() {
             let following = items[glyph_indices[index + 1]]
             if spaces.contains((glyph.id, following.id)) {
@@ -3500,15 +3467,33 @@ fn line_stats_new(
     if !std.f64.is_finite(median_height) || !std.f64.is_finite(median_font_size) {
         fail PdfError.UnresolvedContent
     }
+    let signature = line_signature(line, items, glyph_indices)
+    let first_is_ideographic_space = if signature.len() > 0 && signature[0] is SignatureToken.TextGlyph(glyph_index) {
+        match items[glyph_index].text {
+            DecodedText.Mapped(text) => {
+                let result = false
+                for c in text.chars() {
+                    let u: u32 = c
+                    result = u == 12288
+                    break
+                }
+                result
+            }
+            DecodedText.Unmapped(_, _) => false,
+        }
+    } else {
+        false
+    }
     LineStats {
         line_index,
-        signature: line_signature(line, items, glyph_indices),
+        signature,
         direction,
         inline_interval,
         inline_start: inline_interval.0,
         median_height,
         median_font_size,
         dominant_font: dominant_font(items, glyph_indices),
+        first_is_ideographic_space,
     }
 }
 
@@ -3562,11 +3547,11 @@ fn page_groups(stats: [LineStats], lines: [Line]) -> Vec<Vec<u64>> {
     pages
 }
 
-fn signature_is_nonblank(signature: [SignatureToken]) -> bool {
+fn signature_is_nonblank(signature: [SignatureToken], items: [Glyph]) -> bool {
     for token in signature {
         match token {
-            SignatureToken.Text(value) => {
-                match value {
+            SignatureToken.TextGlyph(glyph_index) => {
+                match items[glyph_index].text {
                     DecodedText.Mapped(text) => {
                         for character in text.chars() {
                             if !std.text.is_whitespace(character) {
@@ -3605,10 +3590,10 @@ fn is_same_row_band(stats: [LineStats], lines: [Line], target: u64, candidate: u
     vertical_overlap >= 0.4 || (min_height > 0.0 && baseline_dist <= 0.35 * min_height)
 }
 
-fn horizontal_nonblank_bands(stats: [LineStats], lines: [Line], page: [u64]) -> Vec<Vec<u64>> {
+fn horizontal_nonblank_bands(stats: [LineStats], lines: [Line], page: [u64], items: [Glyph]) -> Vec<Vec<u64>> {
     let horizontal: Vec<u64> = []
     for index in page {
-        if is_horizontal(stats[index].direction) && signature_is_nonblank(stats[index].signature) {
+        if is_horizontal(stats[index].direction) && signature_is_nonblank(stats[index].signature, items) {
             horizontal.push(index)
         }
     }
@@ -3674,6 +3659,7 @@ fn margin_key_cmp(
     b_edge: u8,
     b_ordinal: u64,
     b_sig: [SignatureToken],
+    items: [Glyph],
 ) -> std.Ordering {
     if a_edge < b_edge {
         return .Less
@@ -3684,18 +3670,18 @@ fn margin_key_cmp(
     match cmp_u64_layout(a_ordinal, b_ordinal) {
         .Less => .Less,
         .Greater => .Greater,
-        .Equal => signature_cmp(a_sig, b_sig),
+        .Equal => signature_cmp(a_sig, b_sig, items),
     }
 }
 
-fn detect_repeated_margins(stats: [LineStats], lines: [Line], pages: [Vec<u64>], options: BlockOptions) -> Vec<BlockRole> {
+fn detect_repeated_margins(stats: [LineStats], lines: [Line], pages: [Vec<u64>], options: BlockOptions, items: [Glyph]) -> Vec<BlockRole> {
     let roles: Vec<BlockRole> = std.Vec.filled(stats.len(), BlockRole.Body)
     if options.repeated_edge_line_limit == 0 {
         return roles
     }
     let page_bands: Vec<Vec<Vec<u64>>> = []
     for page in pages {
-        page_bands.push(horizontal_nonblank_bands(stats, lines, page))
+        page_bands.push(horizontal_nonblank_bands(stats, lines, page, items))
     }
     // BTreeMap<MarginKey, Vec<usize>> replication: collect in insertion order,
     // stable-sort by the key ordering, then group consecutive equal keys.
@@ -3713,7 +3699,7 @@ fn detect_repeated_margins(stats: [LineStats], lines: [Line], pages: [Vec<u64>],
             }
         }
     }
-    entries.sort_by { a, b => margin_key_cmp(a.0, a.1, a.2, b.0, b.1, b.2) }
+    entries.sort_by { a, b => margin_key_cmp(a.0, a.1, a.2, b.0, b.1, b.2, items) }
     // established: signature -> styles, looked up by equality only.
     let established_sigs: Vec<Vec<SignatureToken>> = []
     let established_styles: Vec<Vec<EstablishedMarginStyle>> = []
@@ -3723,7 +3709,7 @@ fn detect_repeated_margins(stats: [LineStats], lines: [Line], pages: [Vec<u64>],
         while group_end < entries.len()
             && entries[group_end].0 == entries[entry_index].0
             && entries[group_end].1 == entries[entry_index].1
-            && signature_eq(entries[group_end].2, entries[entry_index].2)
+            && signature_eq(entries[group_end].2, entries[entry_index].2, items)
         {
             group_end += 1
         }
@@ -3758,7 +3744,7 @@ fn detect_repeated_margins(stats: [LineStats], lines: [Line], pages: [Vec<u64>],
                 // established.entry(signature).or_default().push(style)
                 let found: u64 = 18446744073709551615
                 for si in 0..established_sigs.len() {
-                    if signature_eq(established_sigs[si], key_signature) {
+                    if signature_eq(established_sigs[si], key_signature, items) {
                         found = si
                         break
                     }
@@ -3785,6 +3771,7 @@ fn detect_repeated_margins(stats: [LineStats], lines: [Line], pages: [Vec<u64>],
         established_sigs,
         established_styles,
         options,
+        items,
     )
     roles
 }
@@ -3797,6 +3784,7 @@ fn promote_exact_established_margins(
     established_sigs: [Vec<SignatureToken>],
     established_styles: [Vec<EstablishedMarginStyle>],
     options: BlockOptions,
+    items: [Glyph],
 ) {
     for bands in page_bands {
         for band_index in 0..bands.len() {
@@ -3806,7 +3794,7 @@ fn promote_exact_established_margins(
                 }
                 let found: u64 = 18446744073709551615
                 for si in 0..established_sigs.len() {
-                    if signature_eq(established_sigs[si], stats[index].signature) {
+                    if signature_eq(established_sigs[si], stats[index].signature, items) {
                         found = si
                         break
                     }
@@ -4170,24 +4158,7 @@ fn normalized_line_gap(stats: [LineStats], lines: [Line], first: u64, second: u6
 }
 
 fn signature_first_is_ideographic_space(stats: [LineStats], index: u64) -> bool {
-    if stats[index].signature.len() == 0 {
-        return false
-    }
-    match stats[index].signature[0] {
-        SignatureToken.Text(value) => {
-            match value {
-                DecodedText.Mapped(text) => {
-                    for c in text.chars() {
-                        let u: u32 = c
-                        return u == 12288
-                    }
-                    false
-                }
-                DecodedText.Unmapped(_, _) => false,
-            }
-        }
-        SignatureToken.SyntheticSpace => false,
-    }
+    stats[index].first_is_ideographic_space
 }
 
 fn should_join(
@@ -4650,6 +4621,7 @@ fn line_stats_placeholder() -> LineStats {
         median_height: 0.0,
         median_font_size: 0.0,
         dominant_font: 0,
+        first_is_ideographic_space: false,
     }
 }
 
@@ -4727,6 +4699,7 @@ fn finish_block_reconstruction(
     mut stats_master: Vec<LineStats>,
     stats_pos: std.Map<u64, u64>,
     lines: [Line],
+    items: [Glyph],
     options: BlockOptions,
     move partitions: Vec<(u32, u64, RegionPartition)>,
 ) -> BlockReconstruction fails { PdfError } {
@@ -4831,7 +4804,7 @@ fn finish_block_reconstruction(
     }
     let grid = build_grid_scan(stats, lines)
     let pages = page_groups(stats, lines)
-    let roles = detect_repeated_margins(stats, lines, pages, options)
+    let roles = detect_repeated_margins(stats, lines, pages, options, items)
     let body_indices: Vec<u64> = []
     for index in 0..roles.len() {
         if roles[index] == BlockRole.Body {
@@ -4896,7 +4869,7 @@ pub fn reconstruct_blocks_with_issues(
     for group in prepared.2 {
         partitions.push(partition_block_page(document, lines, group)?)
     }
-    finish_block_reconstruction(mut prepared.0, prepared.1, lines, options, move partitions)?
+    finish_block_reconstruction(mut prepared.0, prepared.1, lines, document.items, options, move partitions)?
 }
 
 pub fn reconstruct_blocks_with_issues_parallel(
@@ -4912,7 +4885,7 @@ pub fn reconstruct_blocks_with_issues_parallel(
     for result in move partition_results {
         partitions.push(result?)
     }
-    finish_block_reconstruction(mut prepared.0, prepared.1, lines, options, move partitions)?
+    finish_block_reconstruction(mut prepared.0, prepared.1, lines, document.items, options, move partitions)?
 }
 
 pub fn reconstruct_blocks_parallel(
@@ -5829,25 +5802,54 @@ priv fn ordering_reverse(order: std.Ordering) -> std.Ordering {
     }
 }
 
+priv fn signature_test_glyph(id: u64, decoded: DecodedText) -> Glyph {
+    Glyph {
+        id,
+        text: decoded.clone(),
+        raw_code: pdfdelta.raw_glyph_code_empty(),
+        page: 0,
+        bbox: Rect { min: Vec2 { x: 0.0, y: 0.0 }, max: Vec2 { x: 1.0, y: 1.0 } },
+        baseline: Vec2 { x: 0.0, y: 0.0 },
+        direction: Vec2 { x: 1.0, y: 0.0 },
+        font_id: 0,
+        font_size: 10.0,
+        render_order: 0,
+        render_mode: TextRenderMode.Fill,
+        crop_status: GlyphCropStatus.Inside,
+        path_clip_status: GlyphPathClipStatus.Unclipped,
+        provenance: GlyphProvenance {
+            content_stream: ObjectRef { object_number: 0, generation: 0 },
+            operator_index: 0,
+        },
+    }
+}
+
 test "signature token and decoded text ordering satisfies total order laws" {
+    let items: Vec<Glyph> = [
+        signature_test_glyph(0, DecodedText.Mapped("Alpha")),
+        signature_test_glyph(1, DecodedText.Mapped("Beta")),
+        signature_test_glyph(2, DecodedText.Unmapped([1, 2], 10)),
+        signature_test_glyph(3, DecodedText.Unmapped([1, 2], 20)),
+        signature_test_glyph(4, DecodedText.Unmapped([3, 4], 5)),
+    ]
     let tokens: Vec<SignatureToken> = [
-        SignatureToken.Text(DecodedText.Mapped("Alpha")),
-        SignatureToken.Text(DecodedText.Mapped("Beta")),
-        SignatureToken.Text(DecodedText.Unmapped([1, 2], 10)),
-        SignatureToken.Text(DecodedText.Unmapped([1, 2], 20)),
-        SignatureToken.Text(DecodedText.Unmapped([3, 4], 5)),
+        SignatureToken.TextGlyph(0),
+        SignatureToken.TextGlyph(1),
+        SignatureToken.TextGlyph(2),
+        SignatureToken.TextGlyph(3),
+        SignatureToken.TextGlyph(4),
         SignatureToken.SyntheticSpace,
     ]
     for a in tokens {
-        assert signature_token_cmp(a, a) == .Equal
-        assert signature_token_eq(a, a)
+        assert signature_token_cmp(a, a, items) == .Equal
+        assert signature_token_eq(a, a, items)
     }
     for i in 0..tokens.len() {
         for j in 0..tokens.len() {
-            let cmp_ab = signature_token_cmp(tokens[i], tokens[j])
-            let cmp_ba = signature_token_cmp(tokens[j], tokens[i])
+            let cmp_ab = signature_token_cmp(tokens[i], tokens[j], items)
+            let cmp_ba = signature_token_cmp(tokens[j], tokens[i], items)
             assert cmp_ab == ordering_reverse(cmp_ba)
-            if signature_token_eq(tokens[i], tokens[j]) {
+            if signature_token_eq(tokens[i], tokens[j], items) {
                 assert cmp_ab == .Equal
             } else {
                 assert cmp_ab != .Equal
@@ -5857,9 +5859,9 @@ test "signature token and decoded text ordering satisfies total order laws" {
     for a in 0..tokens.len() {
         for b in 0..tokens.len() {
             for c in 0..tokens.len() {
-                let ab = signature_token_cmp(tokens[a], tokens[b])
-                let bc = signature_token_cmp(tokens[b], tokens[c])
-                let ac = signature_token_cmp(tokens[a], tokens[c])
+                let ab = signature_token_cmp(tokens[a], tokens[b], items)
+                let bc = signature_token_cmp(tokens[b], tokens[c], items)
+                let ac = signature_token_cmp(tokens[a], tokens[c], items)
                 if ab != .Greater && bc != .Greater {
                     assert ac != .Greater
                 }
@@ -5869,7 +5871,7 @@ test "signature token and decoded text ordering satisfies total order laws" {
             }
         }
     }
-    assert signature_token_cmp(tokens[0], tokens[2]) == .Less
-    assert signature_token_cmp(tokens[0], tokens[5]) == .Less
-    assert signature_token_cmp(tokens[2], tokens[5]) == .Less
+    assert signature_token_cmp(tokens[0], tokens[2], items) == .Less
+    assert signature_token_cmp(tokens[0], tokens[5], items) == .Less
+    assert signature_token_cmp(tokens[2], tokens[5], items) == .Less
 }

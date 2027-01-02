@@ -5152,7 +5152,7 @@ fn extraction_reserve_next_page(mut ext: Extraction, completed_pages: u64, total
         return
     }
     let average_glyphs = (ext.glyphs.len() + completed_pages - 1) / completed_pages
-    let lookahead_pages = std.num.min(total_pages, completed_pages + 2)
+    let lookahead_pages = std.num.min(total_pages, completed_pages + 8)
     let estimated_total = std.num.min(std.u64.saturating_mul(average_glyphs, lookahead_pages), ext.limits.max_glyphs)
     if estimated_total > ext.glyphs.len() && ext.glyphs.cap() < estimated_total {
         ext.glyphs.reserve(estimated_total - ext.glyphs.len())

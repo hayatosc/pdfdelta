@@ -3886,7 +3886,7 @@ pub fn mapped_text_comparable_tokens(mt: MappedText) -> Vec<ComparableToken> fai
 pub fn mapped_text_comparable_tokens_with_sources(mt: MappedText) -> Vec<(ComparableToken, TextSource)> fails { PdfError } {
     let (scalar_count, token_count) = mapped_text_validated_token_counts(mt)?
     mapped_text_validate_source_map(mt, scalar_count)?
-    let tokens: Vec<(ComparableToken, TextSource)> = []
+    let tokens: Vec<(ComparableToken, TextSource)> = Vec.with_capacity(scalar_count + mt.unmapped.len())
     let unmapped_index: u64 = 0
     let source_index: u64 = 0
     let index: u64 = 0
@@ -4839,6 +4839,46 @@ pub struct NormRawBlock {
     pub page_break_following_glyphs: Vec<u64>,
 }
 
+priv struct NormParallelWork {
+    id: u64,
+    role: NormBlockRole,
+    raw: NormRawBlock,
+    pages: Vec<u32>,
+    result: Option<std.Result<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>), PdfError>>,
+}
+
+priv fn norm_raw_block_empty() -> NormRawBlock {
+    NormRawBlock {
+        mapped: MappedText { text: "", source_map: [], unmapped: [] },
+        atoms: [],
+        line_break_following_glyphs: [],
+        page_break_following_glyphs: [],
+    }
+}
+
+priv fn norm_parallel_flush(
+    move raw_chunk: Vec<NormParallelWork>,
+    document: GlyphDocument,
+    glyphs: NormGlyphIndex,
+    retain_comparison_evidence: bool,
+) -> Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> needs { std.tasks.Tasks } fails { PdfError } {
+    std.tasks.par_for_chunks_mut(mut std.Vec.view_of_mut(mut raw_chunk), 4) { _chunk_index, mut items =>
+        for item in mut items {
+            let raw = std.mem.replace(mut item.raw, norm_raw_block_empty())
+            let pages = std.mem.replace(mut item.pages, [])
+            item.result = .Some(try { norm_normalize_block(item.id, item.role, move raw, move pages, document, glyphs, retain_comparison_evidence)? })
+        }
+    }
+    let out: Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> = Vec.with_capacity(raw_chunk.len())
+    for work in move raw_chunk {
+        match move work.result {
+            .Some(result) => out.push(result?),
+            .None => fail PdfError.UnresolvedContent,
+        }
+    }
+    out
+}
+
 pub struct NormRawBuilder {
     pub text: str,
     pub source_map: Vec<SourceMapEntry>,
@@ -4908,18 +4948,26 @@ fn norm_raw_builder_push_glyph(mut b: NormRawBuilder, glyph: Glyph) -> u64 fails
 
 // merge_source_map — merge adjacent entries with equal sources
 fn norm_merge_source_map(move entries: Vec<SourceMapEntry>) -> Vec<SourceMapEntry> {
-    let merged: Vec<SourceMapEntry> = Vec.with_capacity(entries.len())
-    for entry in move entries {
-        if merged.len() > 0 {
-            let last = merged[merged.len() - 1]
-            if last.output_range.end == entry.output_range.start && last.source == entry.source {
-                merged[merged.len() - 1].output_range.end = entry.output_range.end
-                continue
-            }
+    let read: u64 = 0
+    let write: u64 = 0
+    while read < entries.len() {
+        let entry = std.mem.replace(mut entries[read], SourceMapEntry {
+            output_range: ScalarRange { start: 0, end: 0 },
+            source: text_source_empty(),
+        })
+        if write > 0
+            && entries[write - 1].output_range.end == entry.output_range.start
+            && entries[write - 1].source == entry.source
+        {
+            entries[write - 1].output_range.end = entry.output_range.end
+        } else {
+            entries[write] = move entry
+            write += 1
         }
-        merged.push(move entry)
+        read += 1
     }
-    merged
+    entries.truncate(write)
+    entries
 }
 
 fn norm_raw_builder_finish(move b: NormRawBuilder) -> NormRawBlock {
@@ -4998,6 +5046,16 @@ fn norm_build_raw_block(
     mut assigned_glyphs: NormSeen,
 ) -> NormRawBlock fails { PdfError } {
     let builder = norm_raw_builder_new()
+    let estimated_scalars: u64 = 0
+    for line_id in block.lines {
+        if norm_line_index_get(line_index, line_id) is .Some(li) {
+            let line = lines[li]
+            estimated_scalars += line.glyphs.len() + line.synthetic_spaces.len() + 1
+        }
+    }
+    builder.text = std.text.with_capacity(estimated_scalars)
+    builder.source_map.reserve(estimated_scalars)
+    builder.atoms.reserve(estimated_scalars)
     let preceding_line: u64 = NORM_EMPTY_SLOT
     let preceding_page: u32 = 0
     let have_preceding = false
@@ -5208,7 +5266,7 @@ fn norm_normalize_blocks_impl_parallel(
     }
 
     let normalized_blocks: Vec<(BlockText, Option<(Vec<Option<str>>, Vec<u8>)>)> = []
-    let raw_chunk: Vec<(u64, NormBlockRole, NormRawBlock, Vec<u32>)> = []
+    let raw_chunk: Vec<NormParallelWork> = []
     let build_error = for block in blocks {
         if !block_ids.insert(block.id) {
             fail PdfError.UnresolvedContent
@@ -5225,14 +5283,12 @@ fn norm_normalize_blocks_impl_parallel(
         match built {
             .Some(raw) => {
                 let pages = norm_block_pages(block, lines, line_index)
-                raw_chunk.push((block.id, block.role, raw, pages))
+                raw_chunk.push(NormParallelWork { id: block.id, role: block.role, raw, pages, result: .None })
                 if raw_chunk.len() == 64 {
                     let chunk = std.mem.take(mut raw_chunk)
-                    let normalized_results = std.tasks.par_map_dynamic(chunk.view_of(), 1) { item: (u64, NormBlockRole, NormRawBlock, Vec<u32>) =>
-                        try { norm_normalize_block(item.0, item.1, item.2.clone(), item.3.clone(), document, glyphs, retain_comparison_evidence)? }
-                    }
+                    let normalized_results = norm_parallel_flush(move chunk, document, glyphs, retain_comparison_evidence)?
                     for result in move normalized_results {
-                        normalized_blocks.push(result?)
+                        normalized_blocks.push(result)
                     }
                 }
             },
@@ -5243,11 +5299,9 @@ fn norm_normalize_blocks_impl_parallel(
     }
     if raw_chunk.len() > 0 {
         let chunk = std.mem.take(mut raw_chunk)
-        let normalized_results = std.tasks.par_map_dynamic(chunk.view_of(), 1) { item: (u64, NormBlockRole, NormRawBlock, Vec<u32>) =>
-            try { norm_normalize_block(item.0, item.1, item.2.clone(), item.3.clone(), document, glyphs, retain_comparison_evidence)? }
-        }
+        let normalized_results = norm_parallel_flush(move chunk, document, glyphs, retain_comparison_evidence)?
         for result in move normalized_results {
-            normalized_blocks.push(result?)
+            normalized_blocks.push(result)
         }
     }
     if build_error {
@@ -5269,8 +5323,8 @@ pub fn normalize_blocks_for_diff_parallel(
 ) -> Vec<ComparableBlock> needs { std.tasks.Tasks } fails { PdfError } {
     let impls = norm_normalize_blocks_impl_parallel(document, lines, blocks, false)?
     let out: Vec<ComparableBlock> = []
-    for item_view in impls {
-        let (text, evidence) = item_view.clone()
+    for item in move impls {
+        let (text, evidence) = move item
         let raw_tokens: Vec<Option<str>> = []
         let normalization: Vec<u8> = []
         match move evidence {
@@ -5280,7 +5334,7 @@ pub fn normalize_blocks_for_diff_parallel(
             },
             .None => (),
         }
-        out.push(ComparableBlock { text, raw_tokens, normalization })
+        out.push(ComparableBlock { text: move text, raw_tokens, normalization })
     }
     out
 }
@@ -5305,8 +5359,8 @@ pub fn normalize_blocks_for_diff(
 ) -> Vec<ComparableBlock> fails { PdfError } {
     let impls = norm_normalize_blocks_impl(document, lines, blocks, true)?
     let out: Vec<ComparableBlock> = []
-    for item_view in impls {
-        let (text, evidence) = item_view.clone()
+    for item in move impls {
+        let (text, evidence) = move item
         let raw_tokens: Vec<Option<str>> = []
         let normalization: Vec<u8> = []
         match move evidence {
@@ -5316,7 +5370,7 @@ pub fn normalize_blocks_for_diff(
             },
             .None => (),
         }
-        out.push(ComparableBlock { text, raw_tokens, normalization })
+        out.push(ComparableBlock { text: move text, raw_tokens, normalization })
     }
     out
 }
@@ -5563,6 +5617,16 @@ fn norm_union_range_many(ranges: [ScalarRange]) -> ScalarRange {
 }
 
 fn norm_expand_ligatures(move atoms: Vec<NormAtom>) -> Vec<NormAtom> {
+    let has_ligature = false
+    for atom in atoms {
+        if atom.value is NormAtomValue.Scalar(scalar) && norm_ligature_expansion(scalar).len() > 0 {
+            has_ligature = true
+            break
+        }
+    }
+    if !has_ligature {
+        return move atoms
+    }
     let expanded: Vec<NormAtom> = []
     for atom_view in atoms {
         let atom = atom_view.clone()
@@ -5746,6 +5810,25 @@ fn norm_deleted_atom2(a: NormAtom, b: NormAtom, kind: NormalizationKind) -> Norm
 }
 
 // resolve_line_breaks — exact in-place algorithm with write/index cursors.
+fn norm_atom_empty() -> NormAtom {
+    NormAtom {
+        value: NormAtomValue.Deleted,
+        raw_range: ScalarRange { start: 0, end: 0 },
+        source: text_source_empty(),
+        kinds: 0,
+    }
+}
+
+fn norm_atom_swap(mut atoms: Vec<NormAtom>, left: u64, right: u64) {
+    if left == right {
+        return
+    }
+    let a = std.mem.replace(mut atoms[left], norm_atom_empty())
+    let b = std.mem.replace(mut atoms[right], norm_atom_empty())
+    atoms[left] = move b
+    atoms[right] = move a
+}
+
 fn norm_resolve_line_breaks(mut atoms: Vec<NormAtom>, mut issues: Vec<NormalizationIssue>) {
     let write: u64 = 0
     let index: u64 = 0
@@ -5754,9 +5837,7 @@ fn norm_resolve_line_breaks(mut atoms: Vec<NormAtom>, mut issues: Vec<Normalizat
         let is_newline = atoms[index].value is NormAtomValue.Scalar(0x0a)
         if !is_newline {
             // atoms.swap(write, index)
-            let tmp = atoms[write].clone()
-            atoms[write] = atoms[index].clone()
-            atoms[index] = tmp
+            norm_atom_swap(mut atoms, write, index)
             write += 1
             index += 1
             continue
@@ -5848,9 +5929,7 @@ fn norm_resolve_line_breaks(mut atoms: Vec<NormAtom>, mut issues: Vec<Normalizat
                 raw_range: atoms[index].raw_range,
                 source: atoms[index].source.clone(),
             })
-            let tmp = atoms[write].clone()
-            atoms[write] = atoms[index].clone()
-            atoms[index] = tmp
+            norm_atom_swap(mut atoms, write, index)
             write += 1
         }
         index += 1
@@ -5929,9 +6008,7 @@ fn norm_collapse_whitespace(mut atoms: Vec<NormAtom>) {
             _ => (),
         }
         if !first_is_ws {
-            let tmp = atoms[write].clone()
-            atoms[write] = atoms[index].clone()
-            atoms[index] = tmp
+            norm_atom_swap(mut atoms, write, index)
             write += 1
             index += 1
             continue
@@ -5956,9 +6033,7 @@ fn norm_collapse_whitespace(mut atoms: Vec<NormAtom>) {
         let run_len = index - start
         let single_space = run_len == 1 && atoms[start].value is NormAtomValue.Scalar(0x20)
         if single_space {
-            let tmp = atoms[write].clone()
-            atoms[write] = atoms[start].clone()
-            atoms[start] = tmp
+            norm_atom_swap(mut atoms, write, start)
         } else {
             // merged atom: union raw ranges, combined source, merged kinds + WhitespaceCollapse
             let rr = atoms[start].raw_range
@@ -6009,17 +6084,140 @@ pub struct NormFinalPiece {
     pub kinds: u8,
 }
 
+
+fn norm_atoms_simple_ascii(atoms: [NormAtom]) -> bool {
+    if atoms.len() == 0 {
+        return false
+    }
+    for atom in atoms {
+        match atom.value {
+            NormAtomValue.Scalar(scalar) => {
+                if scalar > 0x7f {
+                    return false
+                }
+            },
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn norm_assemble_ascii_canonical(move atoms: Vec<NormAtom>, collect_events: bool) -> (MappedText, Vec<NormalizationEvent>) {
+    let atom_count = atoms.len()
+    let text = std.text.with_capacity(atom_count)
+    let source_map: Vec<SourceMapEntry> = Vec.with_capacity(atom_count)
+    let events: Vec<NormalizationEvent> = []
+    let scalar_index: u64 = 0
+    let index: u64 = 0
+    while index < atoms.len() {
+        let scalar = match atoms[index].value {
+            NormAtomValue.Scalar(s) => s,
+            _ => 0,
+        }
+        let start = scalar_index
+        let raw_range = atoms[index].raw_range
+        let kinds = atoms[index].kinds
+        let source = std.mem.replace(mut atoms[index].source, text_source_empty())
+        let carriage_return = scalar == 0x0d && index + 1 < atoms.len() && atoms[index + 1].value is NormAtomValue.Scalar(0x0a)
+        if carriage_return {
+            let next_range = atoms[index + 1].raw_range
+            let next_kinds = atoms[index + 1].kinds
+            let next_source = std.mem.replace(mut atoms[index + 1].source, text_source_empty())
+            let combined_source = text_source_combine([source, next_source])
+            text.push("\r\n")
+            scalar_index += 2
+            source_map.push(SourceMapEntry {
+                output_range: ScalarRange { start, end: scalar_index },
+                source: combined_source.clone(),
+            })
+            if collect_events {
+                for kind in norm_kinds_list(kinds | next_kinds) {
+                    events.push(NormalizationEvent {
+                        kind,
+                        raw_range: norm_union_range2(raw_range, next_range),
+                        canonical_range: ScalarRange { start, end: scalar_index },
+                        source: combined_source.clone(),
+                    })
+                }
+            }
+            index += 2
+        } else {
+            std.text.push_scalar(mut text, scalar)
+            scalar_index += 1
+            source_map.push(SourceMapEntry {
+                output_range: ScalarRange { start, end: scalar_index },
+                source: source.clone(),
+            })
+            if collect_events {
+                for kind in norm_kinds_list(kinds) {
+                    events.push(NormalizationEvent {
+                        kind,
+                        raw_range,
+                        canonical_range: ScalarRange { start, end: scalar_index },
+                        source: source.clone(),
+                    })
+                }
+            }
+            index += 1
+        }
+    }
+    (MappedText { text, source_map, unmapped: [] }, events)
+}
+
 fn norm_normalize_nfc(move atoms: Vec<NormAtom>) -> Vec<NormFinalPiece> {
+    let simple_ascii = atoms.len() > 0
+    for i in 0..atoms.len() {
+        match atoms[i].value {
+            NormAtomValue.Scalar(scalar) => {
+                if scalar > 0x7f {
+                    simple_ascii = false
+                }
+            },
+            _ => simple_ascii = false,
+        }
+    }
+    if simple_ascii {
+        let pieces: Vec<NormFinalPiece> = Vec.with_capacity(atoms.len())
+        let index: u64 = 0
+        while index < atoms.len() {
+            let scalar = match atoms[index].value {
+                NormAtomValue.Scalar(s) => s,
+                _ => 0,
+            }
+            let raw_range = atoms[index].raw_range
+            let kinds = atoms[index].kinds
+            let carriage_return = scalar == 0x0d && index + 1 < atoms.len() && atoms[index + 1].value is NormAtomValue.Scalar(0x0a)
+            if carriage_return {
+                let next_range = atoms[index + 1].raw_range
+                let next_kinds = atoms[index + 1].kinds
+                pieces.push(NormFinalPiece {
+                    value: NormFinalValue.FText(NormTextPiece.PieceStr("\r\n")),
+                    raw_range: norm_union_range2(raw_range, next_range),
+                    source: text_source_combine([std.mem.replace(mut atoms[index].source, text_source_empty()), std.mem.replace(mut atoms[index + 1].source, text_source_empty())]),
+                    kinds: kinds | next_kinds,
+                })
+                index += 2
+            } else {
+                pieces.push(NormFinalPiece {
+                    value: NormFinalValue.FText(NormTextPiece.PieceChar(scalar)),
+                    raw_range,
+                    source: std.mem.replace(mut atoms[index].source, text_source_empty()),
+                    kinds,
+                })
+                index += 1
+            }
+        }
+        return pieces
+    }
     let pieces: Vec<NormFinalPiece> = []
     let mapped_run: Vec<NormAtom> = []
 
-    for atom_view in atoms {
-        let atom = atom_view.clone()
+    for atom in move atoms {
+        if atom.value is NormAtomValue.Scalar(_) {
+            mapped_run.push(move atom)
+            continue
+        }
         match atom.value.clone() {
-            NormAtomValue.Scalar(_) => {
-                mapped_run.push(atom.clone())
-            },
-
             NormAtomValue.Unmapped(font_hash, glyph_id) => {
                 norm_flush_nfc_run(mut mapped_run, mut pieces)
                 pieces.push(NormFinalPiece {
@@ -6038,6 +6236,7 @@ fn norm_normalize_nfc(move atoms: Vec<NormAtom>) -> Vec<NormFinalPiece> {
                     kinds: atom.kinds,
                 })
             },
+            NormAtomValue.Scalar(_) => {},
         }
     }
     norm_flush_nfc_run(mut mapped_run, mut pieces)
@@ -6068,27 +6267,29 @@ fn norm_flush_nfc_run(mut run: Vec<NormAtom>, mut pieces: Vec<NormFinalPiece>) {
     if all_ascii {
         let index: u64 = 0
         while index < run.len() {
-            let atom = run[index]
-            let scalar = match atom.value {
+            let scalar = match run[index].value {
                 NormAtomValue.Scalar(s) => s,
                 _ => 0,
             }
+            let raw_range = run[index].raw_range
+            let kinds = run[index].kinds
             let carriage_return = scalar == 0x0d && index + 1 < run.len() && run[index + 1].value is NormAtomValue.Scalar(0x0a)
             if carriage_return {
-                let next = run[index + 1]
+                let next_range = run[index + 1].raw_range
+                let next_kinds = run[index + 1].kinds
                 pieces.push(NormFinalPiece {
                     value: NormFinalValue.FText(NormTextPiece.PieceStr("\r\n")),
-                    raw_range: norm_union_range2(atom.raw_range, next.raw_range),
-                    source: text_source_combine([atom.source.clone(), next.source.clone()]),
-                    kinds: atom.kinds | next.kinds,
+                    raw_range: norm_union_range2(raw_range, next_range),
+                    source: text_source_combine([std.mem.replace(mut run[index].source, text_source_empty()), std.mem.replace(mut run[index + 1].source, text_source_empty())]),
+                    kinds: kinds | next_kinds,
                 })
                 index += 2
             } else {
                 pieces.push(NormFinalPiece {
                     value: NormFinalValue.FText(NormTextPiece.PieceChar(scalar)),
-                    raw_range: atom.raw_range,
-                    source: atom.source.clone(),
-                    kinds: atom.kinds,
+                    raw_range,
+                    source: std.mem.replace(mut run[index].source, text_source_empty()),
+                    kinds,
                 })
                 index += 1
             }
@@ -6186,8 +6387,9 @@ fn norm_push_piece_text(piece: NormTextPiece, mut text: str) -> u64 {
 }
 
 fn norm_assemble_canonical(move pieces: Vec<NormFinalPiece>, collect_events: bool) -> (MappedText, Vec<NormalizationEvent>) {
-    let text = ""
-    let source_map: Vec<SourceMapEntry> = []
+    let piece_count = pieces.len()
+    let text = std.text.with_capacity(piece_count)
+    let source_map: Vec<SourceMapEntry> = Vec.with_capacity(piece_count)
     let unmapped: Vec<UnmappedToken> = []
     let events: Vec<NormalizationEvent> = []
     let scalar_index: u64 = 0
@@ -6292,17 +6494,14 @@ fn norm_event_final_key_cmp(a: NormalizationEvent, b: NormalizationEvent) -> std
 fn norm_merge_events(move events: Vec<NormalizationEvent>) -> Vec<NormalizationEvent> {
     std.slice.sort_by(mut events, |a, b| norm_event_sort_key_cmp(a, b))
     let merged: Vec<NormalizationEvent> = []
-    for event_view in events {
-        let event = event_view.clone()
+    for event in move events {
         let mergeable = false
         let last_raw_end: u64 = 0
         let last_can_end: u64 = 0
-        let last_source = text_source_empty()
         if merged.len() > 0 {
             let last = merged[merged.len() - 1]
             last_raw_end = last.raw_range.end
             last_can_end = last.canonical_range.end
-            last_source = last.source.clone()
             if last.kind == event.kind
                 && event.raw_range.start <= last.raw_range.end
                 && event.canonical_range.start <= last.canonical_range.end {
@@ -6312,9 +6511,10 @@ fn norm_merge_events(move events: Vec<NormalizationEvent>) -> Vec<NormalizationE
         if mergeable {
             merged[merged.len() - 1].raw_range.end = std.num.max(last_raw_end, event.raw_range.end)
             merged[merged.len() - 1].canonical_range.end = std.num.max(last_can_end, event.canonical_range.end)
-            merged[merged.len() - 1].source = text_source_combine([last_source.clone(), event.source.clone()])
+            let previous_source = std.mem.replace(mut merged[merged.len() - 1].source, text_source_empty())
+            merged[merged.len() - 1].source = text_source_combine([previous_source, event.source])
         } else {
-            merged.push(event.clone())
+            merged.push(move event)
         }
     }
     std.slice.sort_by(mut merged, |a, b| norm_event_final_key_cmp(a, b))
@@ -6493,7 +6693,7 @@ fn norm_canonical_font_size_signatures(
     document: GlyphDocument,
     glyphs: NormGlyphIndex,
 ) -> Option<Vec<FontSizeSignature>> fails { PdfError } ensures { r => norm_optional_font_signatures_valid(r, tokens.len()) } {
-    let signatures: Vec<FontSizeSignature> = []
+    let signatures: Vec<FontSizeSignature> = Vec.with_capacity(tokens.len())
     let sizes: Vec<f64> = []
     let bits_scratch: Vec<u64> = []
     for pair in tokens {
@@ -6528,7 +6728,7 @@ fn norm_canonical_position_signatures(
     document: GlyphDocument,
     glyphs: NormGlyphIndex,
 ) -> Option<Vec<PositionSignature>> fails { PdfError } ensures { r => norm_optional_position_signatures_valid(r, tokens.len()) } {
-    let signatures: Vec<PositionSignature> = []
+    let signatures: Vec<PositionSignature> = Vec.with_capacity(tokens.len())
     for pair in tokens {
         let source = pair.1
         if text_source_atoms_len(source) == 0 {
@@ -6761,8 +6961,12 @@ fn norm_normalize_block(
     let issues: Vec<NormalizationIssue> = []
     norm_resolve_line_breaks(mut atoms, mut issues)
     norm_collapse_whitespace(mut atoms)
-    let pieces = norm_normalize_nfc(atoms)
-    let (canonical, events) = norm_assemble_canonical(pieces, true)
+    let (canonical, events) = if norm_atoms_simple_ascii(atoms) {
+        norm_assemble_ascii_canonical(atoms, true)
+    } else {
+        let pieces = norm_normalize_nfc(atoms)
+        norm_assemble_canonical(pieces, true)
+    }
     let canonical_tokens = mapped_text_comparable_tokens_with_sources(canonical)?
     let line_breaks = norm_canonical_breaks(std.Vec.view_of(canonical_tokens), std.Vec.view_of(line_break_following_glyphs))
     let font_size_signatures = norm_canonical_font_size_signatures(std.Vec.view_of(canonical_tokens), document, glyphs)?

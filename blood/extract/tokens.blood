@@ -458,9 +458,9 @@ priv fn comparable_tokens_with_sources(
 ) -> Vec<(ComparableToken, TextSource)> fails { pdfdelta.PdfError } {
     let counts = validated_token_counts(m)?
     let scalar_count = counts.0
-    let _token_count = counts.1
+    let token_count = counts.1
     validate_source_map(m, scalar_count)?
-    let tokens: Vec<(ComparableToken, TextSource)> = []
+    let tokens: Vec<(ComparableToken, TextSource)> = Vec.with_capacity(token_count)
     let unmapped_index: u64 = 0
     let source_index: u64 = 0
     let index: u64 = 0
@@ -739,29 +739,33 @@ priv fn unmapped_token_text(font_hash: [u8], glyph_id: u16) -> str {
 /// path ever reads displacements, so the difference against
 /// `Document::filtered_displacements` is unobservable (documented deviation).
 pub fn visible_document(move document: GlyphDocument) -> GlyphDocument {
-    let has_hidden = for glyph in document.items {
-        if !glyph_is_comparison_visible(glyph) {
-            break true
+    let items = move document.items
+    let vector_lines = move document.vector_lines
+    let has_hidden = false
+    let scan = 0
+    while scan < items.len() {
+        if !glyph_is_comparison_visible(items[scan]) {
+            has_hidden = true
+            scan = items.len()
+        } else {
+            scan += 1
         }
-    } else { false }
+    }
     if !has_hidden {
         return GlyphDocument {
-            items: document.items,
-            vector_lines: document.vector_lines,
+            items: move items,
+            vector_lines: move vector_lines,
             marked_content: [],
             displacements: [],
             non_text_paint_bounds: [],
         }
     }
-    let kept: Vec<Glyph> = Vec.with_capacity(document.items.len())
-    for glyph in move document.items {
-        if glyph_is_comparison_visible(glyph) {
-            kept.push(move glyph)
-        }
+    items.retain { glyph =>
+        glyph_is_comparison_visible(glyph)
     }
     GlyphDocument {
-        items: kept,
-        vector_lines: document.vector_lines,
+        items: move items,
+        vector_lines: move vector_lines,
         marked_content: [],
         displacements: [],
         non_text_paint_bounds: [],
@@ -1050,7 +1054,7 @@ priv fn stream_from_layout(
         emit_fallback_tokens(glyph, block_count, mut entry)
         fallback.insert(glyph.page, entry)
     }
-    let merged = insert_fallback_tokens(tokens, source_glyphs, mut fallback)
+    let merged = insert_fallback_tokens(move tokens, source_glyphs, mut fallback)
     let tokens2 = merged.0
     let sources2 = merged.1
     if strip_furniture {
@@ -1069,6 +1073,7 @@ priv fn stream_from_layout(
         conservation: clone_conservation(conservation),
     }
 }
+
 
 pub fn clone_conservation(c: Conservation) -> Conservation {
     let pages: Vec<PageConservation> = []
@@ -1106,30 +1111,40 @@ pub fn clone_glyph_ids(ids: [u64]) -> Vec<u64> {
 /// of that page's token run in content-stream order; pages without any block
 /// tokens append afterwards, sorted by page.
 priv fn insert_fallback_tokens(
-    tokens: [pdfdelta.Token],
+    move tokens: Vec<pdfdelta.Token>,
     source_glyphs: [Vec<u64>],
     mut fallback: Map<u32, Vec<(pdfdelta.Token, u64)>>,
 ) -> (Vec<pdfdelta.Token>, Vec<Vec<u64>>) {
     let retained = source_glyphs.len() > 0
-    let out: Vec<pdfdelta.Token> = []
+    if fallback.len() == 0 {
+        let out_sources: Vec<Vec<u64>> = []
+        if retained {
+            for i in 0..source_glyphs.len() {
+                out_sources.push(clone_glyph_ids(source_glyphs[i]))
+            }
+        }
+        return (move tokens, out_sources)
+    }
+    let out: Vec<pdfdelta.Token> = Vec.with_capacity(tokens.len())
     let out_sources: Vec<Vec<u64>> = []
     let next_source: u64 = 0
     let current_page: Option<u32> = .None
-    for i in 0..tokens.len() {
-        let token_page = tokens[i].page
+    for token in move tokens {
+        let token_page = token.page
         if current_page is .Some(p) && p != token_page {
             let extra = fallback.remove(p)
             if extra is .Some(items) {
-                for j in 0..items.len() {
-                    out.push(clone_token(items[j].0))
+                for item in move items {
+                    let glyph_id = item.1
+                    out.push(move item.0)
                     if retained {
-                        out_sources.push([items[j].1])
+                        out_sources.push([glyph_id])
                     }
                 }
             }
         }
         current_page = .Some(token_page)
-        out.push(clone_token(tokens[i]))
+        out.push(move token)
         if retained {
             if next_source < source_glyphs.len() {
                 out_sources.push(clone_glyph_ids(source_glyphs[next_source]))
@@ -1142,10 +1157,11 @@ priv fn insert_fallback_tokens(
     if current_page is .Some(p) {
         let extra = fallback.remove(p)
         if extra is .Some(items) {
-            for j in 0..items.len() {
-                out.push(clone_token(items[j].0))
+            for item in move items {
+                let glyph_id = item.1
+                out.push(move item.0)
                 if retained {
-                    out_sources.push([items[j].1])
+                    out_sources.push([glyph_id])
                 }
             }
         }
@@ -1158,11 +1174,12 @@ priv fn insert_fallback_tokens(
     }
     remaining.sort()
     for page in remaining {
-        let items = fallback.get(page) ?? []
-        for j in 0..items.len() {
-            out.push(clone_token(items[j].0))
+        let items = fallback.remove(page) ?? []
+        for item in move items {
+            let glyph_id = item.1
+            out.push(move item.0)
             if retained {
-                out_sources.push([items[j].1])
+                out_sources.push([glyph_id])
             }
         }
     }
@@ -1217,28 +1234,31 @@ priv fn token_position_of(p: PositionSignature) -> pdfdelta.TokenPosition {
 }
 
 priv fn token_font_size(signatures: Option<Vec<FontSizeSignature>>, start: u64, end: u64) -> Option<f64> {
-    if signatures is .None || end > (signatures ?? []).len() || start >= end {
+    if signatures is .None {
         return .None
     }
-    let list = signatures ?? []
-    let size_bits: Option<u64> = .None
-    let i = start
-    while i < end {
-        for bit_index in 0..font_signature_len(list[i]) {
-            let bits = font_signature_bit(list[i], bit_index)
-            if size_bits is .None {
-                size_bits = .Some(bits)
-            } else if (size_bits ?? 0) != bits {
-                return .None
-            }
+    if signatures is .Some(list) {
+        if end > list.len() || start >= end {
+            return .None
         }
-        i += 1
+        let size_bits: Option<u64> = .None
+        let i = start
+        while i < end {
+            for bit_index in 0..font_signature_len(list[i]) {
+                let bits = font_signature_bit(list[i], bit_index)
+                if size_bits is .None {
+                    size_bits = .Some(bits)
+                } else if (size_bits ?? 0) != bits {
+                    return .None
+                }
+            }
+            i += 1
+        }
+        if size_bits is .Some(bits) {
+            return .Some(std.f64.from_bits(bits))
+        }
     }
-    if size_bits is .Some(bits) {
-        .Some(std.f64.from_bits(bits))
-    } else {
-        .None
-    }
+    .None
 }
 
 priv fn token_raw_text(raw_tokens: Vec<Option<str>>, start: u64, end: u64) -> Option<str> {
@@ -1281,14 +1301,12 @@ priv fn source_position(source: TextSource, glyphs: GlyphLookup, items: [Glyph])
 }
 
 priv fn indexed_position(positions: Option<Vec<PositionSignature>>, index: u64) -> Option<pdfdelta.TokenPosition> {
-    if positions is .None {
-        return .None
+    if positions is .Some(list) {
+        if index < list.len() {
+            return .Some(token_position_of(list[index]))
+        }
     }
-    let list = positions ?? []
-    if index >= list.len() {
-        return .None
-    }
-    .Some(token_position_of(list[index]))
+    .None
 }
 
 priv fn push_fallback_token(mut out: Vec<(pdfdelta.Token, u64)>, move text: str, glyph: Glyph, block: u64) {
@@ -1338,9 +1356,10 @@ priv fn block_tokens(
         match tokens[index].0 {
             .Unmapped { font_hash, glyph_id } => {
                 let source = tokens[index].1
-                let glyph_sources: Vec<u64> = []
                 if retain_sources {
+                    let glyph_sources: Vec<u64> = []
                     collect_source_glyphs(source, mut glyph_sources)
+                    out_sources.push(glyph_sources)
                 }
                 out.push(pdfdelta.Token {
                     text: unmapped_token_text(font_hash, glyph_id),
@@ -1355,9 +1374,6 @@ priv fn block_tokens(
                     page_break_after: page_break_after[index],
                     normalization: if index < block.normalization.len() { block.normalization[index] } else { 0 },
                 })
-                if retain_sources {
-                    out_sources.push(glyph_sources)
-                }
                 index += 1
             },
             .Scalar(scalar) => {
@@ -1402,11 +1418,12 @@ priv fn block_tokens(
                             }
                         }
                     }
-                    let glyph_sources: Vec<u64> = []
                     if retain_sources {
+                        let glyph_sources: Vec<u64> = []
                         for j in token_start..index {
                             collect_source_glyphs(tokens[j].1, mut glyph_sources)
                         }
+                        out_sources.push(glyph_sources)
                     }
                     let final_page: u32 = if page is .Some(p) { p } else { fallback_page }
                     out.push(pdfdelta.Token {
@@ -1422,9 +1439,6 @@ priv fn block_tokens(
                         page_break_after: page_break,
                         normalization,
                     })
-                    if retain_sources {
-                        out_sources.push(glyph_sources)
-                    }
                 }
             },
         }
@@ -2382,7 +2396,7 @@ test "fallback tokens are appended to their page in content order" {
     let fallback: Map<u32, Vec<(pdfdelta.Token, u64)>> = Map.new()
     fallback.insert(0, [(test_plain_token(0, "x"), 1)])
     fallback.insert(1, [(test_plain_token(1, "y"), 2)])
-    let merged = insert_fallback_tokens(tokens, [], mut fallback)
+    let merged = insert_fallback_tokens(move tokens, [], mut fallback)
     let texts: Vec<str> = []
     for i in 0..merged.0.len() {
         texts.push(merged.0[i].text.clone())
@@ -2395,7 +2409,7 @@ test "fallback tokens of unknown pages append sorted by page" {
     let fallback: Map<u32, Vec<(pdfdelta.Token, u64)>> = Map.new()
     fallback.insert(5, [(test_plain_token(5, "five"), 1)])
     fallback.insert(2, [(test_plain_token(2, "two"), 2)])
-    let merged = insert_fallback_tokens(tokens, [], mut fallback)
+    let merged = insert_fallback_tokens(move tokens, [], mut fallback)
     let texts: Vec<str> = []
     for i in 0..merged.0.len() {
         texts.push(merged.0[i].text.clone())
@@ -3714,43 +3728,55 @@ priv fn conv_text_source_atom(a: pdfdelta.TextSourceAtom) -> TextSourceAtom {
     }
 }
 
-priv fn conv_text_source(s: pdfdelta.TextSource) -> TextSource {
-    let atoms: Vec<TextSourceAtom> = []
-    for a in pdfdelta.text_source_atom_vec(s) {
-        atoms.push(conv_text_source_atom(a))
+priv fn conv_text_source(move s: pdfdelta.TextSource) -> TextSource {
+    match move s.atoms {
+        pdfdelta.TextSourceAtoms.Single(atom) => TextSource { atoms: TextSourceAtoms.Single(conv_text_source_atom(atom)) },
+        pdfdelta.TextSourceAtoms.Many(atoms) => {
+            let out: Vec<TextSourceAtom> = Vec.with_capacity(atoms.len())
+            for a in move atoms {
+                out.push(conv_text_source_atom(a))
+            }
+            TextSource { atoms: text_source_atoms_from_vec_local(move out) }
+        },
     }
-    text_source_from_vec(move atoms)
 }
 
-priv fn conv_source_map_entry(e: pdfdelta.SourceMapEntry) -> SourceMapEntry {
-    SourceMapEntry { output_range: conv_scalar_range(e.output_range), source: conv_text_source(e.source) }
+priv fn text_source_atoms_from_vec_local(move atoms: Vec<TextSourceAtom>) -> TextSourceAtoms {
+    if atoms.len() == 1 {
+        return TextSourceAtoms.Single(atoms[0])
+    }
+    TextSourceAtoms.Many(atoms)
 }
 
-priv fn conv_unmapped_token(u: pdfdelta.UnmappedToken) -> UnmappedToken {
+priv fn conv_source_map_entry(move e: pdfdelta.SourceMapEntry) -> SourceMapEntry {
+    SourceMapEntry { output_range: conv_scalar_range(e.output_range), source: conv_text_source(move e.source) }
+}
+
+priv fn conv_unmapped_token(move u: pdfdelta.UnmappedToken) -> UnmappedToken {
     UnmappedToken {
         scalar_index: u.scalar_index,
-        font_hash: u.font_hash.clone(),
+        font_hash: move u.font_hash,
         glyph_id: u.glyph_id,
-        source: conv_text_source(u.source),
+        source: conv_text_source(move u.source),
     }
 }
 
-priv fn conv_mapped_text(m: pdfdelta.MappedText) -> MappedText {
-    let sm: Vec<SourceMapEntry> = []
-    for e in m.source_map {
-        sm.push(conv_source_map_entry(e))
+priv fn conv_mapped_text(move m: pdfdelta.MappedText) -> MappedText {
+    let sm: Vec<SourceMapEntry> = Vec.with_capacity(m.source_map.len())
+    for e in move m.source_map {
+        sm.push(conv_source_map_entry(move e))
     }
-    let un: Vec<UnmappedToken> = []
-    for u in m.unmapped {
-        un.push(conv_unmapped_token(u))
+    let un: Vec<UnmappedToken> = Vec.with_capacity(m.unmapped.len())
+    for u in move m.unmapped {
+        un.push(conv_unmapped_token(move u))
     }
-    MappedText { text: m.text.clone(), source_map: sm, unmapped: un }
+    MappedText { text: move m.text, source_map: sm, unmapped: un }
 }
 
-priv fn conv_comparable_token(t: pdfdelta.ComparableToken) -> ComparableToken {
-    match t {
+priv fn conv_comparable_token(move t: pdfdelta.ComparableToken) -> ComparableToken {
+    match move t {
         pdfdelta.ComparableToken.Scalar(c) => ComparableToken.Scalar(c),
-        pdfdelta.ComparableToken.Unmapped(hash, glyph_id) => ComparableToken.Unmapped { font_hash: hash.clone(), glyph_id: glyph_id },
+        pdfdelta.ComparableToken.Unmapped(hash, glyph_id) => ComparableToken.Unmapped { font_hash: move hash, glyph_id: glyph_id },
     }
 }
 
@@ -3764,24 +3790,24 @@ priv fn conv_normalization_kind(k: pdfdelta.NormalizationKind) -> NormalizationK
     }
 }
 
-priv fn conv_normalization_event(e: pdfdelta.NormalizationEvent) -> NormalizationEvent {
+priv fn conv_normalization_event(move e: pdfdelta.NormalizationEvent) -> NormalizationEvent {
     NormalizationEvent {
         kind: conv_normalization_kind(e.kind),
         raw_range: conv_scalar_range(e.raw_range),
         canonical_range: conv_scalar_range(e.canonical_range),
-        source: conv_text_source(e.source),
+        source: conv_text_source(move e.source),
     }
 }
 
-priv fn conv_normalization_issue(i: pdfdelta.NormalizationIssue) -> NormalizationIssue {
+priv fn conv_normalization_issue(move i: pdfdelta.NormalizationIssue) -> NormalizationIssue {
     let kind = match i.kind {
         pdfdelta.NormalizationIssueKind.AmbiguousLineBreak => NormalizationIssueKind.AmbiguousLineBreak,
     }
-    NormalizationIssue { kind: kind, raw_range: conv_scalar_range(i.raw_range), source: conv_text_source(i.source) }
+    NormalizationIssue { kind: kind, raw_range: conv_scalar_range(i.raw_range), source: conv_text_source(move i.source) }
 }
 
-priv fn conv_font_size_signature(s: pdfdelta.FontSizeSignature) -> FontSizeSignature {
-    FontSizeSignature { first: s.first, second: s.second, len: s.len, extra: s.extra.clone() }
+priv fn conv_font_size_signature(move s: pdfdelta.FontSizeSignature) -> FontSizeSignature {
+    FontSizeSignature { first: s.first, second: s.second, len: s.len, extra: move s.extra }
 }
 
 priv fn conv_position_signature(p: pdfdelta.PositionSignature) -> PositionSignature {
@@ -3801,34 +3827,34 @@ priv fn conv_block_role(r: pdfdelta.NormBlockRole) -> BlockRole {
     }
 }
 
-priv fn conv_block_text(t: pdfdelta.BlockText) -> BlockText {
-    let mt: Vec<ComparableToken> = []
-    for tok in t.matching_tokens {
-        mt.push(conv_comparable_token(tok))
+priv fn conv_block_text(move t: pdfdelta.BlockText) -> BlockText {
+    let mt: Vec<ComparableToken> = Vec.with_capacity(t.matching_tokens.len())
+    for tok in move t.matching_tokens {
+        mt.push(conv_comparable_token(move tok))
     }
-    let events: Vec<NormalizationEvent> = []
-    for e in t.normalization_events {
-        events.push(conv_normalization_event(e))
+    let events: Vec<NormalizationEvent> = Vec.with_capacity(t.normalization_events.len())
+    for e in move t.normalization_events {
+        events.push(conv_normalization_event(move e))
     }
-    let issues: Vec<NormalizationIssue> = []
-    for i in t.issues {
-        issues.push(conv_normalization_issue(i))
+    let issues: Vec<NormalizationIssue> = Vec.with_capacity(t.issues.len())
+    for i in move t.issues {
+        issues.push(conv_normalization_issue(move i))
     }
-    let font_sizes: Option<Vec<FontSizeSignature>> = match t.font_size_signatures {
+    let font_sizes: Option<Vec<FontSizeSignature>> = match move t.font_size_signatures {
         .Some(list) => {
-            let out: Vec<FontSizeSignature> = []
-            for s in list {
-                out.push(conv_font_size_signature(s))
+            let out: Vec<FontSizeSignature> = Vec.with_capacity(list.len())
+            for sig in move list {
+                out.push(conv_font_size_signature(move sig))
             }
             .Some(out)
         },
         .None => .None,
     }
-    let positions: Option<Vec<PositionSignature>> = match t.position_signatures {
+    let positions: Option<Vec<PositionSignature>> = match move t.position_signatures {
         .Some(list) => {
-            let out: Vec<PositionSignature> = []
-            for p in list {
-                out.push(conv_position_signature(p))
+            let out: Vec<PositionSignature> = Vec.with_capacity(list.len())
+            for pos in move list {
+                out.push(conv_position_signature(pos))
             }
             .Some(out)
         },
@@ -3837,30 +3863,23 @@ priv fn conv_block_text(t: pdfdelta.BlockText) -> BlockText {
     BlockText {
         block: t.block,
         role: conv_block_role(t.role),
-        raw: conv_mapped_text(t.raw),
-        canonical: conv_mapped_text(t.canonical),
-        matching: t.matching.clone(),
+        raw: conv_mapped_text(move t.raw),
+        canonical: conv_mapped_text(move t.canonical),
+        matching: move t.matching,
         matching_tokens: mt,
         numeric_mask_applied: t.numeric_mask_applied,
         normalization_events: events,
         issues: issues,
-        pages: t.pages.clone(),
+        pages: move t.pages,
         font_size_signatures: font_sizes,
         position_signatures: positions,
-        line_breaks: match t.line_breaks { .Some(v) => .Some(v.clone()), .None => .None },
-        page_breaks: match t.page_breaks { .Some(v) => .Some(v.clone()), .None => .None },
+        line_breaks: move t.line_breaks,
+        page_breaks: move t.page_breaks,
     }
 }
 
-priv fn conv_comparable_block(b: pdfdelta.ComparableBlock) -> ComparableBlock {
-    let raws: Vec<Option<str>> = []
-    for r in b.raw_tokens {
-        match r {
-            .Some(s) => raws.push(.Some(s.clone())),
-            .None => raws.push(.None),
-        }
-    }
-    ComparableBlock { text: conv_block_text(b.text), raw_tokens: raws, normalization: b.normalization.clone() }
+priv fn conv_comparable_block(move b: pdfdelta.ComparableBlock) -> ComparableBlock {
+    ComparableBlock { text: conv_block_text(move b.text), raw_tokens: move b.raw_tokens, normalization: move b.normalization }
 }
 
 /// `tokens_with_options` with default options, end to end: visible glyphs ->
@@ -3879,8 +3898,8 @@ fn token_stream_from_normalized_inputs_options(
         pdfdelta.normalize_blocks_for_diff(visible, norm_lines, norm_blocks)?
     }
     let converted: Vec<ComparableBlock> = []
-    for cb in comparable {
-        converted.push(conv_comparable_block(cb))
+    for cb in move comparable {
+        converted.push(conv_comparable_block(move cb))
     }
     let filtered = visible_document(move visible)
     let glyphs = glyph_lookup_new(filtered.items)
@@ -3926,8 +3945,8 @@ pub fn token_stream_from_layout_inputs(
     let inputs = token_layout_inputs(lines, layout_blocks)
     let comparable = pdfdelta.normalize_blocks_for_diff(visible, inputs.0, inputs.1)?
     let converted: Vec<ComparableBlock> = []
-    for cb in comparable {
-        converted.push(conv_comparable_block(cb))
+    for cb in move comparable {
+        converted.push(conv_comparable_block(move cb))
     }
     tokens_from_normalized(move visible, converted)?
 }
@@ -3939,6 +3958,24 @@ pub fn token_stream_from_layout_inputs_parallel(
 ) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
     let inputs = token_layout_inputs(lines, layout_blocks)
     token_stream_from_normalized_inputs(move visible, inputs.0, inputs.1, true)?
+}
+
+
+pub fn token_stream_from_visible_layout_inputs_parallel_options(
+    visible: GlyphDocument,
+    lines: [pdfdelta.Line],
+    layout_blocks: [pdfdelta.Block],
+    strip_furniture: bool,
+) -> TokenStream needs { std.tasks.Tasks } fails { pdfdelta.PdfError } {
+    let inputs = token_layout_inputs(lines, layout_blocks)
+    let comparable = pdfdelta.normalize_blocks_for_diff_parallel(visible, inputs.0, inputs.1)?
+    let converted: Vec<ComparableBlock> = []
+    for cb in move comparable {
+        converted.push(conv_comparable_block(move cb))
+    }
+    let glyphs = glyph_lookup_new(visible.items)
+    let conservation = conservation_of(visible)
+    stream_from_layout(visible, glyphs, conservation, converted, strip_furniture, false)?
 }
 
 pub fn token_stream_from_layout_inputs_parallel_options(

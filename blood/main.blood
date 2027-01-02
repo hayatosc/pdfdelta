@@ -444,6 +444,32 @@ fn flow_extract_stream_password(data: [u8], password: Option<str>, move identiti
     tokens_for_document_parallel(flow_extract_document_password(data, password, move identities, limit_scale)?)?
 }
 
+
+
+struct FlowExtractedSide {
+    side: SideCandidates,
+    issues: Vec<ExtractionIssue>,
+    glyph_name_identity_pages: Vec<u32>,
+}
+
+fn flow_extract_side_password(data: [u8], password: Option<str>, move identities: Vec<(Vec<u8>, Vec<u8>)>, limit_scale: f64) -> FlowExtractedSide needs { std.tasks.Tasks } fails { PdfError } {
+    let outcome = flow_extract_outcome_password(data, password, move identities, limit_scale)?
+    let side = order_candidates_for_document(move outcome.document)?
+    FlowExtractedSide {
+        side,
+        issues: outcome.issues,
+        glyph_name_identity_pages: outcome.glyph_name_identity_pages,
+    }
+}
+
+fn pop_extraction_outcome_result(mut results: Vec<std.Result<FlowExtractedSide, PdfError>>) -> std.Result<FlowExtractedSide, PdfError> fails { PdfError } {
+    try {
+        results.pop()?
+    } catch {
+        std.NotFound {} => fail PdfError.UnresolvedContent,
+    }
+}
+
 fn flow_extract_order_pair(
     old_data: [u8],
     old_password: Option<str>,
@@ -453,22 +479,30 @@ fn flow_extract_order_pair(
     move new_identities: Vec<(Vec<u8>, Vec<u8>)>,
     limit_scale: f64,
 ) -> FlowPairResult needs { std.tasks.Tasks } fails { PdfError } {
-    let old_outcome = flow_extract_outcome_password(old_data, old_password, move old_identities, limit_scale)?
-    let new_outcome = flow_extract_outcome_password(new_data, new_password, move new_identities, limit_scale)?
-    let old_side = order_candidates_for_document(move old_outcome.document)?
-    let new_side = order_candidates_for_document(move new_outcome.document)?
-    let paint = paint_comparison_issues(old_side.paint_inventory, new_side.paint_inventory)
+    let extraction_indices: Vec<u64> = [0, 1]
+    let extraction_results = std.tasks.par_map(extraction_indices.view_of()) { index: u64 =>
+        if index == 0 {
+            try { flow_extract_side_password(old_data, old_password, old_identities.clone(), limit_scale)? }
+        } else {
+            try { flow_extract_side_password(new_data, new_password, new_identities.clone(), limit_scale)? }
+        }
+    }
+    let new_result = pop_extraction_outcome_result(mut extraction_results)?
+    let old_result = pop_extraction_outcome_result(mut extraction_results)?
+    let old_extracted = old_result?
+    let new_extracted = new_result?
+    let paint = paint_comparison_issues(old_extracted.side.paint_inventory, new_extracted.side.paint_inventory)
     let old_paint_count = if paint.0.len() > 0 { 1 } else { 0 }
     let new_paint_count = if paint.1.len() > 0 { 1 } else { 0 }
-    let pair = order_pair_from_sides(move old_side, move new_side)?
+    let pair = order_pair_from_sides(move old_extracted.side, move new_extracted.side)?
     FlowPairResult {
         pair,
-        old_issues: append_extraction_issues(old_outcome.issues, paint.0),
-        new_issues: append_extraction_issues(new_outcome.issues, paint.1),
+        old_issues: append_extraction_issues(old_extracted.issues, paint.0),
+        new_issues: append_extraction_issues(new_extracted.issues, paint.1),
         old_paint_issues: old_paint_count,
         new_paint_issues: new_paint_count,
-        old_glyph_name_pages: old_outcome.glyph_name_identity_pages.clone(),
-        new_glyph_name_pages: new_outcome.glyph_name_identity_pages.clone(),
+        old_glyph_name_pages: old_extracted.glyph_name_identity_pages.clone(),
+        new_glyph_name_pages: new_extracted.glyph_name_identity_pages.clone(),
     }
 }
 
