@@ -184,20 +184,52 @@ pub enum TextSourceAtom {
     LineBreak(u64, u64),
 }
 
+/// Normalize mirror of `TextSourceAtoms`: one atom stays inline and the
+/// variant distinction remains observable exactly as in Rust.
+pub enum TextSourceAtoms {
+    Single(TextSourceAtom),
+    Many(Vec<TextSourceAtom>),
+}
+
 /// Normalize mirror of `TextSource`.
 pub struct TextSource {
-    pub atoms: Vec<TextSourceAtom>,
+    pub atoms: TextSourceAtoms,
+}
+
+priv fn text_source_atoms_len(source: TextSource) -> u64 {
+    match source.atoms {
+        TextSourceAtoms.Single(_) => 1,
+        TextSourceAtoms.Many(atoms) => atoms.len(),
+    }
+}
+
+priv fn text_source_atom_at(source: TextSource, index: u64) -> Option<TextSourceAtom> {
+    match source.atoms {
+        TextSourceAtoms.Single(atom) => if index == 0 { .Some(atom) } else { .None },
+        TextSourceAtoms.Many(atoms) => if index < atoms.len() { .Some(atoms[index]) } else { .None },
+    }
+}
+
+priv fn text_source_from_vec(move atoms: Vec<TextSourceAtom>) -> TextSource {
+    if atoms.len() == 1 {
+        TextSource { atoms: TextSourceAtoms.Single(atoms[0]) }
+    } else {
+        TextSource { atoms: TextSourceAtoms.Many(atoms) }
+    }
 }
 
 /// `TextSource::default()`: empty atoms.
 priv fn text_source_empty() -> TextSource {
-    TextSource { atoms: [] }
+    TextSource { atoms: TextSourceAtoms.Many([]) }
 }
 
 /// Normalize mirror of `FontSizeSignature`: sorted, deduplicated IEEE-754 bit
 /// patterns, never empty when constructed through `font_size_signature_new`.
 pub struct FontSizeSignature {
-    pub bits: Vec<u64>,
+    pub first: u64,
+    pub second: u64,
+    pub len: u8,
+    pub extra: Vec<u64>,
 }
 
 /// `FontSizeSignature::new`: positive finite sizes only, else none.
@@ -221,7 +253,23 @@ priv fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
             deduped.push(bits[i])
         }
     }
-    .Some(FontSizeSignature { bits: deduped })
+    if deduped.len() == 1 {
+        .Some(FontSizeSignature { first: deduped[0], second: 0, len: 1, extra: [] })
+    } else if deduped.len() == 2 {
+        .Some(FontSizeSignature { first: deduped[0], second: deduped[1], len: 2, extra: [] })
+    } else {
+        .Some(FontSizeSignature { first: deduped[0], second: deduped[1], len: deduped.len().to_u8(), extra: deduped })
+    }
+}
+
+priv fn font_signature_len(sig: FontSizeSignature) -> u64 { sig.len.to_u64() }
+
+priv fn font_signature_bit(sig: FontSizeSignature, index: u64) -> u64 {
+    if sig.len <= 2 {
+        if index == 0 { sig.first } else { sig.second }
+    } else {
+        sig.extra[index]
+    }
 }
 
 /// Normalize mirror of `PositionSignature` (exact bit-pattern geometry).
@@ -391,11 +439,16 @@ priv fn clone_text_source_atom(a: TextSourceAtom) -> TextSourceAtom {
 }
 
 priv fn clone_text_source(s: TextSource) -> TextSource {
-    let atoms: Vec<TextSourceAtom> = []
-    for i in 0..s.atoms.len() {
-        atoms.push(clone_text_source_atom(s.atoms[i]))
+    match s.atoms {
+        TextSourceAtoms.Single(atom) => TextSource { atoms: TextSourceAtoms.Single(clone_text_source_atom(atom)) },
+        TextSourceAtoms.Many(list) => {
+            let atoms: Vec<TextSourceAtom> = []
+            for atom in list {
+                atoms.push(clone_text_source_atom(atom))
+            }
+            TextSource { atoms: TextSourceAtoms.Many(atoms) }
+        },
     }
-    TextSource { atoms }
 }
 
 /// `MappedText::comparable_tokens_with_sources`: comparable tokens paired
@@ -450,8 +503,8 @@ priv fn comparable_tokens_with_sources(
 }
 
 priv fn visit_source_glyphs(source: TextSource, mut out: Vec<u64>) {
-    for i in 0..source.atoms.len() {
-        match source.atoms[i] {
+    for i in 0..text_source_atoms_len(source) {
+        match text_source_atom_at(source, i) ?? TextSourceAtom.Glyph(0) {
             .Glyph(id) => out.push(id),
             .SyntheticSpace(x, y) => {
                 out.push(x)
@@ -1171,7 +1224,8 @@ priv fn token_font_size(signatures: Option<Vec<FontSizeSignature>>, start: u64, 
     let size_bits: Option<u64> = .None
     let i = start
     while i < end {
-        for bits in list[i].bits {
+        for bit_index in 0..font_signature_len(list[i]) {
+            let bits = font_signature_bit(list[i], bit_index)
             if size_bits is .None {
                 size_bits = .Some(bits)
             } else if (size_bits ?? 0) != bits {
@@ -1204,10 +1258,10 @@ priv fn token_raw_text(raw_tokens: Vec<Option<str>>, start: u64, end: u64) -> Op
 }
 
 priv fn source_position(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.TokenPosition> {
-    if source.atoms.len() == 0 {
+    if text_source_atoms_len(source) == 0 {
         return .None
     }
-    let glyph_id: Option<u64> = match source.atoms[0] {
+    let glyph_id: Option<u64> = match text_source_atom_at(source, 0) ?? TextSourceAtom.Glyph(0) {
         .Glyph(id) => .Some(id),
         .SyntheticSpace(first, _second) => .Some(first),
         .LineBreak(first, _second) => .Some(first),
@@ -1381,8 +1435,8 @@ priv fn block_tokens(
 /// `collect_source_glyphs`: exact source glyph ids of one canonical token,
 /// preserving atom order and removing duplicates.
 priv fn collect_source_glyphs(source: TextSource, mut out: Vec<u64>) {
-    for i in 0..source.atoms.len() {
-        if source.atoms[i] is .Glyph(id) {
+    for i in 0..text_source_atoms_len(source) {
+        if text_source_atom_at(source, i) is .Some(TextSourceAtom.Glyph(id)) {
             if !out.contains(id) {
                 out.push(id)
             }
@@ -1418,8 +1472,8 @@ priv fn break_flags_option(
 
 /// `source_page`: the page of the first source glyph atom that resolves.
 priv fn source_page(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<u32> {
-    for i in 0..source.atoms.len() {
-        if source.atoms[i] is .Glyph(id) {
+    for i in 0..text_source_atoms_len(source) {
+        if text_source_atom_at(source, i) is .Some(TextSourceAtom.Glyph(id)) {
             let found = glyph_lookup_get(glyphs, id)
             if found is .Some(idx) {
                 return .Some(items[idx].page)
@@ -1432,8 +1486,8 @@ priv fn source_page(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> 
 /// `source_bounds`: union of the source glyph bounding boxes.
 priv fn source_bounds(source: TextSource, glyphs: GlyphLookup, items: [Glyph]) -> Option<pdfdelta.EvidenceRect> {
     let bounds: Option<pdfdelta.EvidenceRect> = .None
-    for i in 0..source.atoms.len() {
-        if source.atoms[i] is .Glyph(id) {
+    for i in 0..text_source_atoms_len(source) {
+        if text_source_atom_at(source, i) is .Some(TextSourceAtom.Glyph(id)) {
             let found = glyph_lookup_get(glyphs, id)
             if found is .Some(idx) {
                 let bbox = items[idx].bbox
@@ -2624,7 +2678,7 @@ priv fn simple_mapped_text(text: str, glyphs: u64) -> MappedText {
     for i in 0..glyphs {
         entries.push(SourceMapEntry {
             output_range: ScalarRange { start: i, end: i + 1 },
-            source: TextSource { atoms: [TextSourceAtom.Glyph(i + 1)] },
+            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(i + 1)) },
         })
     }
     MappedText { text: text.clone(), source_map: entries, unmapped: [] }
@@ -2693,7 +2747,7 @@ test "block tokens retain formatting evidence without changing token identity" {
     let glyphs = fixture_glyphs_for(3, 0)
     let lookup = glyph_lookup_new(glyphs)
     let block = simple_block("abc", 3, [0])
-    let signature = font_size_signature_new([12.0]) ?? FontSizeSignature { bits: [] }
+    let signature = font_size_signature_new([12.0]) ?? FontSizeSignature { first: 0, second: 0, len: 0, extra: [] }
     block.text.font_size_signatures = .Some([signature.clone(), signature.clone(), signature])
     let pos0 = position_signature_new(Vec2 { x: 0.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
     let pos1 = position_signature_new(Vec2 { x: 6.0, y: 100.0 }, Vec2 { x: 1.0, y: 0.0 }) ?? PositionSignature { baseline_x: 0, baseline_y: 0, direction_x: 0, direction_y: 0 }
@@ -2764,7 +2818,7 @@ test "unmapped tokens keep identity text and glyph bounds" {
         scalar_index: 1,
         font_hash: hash,
         glyph_id: 7,
-        source: TextSource { atoms: [TextSourceAtom.Glyph(2)] },
+        source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(2)) },
     }]
     let block = simple_block("a", 1, [0])
     block.text.canonical = canonical
@@ -2859,7 +2913,7 @@ test "stream from layout marks page breaks between blocks" {
     for i in 0..3 {
         entries.push(SourceMapEntry {
             output_range: ScalarRange { start: i, end: i + 1 },
-            source: TextSource { atoms: [TextSourceAtom.Glyph(i + 7)] },
+            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(i + 7)) },
         })
     }
     second.text.canonical.source_map = entries
@@ -3330,7 +3384,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
                     x += 6.0
                     source_map.push(SourceMapEntry {
                         output_range: ScalarRange { start: scalar_count, end: scalar_count + 1 },
-                        source: TextSource { atoms: [TextSourceAtom.Glyph(id)] },
+                        source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(id)) },
                     })
                     text.push(" ")
                     scalar_count += 1
@@ -3359,7 +3413,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
                             scalar_index: scalar_count,
                             font_hash: hash,
                             glyph_id,
-                            source: TextSource { atoms: [TextSourceAtom.Glyph(id)] },
+                            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(id)) },
                         })
                         token_count += 1
                     } else {
@@ -3378,7 +3432,7 @@ priv fn oracle_document(seed: u64) -> (GlyphDocument, Vec<ComparableBlock>) {
                         x += 6.0
                         source_map.push(SourceMapEntry {
                             output_range: ScalarRange { start: scalar_count, end: scalar_count + 1 },
-                            source: TextSource { atoms: [TextSourceAtom.Glyph(id)] },
+                            source: TextSource { atoms: TextSourceAtoms.Single(TextSourceAtom.Glyph(id)) },
                         })
                         text.push(c)
                         scalar_count += 1
@@ -3665,7 +3719,7 @@ priv fn conv_text_source(s: pdfdelta.TextSource) -> TextSource {
     for a in pdfdelta.text_source_atom_vec(s) {
         atoms.push(conv_text_source_atom(a))
     }
-    TextSource { atoms: atoms }
+    text_source_from_vec(move atoms)
 }
 
 priv fn conv_source_map_entry(e: pdfdelta.SourceMapEntry) -> SourceMapEntry {
@@ -3727,7 +3781,7 @@ priv fn conv_normalization_issue(i: pdfdelta.NormalizationIssue) -> Normalizatio
 }
 
 priv fn conv_font_size_signature(s: pdfdelta.FontSizeSignature) -> FontSizeSignature {
-    FontSizeSignature { bits: s.bits.clone() }
+    FontSizeSignature { first: s.first, second: s.second, len: s.len, extra: s.extra.clone() }
 }
 
 priv fn conv_position_signature(p: pdfdelta.PositionSignature) -> PositionSignature {

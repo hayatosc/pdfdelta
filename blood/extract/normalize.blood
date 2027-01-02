@@ -3541,14 +3541,37 @@ pub fn text_source_combine(sources: [TextSource]) -> TextSource {
 
 // Exact effective font sizes observed for one canonical comparable token,
 // stored as IEEE-754 bit patterns, sorted and deduplicated, never empty.
+// Most canonical tokens have one or two source atoms; those sizes stay inline
+// like Rust's SmallVec and only larger NFC compositions use `extra`.
 @derive(std.Eq)
 pub struct FontSizeSignature {
-    pub bits: Vec<u64>,
+    pub first: u64,
+    pub second: u64,
+    pub len: u8,
+    pub extra: Vec<u64>,
 }
 
-// FontSizeSignature::new — None when sizes is empty or any value is non-finite
-// or non-positive. Bits sorted as u64 (sort_unstable on bit patterns) and deduped.
-pub fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
+pub fn font_size_signature_len(sig: FontSizeSignature) -> u64 { sig.len.to_u64() }
+
+pub fn font_size_signature_bit(sig: FontSizeSignature, index: u64) -> u64 {
+    if sig.len <= 2 {
+        if index == 0 { sig.first } else { sig.second }
+    } else {
+        sig.extra[index]
+    }
+}
+
+fn font_size_signature_from_bits(move bits: Vec<u64>) -> FontSizeSignature {
+    if bits.len() == 1 {
+        FontSizeSignature { first: bits[0], second: 0, len: 1, extra: [] }
+    } else if bits.len() == 2 {
+        FontSizeSignature { first: bits[0], second: bits[1], len: 2, extra: [] }
+    } else {
+        FontSizeSignature { first: bits[0], second: bits[1], len: bits.len().to_u8(), extra: bits }
+    }
+}
+
+fn font_size_signature_fill(sizes: [f64], mut bits: Vec<u64>) -> Option<FontSizeSignature> {
     if sizes.len() == 0 {
         return .None
     }
@@ -3557,24 +3580,37 @@ pub fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
             return .None
         }
     }
-    let bits: Vec<u64> = []
+    bits.truncate(0)
     for size in sizes {
         bits.push(std.f64.to_bits(size))
     }
     std.slice.sort_u64(mut bits)
-    let deduped: Vec<u64> = []
-    for b in bits {
-        if deduped.len() == 0 || deduped[deduped.len() - 1] != b {
-            deduped.push(b)
+    let write: u64 = 0
+    for read in 0..bits.len() {
+        if write == 0 || bits[write - 1] != bits[read] {
+            bits[write] = bits[read]
+            write += 1
         }
     }
-    .Some(FontSizeSignature { bits: deduped })
+    bits.truncate(write)
+    if bits.len() == 1 {
+        .Some(FontSizeSignature { first: bits[0], second: 0, len: 1, extra: [] })
+    } else if bits.len() == 2 {
+        .Some(FontSizeSignature { first: bits[0], second: bits[1], len: 2, extra: [] })
+    } else {
+        .Some(FontSizeSignature { first: bits[0], second: bits[1], len: bits.len().to_u8(), extra: bits.clone() })
+    }
+}
+
+pub fn font_size_signature_new(sizes: [f64]) -> Option<FontSizeSignature> {
+    let scratch: Vec<u64> = []
+    font_size_signature_fill(sizes, mut scratch)
 }
 
 pub fn font_size_signature_values(sig: FontSizeSignature) -> Vec<f64> {
     let out: Vec<f64> = []
-    for b in sig.bits {
-        out.push(std.f64.from_bits(b))
+    for i in 0..font_size_signature_len(sig) {
+        out.push(std.f64.from_bits(font_size_signature_bit(sig, i)))
     }
     out
 }
@@ -6458,9 +6494,11 @@ fn norm_canonical_font_size_signatures(
     glyphs: NormGlyphIndex,
 ) -> Option<Vec<FontSizeSignature>> fails { PdfError } ensures { r => norm_optional_font_signatures_valid(r, tokens.len()) } {
     let signatures: Vec<FontSizeSignature> = []
+    let sizes: Vec<f64> = []
+    let bits_scratch: Vec<u64> = []
     for pair in tokens {
         let source = pair.1
-        let sizes: Vec<f64> = []
+        sizes.truncate(0)
         for atom_index in 0..text_source_atoms_len(source) {
             let atom = text_source_atom_at(source, atom_index) ?? continue
             match atom {
@@ -6477,7 +6515,7 @@ fn norm_canonical_font_size_signatures(
                 },
             }
         }
-        match font_size_signature_new(std.Vec.view_of(sizes)) {
+        match font_size_signature_fill(std.Vec.view_of(sizes), mut bits_scratch) {
             .Some(sig) => signatures.push(sig),
             .None => return .None,
         }
