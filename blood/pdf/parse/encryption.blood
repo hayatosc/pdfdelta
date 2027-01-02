@@ -1011,18 +1011,20 @@ fn decrypt_pdf_object(state: PdfEncryptionState, num: u32, gen: u16, move obj: P
             let method = lookup_crypt_method(state, state.string_filter, PdfCryptMethod.Rc4)
             PdfObj.String(decrypt_crypt_data(method, state, num, gen, bytes)?)
         },
-        PdfObj.Stream(dict, content, start) => {
-            if dict_type_is(dict, [88, 82, 101, 102]) {
-                return PdfObj.Stream(dict, content, start)
+        PdfObj.Stream(stream_box) => {
+            let stream = Box.into_inner(move stream_box)
+            if dict_type_is(stream.dict, [88, 82, 101, 102]) {
+                return pdf_stream_obj(stream.dict, stream.content, stream.start)
             }
-            if dict_type_is(dict, [77, 101, 116, 97, 100, 97, 116, 97]) && !state.encrypt_metadata {
-                return PdfObj.Stream(dict, content, start)
+            if dict_type_is(stream.dict, [77, 101, 116, 97, 100, 97, 116, 97]) && !state.encrypt_metadata {
+                return pdf_stream_obj(stream.dict, stream.content, stream.start)
             }
             let default_method = lookup_crypt_method(state, state.stream_filter, PdfCryptMethod.Rc4)
-            let method = override_stream_method(state, dict) ?? default_method
-            let plaintext = decrypt_crypt_data(method, state, num, gen, content)?
+            let method = override_stream_method(state, stream.dict) ?? default_method
+            let plaintext = decrypt_crypt_data(method, state, num, gen, stream.content)?
+            let dict = stream.dict
             dict_set(mut dict, [76u8, 101, 110, 103, 116, 104].to_vec(), PdfObj.Integer(plaintext.len().to_i64()))
-            PdfObj.Stream(dict, plaintext, start)
+            pdf_stream_obj(dict, plaintext, stream.start)
         },
         other => other.clone(),
     }

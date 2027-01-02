@@ -16,6 +16,12 @@ namespace pdfdelta
 /// same way lopdf does: `stream_start` is `std.u64.MAX` when the content was
 /// captured inline, otherwise the byte offset where the payload begins and
 /// must be re-read once `/Length` becomes resolvable.
+pub struct PdfStream {
+    pub dict: PdfDictPairs,
+    pub content: Vec<u8>,
+    pub start: u64,
+}
+
 pub enum PdfObj {
     Null,
     Boolean(bool),
@@ -25,8 +31,12 @@ pub enum PdfObj {
     String(Vec<u8>),
     Array(Vec<PdfObj>),
     Dictionary(PdfDictPairs),
-    Stream(PdfDictPairs, Vec<u8>, u64),
+    Stream(Box<PdfStream>),
     Reference(u32, u16),
+}
+
+pub fn pdf_stream_obj(move dict: PdfDictPairs, move content: Vec<u8>, start: u64) -> PdfObj {
+    PdfObj.Stream(Box.new(PdfStream { dict, content, start }))
 }
 
 /// Dictionary entries sorted by key bytes; duplicate keys overwrite.
@@ -76,6 +86,23 @@ pub fn dict_get(d: PdfDictPairs, key: [u8]) -> Option<PdfObj> {
         let cmp = key_cmp(d.pairs[mid].0, key)
         if cmp == 0 {
             return .Some(d.pairs[mid].1.clone())
+        } else if cmp < 0 {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    .None
+}
+
+pub fn dict_get_view(d: PdfDictPairs, key: [u8]) -> Option<view PdfObj> {
+    let lo: u64 = 0
+    let hi: u64 = d.pairs.len()
+    while lo < hi {
+        let mid = (lo + hi) / 2
+        let cmp = key_cmp(d.pairs[mid].0, key)
+        if cmp == 0 {
+            return .Some(d.pairs[mid].1)
         } else if cmp < 0 {
             lo = mid + 1
         } else {
@@ -1506,7 +1533,7 @@ priv fn prop_print_tokens(obj: PdfObj, mut tokens: Vec<Vec<u8>>) {
             }
             tokens.push(b">>".to_vec())
         },
-        PdfObj.Stream(_d, _c, _s) => assert false,
+        PdfObj.Stream(_) => assert false,
         PdfObj.Reference(num, gen) => {
             let tok = prop_u64_bytes(num.to_u64())
             tok.push(32)
@@ -1618,8 +1645,12 @@ priv fn prop_obj_eq(a: PdfObj, b: PdfObj) -> bool {
             },
             _ => false,
         },
-        PdfObj.Stream(_xd, xc, _xs) => match b {
-            PdfObj.Stream(_yd, yc, _ys) => std.slice.eq(xc, yc),
+        PdfObj.Stream(xbox) => match b {
+            PdfObj.Stream(ybox) => {
+                let xstream = xbox.view()
+                let ystream = ybox.view()
+                std.slice.eq(xstream.content, ystream.content)
+            },
             _ => false,
         },
         PdfObj.Reference(xn, xg) => match b {

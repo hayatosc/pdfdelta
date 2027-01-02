@@ -2830,9 +2830,9 @@ fn extraction_hash_paint_object(
                 return false
             }
         },
-        PdfObj.Stream(dictionary, _, _) => {
+        PdfObj.Stream(stream_box) => {
             identityhasher_u8(mut hasher, 8)
-            if !extraction_hash_paint_dictionary(ext, dictionary, mut hasher, depth + 1, mut active, mut bytes)? {
+            if !extraction_hash_paint_dictionary(ext, stream_box.view().dict, mut hasher, depth + 1, mut active, mut bytes)? {
                 return false
             }
         },
@@ -2850,9 +2850,9 @@ fn extraction_hash_paint_object(
                 .Err(_) => inner_ok = false,
                 .Ok(resolved_obj) => {
                     match resolved_obj.clone() {
-                        PdfObj.Stream(dictionary, _, _) => {
+                        PdfObj.Stream(stream_box) => {
                             identityhasher_u8(mut hasher, 9)
-                            if extraction_hash_paint_dictionary(ext, dictionary, mut hasher, depth + 1, mut active, mut bytes)? {
+                            if extraction_hash_paint_dictionary(ext, stream_box.view().dict, mut hasher, depth + 1, mut active, mut bytes)? {
                                 let decoded = try { backend_decoded_stream(ext.pdf, ObjectRef { object_number: num, generation: gen })? }
                                 match decoded {
                                     .Err(_) => inner_ok = false,
@@ -3104,9 +3104,10 @@ fn encoded_hash_object(
                 }
             }
         },
-        PdfObj.Stream(dictionary, data, _) => {
+        PdfObj.Stream(stream_box) => {
             identityhasher_raw(mut hasher, std.bytes.of_str("stream"))
-            let identity = encoded_generic_stream_identity(pdf, .None, dictionary, data, depth + 1, mut state) ?? return false
+            let stream = stream_box.view()
+            let identity = encoded_generic_stream_identity(pdf, .None, stream.dict, stream.content, depth + 1, mut state) ?? return false
             identityhasher_raw(mut hasher, std.bytes.of_str(identity))
         },
         PdfObj.Reference(object_number, generation) => {
@@ -3213,16 +3214,18 @@ fn encoded_hash_image_dict(
                 if stream_reference is .Some(reference) {
                     let resolved = try { backend_resolve(pdf, reference)? }
                     match resolved {
-                        .Ok(PdfObj.Stream(mask_dict, mask_data, _)) => {
+                        .Ok(PdfObj.Stream(mask_box)) => {
                             let key = encoded_object_key(reference)
-                            stream_hash = encoded_image_stream_identity(pdf, .Some(key), mask_dict, mask_data, depth + 1, mut state)
+                            let stream = mask_box.view()
+                            stream_hash = encoded_image_stream_identity(pdf, .Some(key), stream.dict, stream.content, depth + 1, mut state)
                         },
                         _ => {},
                     }
                 } else {
                     match value.clone() {
-                        PdfObj.Stream(mask_dict, mask_data, _) => {
-                            stream_hash = encoded_image_stream_identity(pdf, .None, mask_dict, mask_data, depth + 1, mut state)
+                        PdfObj.Stream(mask_box) => {
+                            let stream = mask_box.view()
+                            stream_hash = encoded_image_stream_identity(pdf, .None, stream.dict, stream.content, depth + 1, mut state)
                         },
                         _ => {},
                     }
@@ -3742,8 +3745,9 @@ fn extraction_indexed_palette(ext: Extraction, dictionary: PdfDictPairs) -> Opti
     }
     let bytes: Option<Vec<u8>> = match lookup.clone() {
         PdfObj.String(bytes) => .Some(bytes),
-        PdfObj.Stream(stream_dictionary, stream_data, _) => {
-            let decoded = try { decode_validated_stream_bytes(stream_dictionary, stream_data, ext.pdf.limits.max_decoded_stream_bytes)? }
+        PdfObj.Stream(stream_box) => {
+            let stream = stream_box.view()
+            let decoded = try { decode_validated_stream_bytes(stream.dict, stream.content, ext.pdf.limits.max_decoded_stream_bytes)? }
             match decoded {
                 .Ok(bytes) => .Some(bytes),
                 .Err(_) => .None,
@@ -5667,7 +5671,7 @@ fn extraction_invoke_xobject(
         PdfObj.Reference(num, gen) => {
             reference = ObjectRef { object_number: num, generation: gen }
         },
-        PdfObj.Stream(_, _, _) => {
+        PdfObj.Stream(_) => {
             return .Some(XObjectFailure { error: PdfError.UnsupportedContent, bounds: .None })
         },
         _ => {
@@ -5924,7 +5928,7 @@ fn extraction_cached_xobject(mut ext: Extraction, reference: ObjectRef) -> (Opti
         .Ok(r) => r,
     }
     let dictionary = match resolved.clone() {
-        PdfObj.Stream(d, _, _) => d,
+        PdfObj.Stream(stream_box) => Box.into_inner(move stream_box).dict,
         _ => {
             return (.None, PdfError.UnresolvedContent)
         },
@@ -6067,7 +6071,7 @@ fn extraction_summarize_content_object(mut ext: Extraction, object: PdfObj, dept
             let node = extraction_load_content_reference(mut ext, ObjectRef { object_number: num, generation: gen }, depth, mut active)?
             cachedcontentnode_summary(node)
         },
-        PdfObj.Stream(_, _, _) => fail pdf_error_message(0, "direct page content streams cannot retain object provenance"),
+        PdfObj.Stream(_) => fail pdf_error_message(0, "direct page content streams cannot retain object provenance"),
         _ => fail pdf_error_message(1, "page Contents is not a stream or stream array"),
     }
 }
@@ -6117,7 +6121,7 @@ fn extraction_load_content_reference(mut ext: Extraction, reference: ObjectRef, 
     let inner = try {
         let resolved = backend_resolve(ext.pdf, terminal)?
         match resolved.clone() {
-            PdfObj.Stream(_, _, _) => {
+            PdfObj.Stream(_) => {
                 result.push(CachedContentNode {
                     kind: CachedContentNodeKind.Stream(terminal),
                     stream_count: 1,
@@ -6178,7 +6182,7 @@ fn extraction_materialize_content_object(ext: Extraction, object: PdfObj, mut st
             let node = ext.content_stream_cache.get(key) ?? fail PdfError.UnresolvedContent
             extraction_materialize_content_node(ext, node, mut streams, materialization_limit)?
         },
-        PdfObj.Stream(_, _, _) => fail pdf_error_message(0, "direct page content streams cannot retain object provenance"),
+        PdfObj.Stream(_) => fail pdf_error_message(0, "direct page content streams cannot retain object provenance"),
         _ => fail pdf_error_message(1, "page Contents is not a stream or stream array"),
     }
 }
@@ -7405,7 +7409,7 @@ test "rectangle_pair_proof_rejects_touching_skewed_open_and_extra_paths" {
 // --- Ported DAG tests (fixtures over the shared ParsedPdfDoc) ------------
 
 priv fn mock_stream_object() -> PdfObj {
-    PdfObj.Stream(dict_new(), [], 0)
+    pdf_stream_obj(dict_new(), [], 0)
 }
 
 priv fn mock_pdf_from_objects(move objects: std.Map<u64, PdfObj>) -> ParsedPdfDoc {
@@ -7757,7 +7761,7 @@ test "decoded image page hash uses dimensions and rgba hashes" {
     let dict = mock_rgb_image_dict(1, 1)
     let data: Vec<u8> = [255, 0, 0]
     let objects: std.Map<u64, PdfObj> = std.Map.new()
-    txt_mock_insert(mut objects, 10, PdfObj.Stream(dict, data, 3))
+    txt_mock_insert(mut objects, 10, pdf_stream_obj(dict, data, 3))
     let pdf = mock_pdf_from_objects(objects)
     let ext = extraction_new(move pdf, extraction_limits_default())
     ext.encoded_image_occurrences.push(EncodedImageOccurrence {
@@ -7782,8 +7786,8 @@ test "inverted gray soft mask supplies decoded alpha" {
     dict_set(mut dict, std.bytes.of_str("SMask"), PdfObj.Reference(11, 0))
     let data: Vec<u8> = [255, 0, 0]
     let objects: std.Map<u64, PdfObj> = std.Map.new()
-    txt_mock_insert(mut objects, 10, PdfObj.Stream(dict, data, 3))
-    txt_mock_insert(mut objects, 11, PdfObj.Stream(mask_dict, [0], 1))
+    txt_mock_insert(mut objects, 10, pdf_stream_obj(dict, data, 3))
+    txt_mock_insert(mut objects, 11, pdf_stream_obj(mask_dict, [0], 1))
     let pdf = mock_pdf_from_objects(objects)
     let ext = extraction_new(move pdf, extraction_limits_default())
     ext.encoded_image_occurrences.push(EncodedImageOccurrence {

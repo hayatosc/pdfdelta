@@ -114,7 +114,7 @@ fn inspect_fmt_object(obj: PdfObj, depth: u64) -> str {
             out
         },
         PdfObj.Dictionary(dict) => inspect_fmt_dict(dict),
-        PdfObj.Stream(dict, _content, _start) => std.text.concat(inspect_fmt_dict(dict), " stream"),
+        PdfObj.Stream(stream_box) => std.text.concat(inspect_fmt_dict(stream_box.view().dict), " stream"),
         PdfObj.Reference(num, gen) => "${num} ${gen} R",
     }
 }

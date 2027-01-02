@@ -129,7 +129,10 @@ fn convert_object(move obj: PdfObj, depth: u64, max_depth: u64) -> PdfObj fails 
             PdfObj.Array(out)
         },
         PdfObj.Dictionary(d) => PdfObj.Dictionary(convert_dictionary(d, depth, max_depth)?),
-        PdfObj.Stream(d, content, raw_len) => PdfObj.Stream(convert_dictionary(d, depth, max_depth)?, content, raw_len),
+        PdfObj.Stream(stream_box) => {
+            let stream = Box.into_inner(move stream_box)
+            pdf_stream_obj(convert_dictionary(stream.dict, depth, max_depth)?, stream.content, stream.start)
+        },
         other => other,
     }
 }
@@ -174,9 +177,9 @@ pub fn backend_resolve_with_terminal(pdf: ParsedPdfDoc, reference: ObjectRef) ->
 pub fn backend_raw_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPairs, Vec<u8>) fails { PdfError } {
     let (_, _, obj) = resolve_chain(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
     match obj {
-        PdfObj.Stream(d, content, raw_len) => {
-            let _ = raw_len
-            (convert_dictionary(d, 0, pdf.limits.max_recursion_depth)?, content)
+        PdfObj.Stream(stream_box) => {
+            let stream = Box.into_inner(move stream_box)
+            (convert_dictionary(stream.dict, 0, pdf.limits.max_recursion_depth)?, stream.content)
         },
         _ => fail PdfError.UnresolvedContent,
     }
@@ -186,16 +189,16 @@ pub fn backend_raw_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPa
 pub fn backend_decoded_stream(pdf: ParsedPdfDoc, reference: ObjectRef) -> (PdfDictPairs, Vec<u8>) fails { PdfError } {
     let obj = resolve_chain_view(pdf.objects, reference.object_number, reference.generation, pdf.limits.max_recursion_depth)?
     match obj {
-        PdfObj.Stream(d, content, raw_len) => {
-            let _ = raw_len
-            let bytes = decode_validated_stream_bytes(d, content, pdf.limits.max_decoded_stream_bytes) catch {
+        PdfObj.Stream(stream_box) => {
+            let stream = stream_box.view()
+            let bytes = decode_validated_stream_bytes(stream.dict, stream.content, pdf.limits.max_decoded_stream_bytes) catch {
                 PdfError.FlateStageEmpty { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 0 },
                 PdfError.FlateStageBadHeader { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 1 },
                 PdfError.FlateStageTruncated { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 2 },
                 PdfError.FlateStageMalformed { stage } => fail PdfError.FlateStreamMalformed { object_number: reference.object_number, generation: reference.generation, stage: stage, detail: 3 },
                 e => fail e,
             }
-            (convert_dictionary(d.clone(), 0, pdf.limits.max_recursion_depth)?, bytes)
+            (convert_dictionary(stream.dict.clone(), 0, pdf.limits.max_recursion_depth)?, bytes)
         },
         _ => fail PdfError.UnresolvedContent,
     }
@@ -238,7 +241,7 @@ fn pdf_object_type_name(object: PdfObj) -> str {
         PdfObj.String(_) => "String",
         PdfObj.Array(_) => "Array",
         PdfObj.Dictionary(_) => "Dictionary",
-        PdfObj.Stream(_, _, _) => "Stream",
+        PdfObj.Stream(_) => "Stream",
         PdfObj.Reference(_, _) => "Reference",
     }
 }

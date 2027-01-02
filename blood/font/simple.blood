@@ -1099,7 +1099,7 @@ priv fn validate_type3(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: Font
     }
     for pair in char_procs.pairs {
         let char_proc = font_resolve_object(pdf, move pair.1.clone(), limits.max_indirections)?
-        if !(char_proc is PdfObj.Stream(_, _, _)) {
+        if !(char_proc is PdfObj.Stream(_)) {
             fail PdfError.UnresolvedContent
         }
     }
@@ -1553,7 +1553,7 @@ priv fn load_type1c_builtin_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs
     let font_file = dict_get(descriptor, [70, 111, 110, 116, 70, 105, 108, 101, 51]) ?? return .None
     let resolved = font_resolve_object(pdf, move font_file.clone(), limits.max_indirections)?
     let stream_dictionary = match resolved {
-        PdfObj.Stream(d, _content, _raw) => d,
+        PdfObj.Stream(stream_box) => Box.into_inner(move stream_box).dict,
         _ => return .None,
     }
     match dict_get(stream_dictionary, [83, 117, 98, 116, 121, 112, 101]) {
@@ -8082,7 +8082,7 @@ priv fn mock_insert(mut pdf: ParsedPdfDoc, num: u32, move obj: PdfObj) {
 
 priv fn mock_insert_stream(mut pdf: ParsedPdfDoc, num: u32, entries: Vec<(Vec<u8>, PdfObj)>, move bytes: Vec<u8>) {
     let raw_len = bytes.len()
-    mock_insert(mut pdf, num, PdfObj.Stream(tdict_pairs(entries), bytes, raw_len))
+    mock_insert(mut pdf, num, pdf_stream_obj(tdict_pairs(entries), bytes, raw_len))
 }
 
 priv fn tdict_pairs(entries: Vec<(Vec<u8>, PdfObj)>) -> PdfDictPairs {
@@ -8163,7 +8163,7 @@ priv fn standard_type3_font() -> PdfObj {
         (nb("Widths"), PdfObj.Array([tint(600), tint(610)])),
         (nb("FontDescriptor"), tdict([(nb("Ascent"), tint(700)), (nb("Descent"), tint(-200))])),
         (nb("Encoding"), tdict([(nb("Differences"), PdfObj.Array([tint(65), tname("A"), tname("B")]))])),
-        (nb("CharProcs"), tdict([(nb("A"), PdfObj.Stream(dict_new(), [], 0)), (nb("B"), PdfObj.Stream(dict_new(), [], 0))])),
+        (nb("CharProcs"), tdict([(nb("A"), pdf_stream_obj(dict_new(), [], 0)), (nb("B"), pdf_stream_obj(dict_new(), [], 0))])),
     ])
 }
 

@@ -87,13 +87,14 @@ fn serialize(obj: PdfObj, depth: u64) -> str {
             out
         },
         PdfObj.Dictionary(dict) => serialize_dict(dict, depth),
-        PdfObj.Stream(dict, content, _start) => {
+        PdfObj.Stream(stream_box) => {
+            let stream = stream_box.view()
             let out = "t"
-            out.push(serialize_dict(dict, depth + 1))
-            out.push("raw${content.len()}:")
-            out.push(sha256_hex(content))
+            out.push(serialize_dict(stream.dict, depth + 1))
+            out.push("raw${stream.content.len()}:")
+            out.push(sha256_hex(stream.content))
             let decoded: std.Option<Vec<u8>> = try {
-                .Some(decode_validated_stream_bytes(dict, content, MAX_DECODED_STREAM_BYTES)?)
+                .Some(decode_validated_stream_bytes(stream.dict, stream.content, MAX_DECODED_STREAM_BYTES)?)
             } catch {
                 _ => .None,
             }

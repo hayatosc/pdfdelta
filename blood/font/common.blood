@@ -369,7 +369,7 @@ fn t3_hash(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, object: PdfObj, depth:
     let _c = t3_charge(mut h, 1)?
     match object.clone() {
         PdfObj.Reference(num, gen) => t3_hash_reference(mut h, pdf, num, gen, depth)?,
-        PdfObj.Stream(_, _, _) => fail PdfError.UnresolvedContent,
+        PdfObj.Stream(_) => fail PdfError.UnresolvedContent,
         PdfObj.Null => tagged_hash(std.bytes.of_str("null"), []),
         PdfObj.Boolean(value) => {
             let b: u8 = if value { 1 } else { 0 }
@@ -417,7 +417,7 @@ fn t3_hash_reference(mut h: Type3ResourceHasher, pdf: ParsedPdfDoc, num: u32, ge
             h.resolving.push(key)
             let object = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
             let result = match object.clone() {
-                PdfObj.Stream(_, _, _) => {
+                PdfObj.Stream(_) => {
                     let decoded = try {
                         backend_decoded_stream(pdf, ObjectRef { object_number: num, generation: gen })?
                     } catch {
@@ -636,14 +636,14 @@ pub fn resolve_stream_reference(pdf: ParsedPdfDoc, move object: PdfObj, max_indi
                 }
                 let resolved = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
                 match resolved {
-                    PdfObj.Stream(_, _, _) => return ObjectRef { object_number: num, generation: gen },
+                    PdfObj.Stream(_) => return ObjectRef { object_number: num, generation: gen },
                     _ => {
                         current = resolved
                         depth = depth + 1
                     },
                 }
             },
-            PdfObj.Stream(_, _, _) => fail PdfError.UnsupportedContent,
+            PdfObj.Stream(_) => fail PdfError.UnsupportedContent,
             _ => fail PdfError.UnresolvedContent,
         }
     }
@@ -661,8 +661,9 @@ fn resolve_identity_stream_reference(pdf: ParsedPdfDoc, move object: PdfObj, max
                 }
                 let resolved = backend_resolve(pdf, ObjectRef { object_number: num, generation: gen })?
                 match resolved.clone() {
-                    PdfObj.Stream(d, _, _) => {
-                        return .Some((ObjectRef { object_number: num, generation: gen }, d))
+                    PdfObj.Stream(stream_box) => {
+                        let stream = Box.into_inner(move stream_box)
+                        return .Some((ObjectRef { object_number: num, generation: gen }, stream.dict))
                     },
                     _ => {
                         current = resolved

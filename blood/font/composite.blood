@@ -1490,7 +1490,7 @@ fn composite_load_encoding(pdf: ParsedPdfDoc, dictionary: PdfDictPairs, limits: 
             let encoding_name = std.text.from_utf8_lossy(name)
             fail pdf_error_message(0, "Type0 encoding /${encoding_name} is not supported")
         },
-        PdfObj.Stream(_, _, _) => {
+        PdfObj.Stream(_) => {
             let reference = resolve_stream_reference(pdf, move encoding_obj, limits.max_indirections)?
             let (_, bytes) = backend_decoded_stream(pdf, reference)?
             if bytes.len() > limits.max_decoded_font_bytes {
@@ -2298,7 +2298,7 @@ priv fn ctest_insert_object(mut pdf: ParsedPdfDoc, num: u32, move obj: PdfObj) {
 
 priv fn ctest_insert_stream(mut pdf: ParsedPdfDoc, num: u32, move bytes: Vec<u8>) {
     let len = bytes.len()
-    pdf.objects.insert(num.to_u64() * 65536, PdfObj.Stream(dict_new(), bytes, len))
+    pdf.objects.insert(num.to_u64() * 65536, pdf_stream_obj(dict_new(), bytes, len))
 }
 
 priv fn ctest_font_dictionary() -> PdfDictPairs {
